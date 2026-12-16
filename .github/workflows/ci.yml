@@ -1,0 +1,55 @@
+name: protocol-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Source gates
+        run: |
+          python -B -X utf8 scripts/entry_templates.py --root .
+          python -B -X utf8 scripts/prepack_check.py --root .
+          python -B -X utf8 scripts/check_public.py --root .
+      - name: Self tests
+        run: |
+          python -B -X utf8 scripts/test_agents.py --self-test
+          python -B -X utf8 scripts/test_router.py --self-test
+          python -B -X utf8 scripts/test_first_run.py --self-test
+          python -B -X utf8 scripts/test_intent.py --self-test
+          python -B -X utf8 scripts/check_bundle.py --self-test
+          python -B -X utf8 scripts/relay.py --self-test
+          python -B -X utf8 scripts/workbench.py --self-test
+          python -B -X utf8 scripts/test_relay_receiver.py --self-test
+          python -B -X utf8 scripts/test_quality.py --self-test
+          python -B -X utf8 scripts/test_round4.py --self-test
+      - name: Build and verify release package
+        run: |
+          python -B -X utf8 scripts/build_import.py --out /tmp/erp-dist
+          python -B -X utf8 - <<'PY'
+          import zipfile, pathlib, tempfile, subprocess, sys
+          zips = sorted(pathlib.Path("/tmp/erp-dist").glob("engineering-research-protocol_v*.zip"))
+          assert zips, "no package built"
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(zips[-1]) as z:
+                  z.extractall(td)
+              root = pathlib.Path(td) / "engineering-research-protocol"
+              for script in ("prepack_check.py", "check_public.py"):
+                  args = [sys.executable, "-B", "-X", "utf8", str(root / "scripts" / script), "--root", str(root)]
+                  if script == "prepack_check.py":
+                      args.append("--release")
+                  subprocess.run(args, check=True)
+          PY

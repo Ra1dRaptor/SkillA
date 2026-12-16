@@ -1,0 +1,54 @@
+{
+  "goal": "使用初始用户要求中的目标",
+  "stage": "当前实质进展",
+  "next": "下一步可执行操作",
+  "window": "宿主实际窗口标题（未取回时可省略）",
+  "changes": [
+    {
+      "path": "docs/decision.md",
+      "change": "确认数据口径",
+      "reason": "与原件逐项对应"
+    }
+  ],
+  "decisions": [
+    {
+      "choice": "保留已有入口",
+      "reason": "兼容现有调用",
+      "basis": "reports/review.md#L8"
+    }
+  ],
+  "attempts": [
+    {
+      "action": "复跑异常输入",
+      "result": "记录了实际错误输出",
+      "basis": "reports/check.log#L18"
+    }
+  ],
+  "issues": [
+    "等待另一端独立审核当前入口"
+  ],
+  "role": "审核端",
+  "estimate": {
+    "percent": 65,
+    "basis": "方案及开发证据已归档，待独立复验与用户确认"
+  },
+  "workflow": {
+    "need": "needed",
+    "reason": "需要另一端独立复核成品及原始数据",
+    "final_criteria": [
+      "交付可打开的对账表和差异说明",
+      "漏项、重复及错误输入已在最终文件复验"
+    ],
+    "round": {
+      "label": "原件核对",
+      "goal": "确认本轮对账口径和输入范围",
+      "criteria": [
+        "核对凭据逐条对应原始输入"
+      ],
+      "items": [
+        "E-01"
+      ],
+      "review": "agent"
+    }
+  }
+}

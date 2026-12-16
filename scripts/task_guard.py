@@ -1,0 +1,668 @@
+"""Check the next authorised work item and optionally respond to WorkBuddy Code's Stop hook."""
+import argparse
+import json
+import sys
+import os
+import shlex
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
+from check_pending import parse_items
+from protocol_lib import checklist, intake, quality, state
+
+
+def pending_reviews(root):
+    if not (root/".protocol-state"/"dispatch.json").is_file():
+        return []
+    import dispatch_guard
+    return dispatch_guard.status(root)["open_waves"]
+
+
+def decision(root):
+    with state.short_lock(root/".protocol-state"):
+        plan=state.read_json(root/"TASK_FLOW.json")
+        intake.recover(root,plan)
+    if not isinstance(plan.get("task_id"),str) or not plan["task_id"] or plan.get("mode")!="full":
+        raise ValueError("未登记全量任务")
+    if plan.get("stop_event") in ("user_pause","user_cancel","host_terminated"):
+        if not plan.get("event_evidence"):
+            raise ValueError("停止事件缺可定位证据")
+        return {"decision":"WAIT","reason":plan["stop_event"],"task_id":plan["task_id"]}
+    lines=parse_items((root/"PENDING.md").read_text("utf-8-sig"))
+    if not lines and not plan.get("required") and not pending_reviews(root):
+        return {"task_id":plan["task_id"],"decision":"WAIT","reason":"已登记项目，等待第一项输入"}
+    if any(not x["id"] for x in lines) or len({x["id"] for x in lines})!=len(lines):
+        raise ValueError("待办为空、缺 ID 或重复，无法判全量完成")
+    original=plan.get("required")
+    if not isinstance(original,list) or (not original and lines) or len(original)!=len(set(original)) or not set(original).issubset({x["id"] for x in lines}):
+        raise ValueError("冻结的原始必需项与待办不对应")
+    intake.verified_resolutions(root,plan)
+    open_items=[x for x in lines if not x["done"]]
+    blocks=dict(plan.get("blocked",{}))
+    base=relay_base(root,plan.get('session_id'),plan['task_id'])
+    brief=quality.load(base) if base else None
+    questions=quality.unanswered(brief) if brief else []
+    for question in questions:
+        affected=checklist.downstream_items(lines,question.get('items',[]))
+        for ident in affected:
+            blocks[ident]={'kind':'user_decision','reason':question['why'],
+                           'evidence':str(base / quality.FILE)+'#'+question['id'],
+                           'resume_when':'收齐此项用户答复后执行 relay.py clarify'}
+    waiting=[]
+    ready=[]
+    triage_map = intake.unresolved_triage(root, plan, {item['id'] for item in open_items})
+    triage = set(triage_map)
+    for ident in triage:
+        blocks[ident]={'kind':'triage','reason':'待分流输入先核语境与已有原件；确认后可在同一输入事件用 --plan-for 转为可执行业务待办。',
+                       'evidence':'TASK_FLOW.json#intake-'+ident,'resume_when':'确认范围后用 task_guard.py --plan-for '+ident+' 细化'}
+    for item in open_items:
+        block=blocks.get(item["id"],{})
+        if item["id"] in triage:
+            continue
+        if (block.get("kind") in ("user_decision","user_presence","permission","external_input")
+                and all(isinstance(block.get(k),str) and block[k].strip() for k in ("reason","evidence","resume_when"))):
+            waiting.append(item["id"])
+        else:
+            ready.append(item)
+    audit_progress=None
+    if plan.get("audit"):
+        from audit_gate import scope_of, verdict
+        audit=verdict(root)
+        audit_progress=state.sha(state.canonical([audit["stage"],audit["missing"],audit["open_findings"]]))
+        if audit["stage"]!="READY":
+            ident=audit["next_id"]
+            if ident not in waiting:
+                return {"task_id":plan["task_id"],"decision":"CONTINUE","open":len(open_items),"waiting":waiting,
+                        "ready":[ident],"next_id":ident,"next":audit["next"],"reason":audit["next"],
+                        "audit_progress":audit_progress,"stage":audit["stage"]}
+            if audit["stage"] in ("READ","FIX"):
+                spec,_=scope_of(root)
+                ready=[i for i in ready if i["id"]!=spec["package_id"]]
+    if plan.get("checklists"):
+        rc,detail=checklist.inspect(root,plan,lines,all_active=True,before_work=True)
+        if rc:
+            return {"task_id":plan["task_id"],"decision":"CONTINUE","ready":["CHECKLIST"],"next_id":"CHECKLIST",
+                    "reason":"先修复清单或补实测证据。"+str(detail.get("failures") or detail.get("error"))}
+    completed={r["id"] for r in lines if r["done"]}
+    can_start=[]
+    for candidate in ready:
+        if checklist.dependencies(candidate) <= completed:
+            can_start.append(candidate)
+    if ready and not can_start and not waiting:
+        raise ValueError("待办依赖缺失或循环，请对照原始要求")
+    ready=can_start
+    triage_ids=sorted(triage)
+    result={"task_id":plan["task_id"],"open":len(open_items),"waiting":waiting,"ready":[i["id"] for i in ready]}
+    if triage_ids:
+        result["triage"]=triage_ids
+    if ready:
+        item=ready[0]
+        next_step=plan.get("next",{}).get(item["id"],item["text"])
+        extra=" 待分流项先核语境或集中澄清，不当作已授权执行。" if triage_ids else ""
+        return {**result,"decision":"CONTINUE","next_id":item["id"],"next":next_step,
+                "reason":f"仍有已授权可执行项 {item['id']}。现在执行 {next_step} 并保存业务证据。"+extra}
+    waves=pending_reviews(root)
+    if waves:
+        reviewable=[w for w in waves if w["state"]=="AWAIT_PARENT_REVIEW"]
+        wave=(reviewable or waves)[0]
+        action=("请父级逐支核对原件、证据和判据。" if reviewable else "请核对分支状态，收取实际结果或按真实事件回收挂起分支。")
+        return {**result,"decision":"CONTINUE","next_id":"DISPATCH","ready":["DISPATCH"],"open_waves":waves,
+                "reason":f"派遣 {wave['wave_id']} 尚未完成父级复核。"+action}
+    if waiting or triage_ids:
+        deps = {i: blocks[i] for i in [*waiting, *triage_ids]}
+        payload = {**result,"decision":"WAIT","reason":"剩余项逐项有外部依赖或待分流","dependencies":deps}
+        if triage_ids:
+            payload["next"] = "triage"
+            payload["reason"] = ("待分流输入先核语境、已有原件与可纠正的成品判据；确认后用 --plan-for 在同一输入事件转为可执行业务待办。"
+                                 "已授权且可独立执行的事项照常继续；确认前不执行业务写入。"
+                                 + ("另有外部依赖项：" + "、".join(waiting) + "。" if waiting else ""))
+        return payload
+    if questions:
+        return {**result,"decision":"WAIT","questions":questions,
+                "reason":"已处理可独立进行的事项。集中答复后沿用原任务。"}
+    return {**result,"decision":"VERIFY","reason":"待办已核齐，转本次成品验收。完成状态由接收端给出。"}
+
+
+def superseded(root,plan,sid,generation):
+    if plan.get("driver_session")!=sid:
+        return True
+    if not generation or generation==plan.get("driver_generation"):
+        return False
+    key=state.sha(state.canonical([plan["task_id"],sid,generation]))
+    return (root/".protocol-state"/"intake"/(key+".json")).is_file()
+
+
+WRITE_TOOLS=("Write","Edit","MultiEdit","NotebookEdit","NotebookWrite","Task","Agent",
+             "write_to_file","replace_in_file","task")
+
+
+def project_pin(root,host):
+    return state.sha(state.canonical([os.path.normcase(str(root.resolve())),host,Path(__file__).resolve().as_posix()]))
+
+
+def session_file(root,host,session):
+    key=state.sha(state.canonical([host,session]))
+    return root/".protocol-state"/"hook-bindings"/(key+".json")
+
+
+def pre_tool(root,plan,event):
+    if event.get("tool_name") not in WRITE_TOOLS:
+        return {"continue":True}
+    inputs=event.get("tool_input") or {}
+    dest=inputs.get("file_path") or inputs.get("path")
+    if dest and (root/str(dest)).resolve() in (root/"PENDING.md",root/"TASK_FLOW.json"):
+        return {"continue":True}
+    open_ids={r["id"] for r in parse_items((root/"PENDING.md").read_text("utf-8-sig")) if not r["done"]}
+    triage=set(intake.unresolved_triage(root,plan,open_ids))
+    if triage and open_ids<=triage:
+        hint=("待分流输入 "+"、".join(sorted(triage))+
+              " 先核语境与已有原件；确认后在同一输入事件用 task_guard.py --plan-for 转为可执行待办，再写入业务文件。")
+        return {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":hint}}
+    if not plan.get("checklists"):
+        return {"continue":True}
+    code,info=checklist.check(root,all_active=True,before_work=True)
+    if code:
+        return {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
+                "permissionDecisionReason":"请先修复原始清单或已勾选项的证据。"+str(info.get('failures') or info.get('error'))}}
+    return {"continue":True}
+
+
+def relay_base(root, session, task):
+    from relay import location
+    from workbench import ANCHOR
+    marker = root / ANCHOR
+    if not marker.is_file():
+        return None
+    data = state.read_json(marker)
+    base = Path(data['base']).resolve()
+    if data['session'] != session or base.name != task or base.parent.name != 'handoffs':
+        return None
+    return base if base.is_dir() and base == location(base.parents[3],base.parents[1].name,task) else None
+
+
+def collaboration_step(base, session, item):
+    from relay import check_snapshot, current
+    brief=quality.load(base)
+    route, message='USER-SUBMISSION','业务门禁已齐。用 relay.py publish --review 提交本次修订。'
+    if brief:
+        head=current(base)
+        if quality.unanswered(brief):
+            return {**item,'decision':'WAIT','reason':'集中收齐必要答案后继续，不重复派发。'}
+        plan=brief['plan']
+        actor=head['owner'] if head else brief['coordinator']
+        if (head and head['session']!=session) or (not head and brief['session']!=session):
+            return {**item,'decision':'WAIT','reason':'已由同一任务的当前持有会话接续。'}
+        duty='reviewer' if head and actor==plan['reviewer'] else 'producer'
+        assessment=quality.assignment_view(brief,quality.fit(brief),base,head)
+        mismatch=next((row for row in assessment['roles'] if row['role']==duty and row['status']=='MISMATCH'),None)
+        if mismatch:
+            route, message='ROLE-FIT','核验实际分工并用 relay.py assign 更新配置。'+'、'.join(mismatch['issues'])+'。'+assessment['action']
+        elif not head and actor!=plan['producer']:
+            route, message='PRODUCTION-HANDOFF','用 relay.py publish --to 将全量目标和澄清结论交已授权生产端。'
+        elif duty=='producer':
+            reviewer=next(row for row in assessment['roles'] if row['role']=='reviewer')
+            if reviewer['status']=='MISMATCH':
+                route, message='ROLE-FIT','送审前调整审核配置。'+'、'.join(reviewer['issues'])+'。'+assessment['action']
+            else:
+                route, message='SELF-CHECK','用 relay.py self-check 逐项核对当前成品，通过后用 publish --to 交独立审核端。'
+        else:
+            spec=check_snapshot(base / head['snapshot'],head)
+            summary=quality.view(brief,spec.get('quality'),head['ticket'],head['state'])
+            if summary['phase']=='diagnose':
+                route, message='DIAGNOSE','同一缺陷的成品与业务证据未变化，审核已退回且未增加人工接棒；请在当前生产端定位根因并取得可验证变化后再送审。'
+            elif summary['phase']!='verified':
+                route, message='INDEPENDENT-REVIEW','从原件独立核全量判据，一次执行 relay.py review。阻断项由工具汇总退回。'
+    return {**item,'decision':'CONTINUE','next_id':route,'ready':[route],'reason':message}
+
+
+def verification_step(root, session, item):
+    plan = state.read_json(root/'TASK_FLOW.json')
+    contract = root/'CONTRACT.json'
+    if contract.is_file():
+        from check_pending import release_check
+        code, detail = release_check(root,contract,root/'VERIFY.json')
+        if code:
+            reason = detail.get('reason') or detail.get('error') or detail.get('failures') or detail
+            return {**item,'decision':'CONTINUE','next_id':'VERIFY','ready':['VERIFY'],
+                    'reason':f'完成本次业务合同验收。先核对 {reason}。'}
+    else:
+        for closed in plan.get('closed_audits',[]):
+            receipt = state.runtime_file(root,'.protocol-state/audit/closed/'+closed['scope_sha']+'.json')
+            artifact = state.runtime_file(root,closed['output'])
+            if (not receipt.is_file() or not artifact.is_file() or state.read_json(receipt).get('result') != closed
+                    or state.file_sha(artifact) != closed['package_sha256']):
+                ident = closed['package_id']
+                return {**item,'decision':'CONTINUE','next_id':ident,'ready':[ident],
+                        'reason':'审核关闭回执或最终包与已验版本不符，核对原件，必要时登记新修订。'}
+        resolved = intake.verified_resolutions(root,plan)
+        for row in parse_items((root/'PENDING.md').read_text('utf-8-sig')):
+            if row['id'] in resolved:
+                continue
+            try:
+                digest = checklist.evidence(root,checklist.row_evidence(row))
+                saved = checklist.field(row,'证据摘要')
+                if saved and digest != saved:
+                    raise ValueError('关闭后证据已变化')
+            except (OSError,ValueError) as exc:
+                ident = row['id']
+                return {**item,'decision':'CONTINUE','next_id':ident,'ready':[ident],
+                        'reason':f'复验 {ident} 并登记本次可复核证据。{exc}。'}
+    base=relay_base(root,session,plan['task_id'])
+    if base and (not plan.get('independent_review') or quality.load(base)):
+        return collaboration_step(base,session,item)
+    if plan.get('independent_review'):
+        return {**item,'decision':'CONTINUE','next_id':'QUALITY-PLAN','ready':['QUALITY-PLAN'],
+                'reason':'本任务要求独立审核交付，先用 relay.py prepare 登记原待办、分工和成品。'}
+    return item
+
+
+def hook(root,event,max_retries,host="cli",pin=None):
+    if not isinstance(event,dict):
+        return {"continue":True}
+    name=event.get("hook_event_name")
+    if name not in ("Stop","UserPromptSubmit","PreToolUse") or not (root/"TASK_FLOW.json").is_file():
+        return {"continue":True}
+    plan=state.read_json(root/"TASK_FLOW.json")
+    sid=event.get("session_id")
+    if not isinstance(sid,str) or not sid.strip():
+        return {"continue":True}
+    if pin is not None and pin!=project_pin(root,host):
+        return {"continue":True}
+    supplied=event.get("cwd")
+    if supplied:
+        if not isinstance(supplied,str) or not Path(supplied).is_absolute() or Path(supplied).resolve()!=root.resolve():
+            return {"continue":True}
+    else:
+        # Some CLI Stop payloads omit cwd. Require an earlier exact-root submission
+        # with this project's generated wrapper and this same host session.
+        bound=session_file(root,host,sid)
+        if (name!="Stop" or not pin or not bound.is_file() or
+                state.read_json(bound)!={"pin":pin,"task_id":plan["task_id"],"session":sid}):
+            return {"continue":True}
+    if name=="UserPromptSubmit" and not plan.get("session_id") and plan.get("bind_next") and supplied:
+        with state.short_lock(root/".protocol-state"):
+            plan=state.read_json(root/"TASK_FLOW.json")
+            if not plan.get("session_id"):
+                plan["session_id"]=sid
+                plan.pop("bind_next",None)
+                state.atomic_file(root/"TASK_FLOW.json",state.canonical(plan))
+    daily=plan.get("intake_scope")=="project"
+    if daily and name=="Stop" and superseded(root,plan,sid,event.get("generation_id")):
+        return {"continue":True}
+    if not daily and plan.get("session_id")!=sid:
+        return {"continue":True}
+    from workbench import signal
+    signal(root,sid,plan['task_id'],host,name,event.get('generation_id') or event.get('message_id'))
+    if name=="PreToolUse":
+        return pre_tool(root,plan,event)
+    from relay import feedback_intent, outgoing_status
+    relay_state=outgoing_status(root,sid,plan['task_id'])
+    if name=="UserPromptSubmit":
+        message=event.get('prompt')
+        vote=feedback_intent(message) if isinstance(message,str) else None
+        if vote and relay_state and relay_state['state']=='AWAIT_USER_REVIEW':
+            event_id=event.get('generation_id') or event.get('message_id') or 'hook-'+uuid.uuid4().hex
+            draft={'decision':vote,'event_id':str(event_id),'message':message,'review_ticket':relay_state['ticket']}
+            name_hash=state.sha(state.canonical([sid,event_id]))
+            path=root/'.protocol-state'/'relay-user-events'/(name_hash+'.json')
+            if path.is_file() and state.read_json(path) != draft:
+                raise ValueError('同一宿主验收事件收到不同决定')
+            state.atomic_file(path,state.canonical(draft))
+            if pin:
+                state.atomic_file(session_file(root,host,sid),state.canonical({'pin':pin,'task_id':plan['task_id'],'session':sid}))
+            return {"continue":True,"hookSpecificOutput":{"hookEventName":name,"additionalContext":
+                    f"这是当前送审修订的用户验收决定。用 relay.py feedback --ticket {relay_state['ticket']} "
+                    f"--record \"{path}\" 登记。退回时可核实受影响待办和接收端再提交。"}}
+        recorded=intake.submit(root,event.get("prompt"),sid,event.get("generation_id") or event.get("message_id"))
+        if pin:
+            binding={"pin":pin,"task_id":plan["task_id"],"session":sid}
+            state.atomic_file(session_file(root,host,sid),state.canonical(binding))
+        if recorded.get("kind") == "triage" and recorded.get("item_id"):
+            note = (f"本轮输入已登记待分流 {recorded['item_id']}：先核语境与已有原件，给出可纠正的成品理解；"
+                    "需要用户决定时集中澄清，确认前不把原话当作已授权执行命令，也不执行业务写入。已授权且可独立执行的事项照常继续。")
+        elif recorded["item_id"]:
+            note=(f"本轮输入已登记 {recorded['item_id']}。提取目标、验收条件及与原任务的关系，继续已授权工作。")
+        else:
+            note=(f"本轮输入已按 {recorded['kind']} 记录。")
+        if recorded.get("checklist"):
+            note+=f" 已先登记 {len(recorded['checklist'])} 项，按原件核对目标与验收判据，必要时用 --plan-for {recorded['item_id']} 细化。"
+        return {"continue":True,"hookSpecificOutput":{"hookEventName":name,"additionalContext":note}}
+    if event.get("stop_reason") in ("user_cancel","user_pause","cancelled","aborted"):
+        return {"continue":True}
+    if plan.get("event_evidence") and plan.get("stop_event") in ("user_pause","user_cancel","host_terminated"):
+        return {"continue":True}
+    if relay_state:
+        drafts=root/'.protocol-state'/'relay-user-events'
+        pending=next((p for p in drafts.glob('*.json')
+                      if state.read_json(p).get('review_ticket')==relay_state['ticket']),None)
+        if relay_state['state']=='OFFERED' and (relay_state.get('delivery') or {}).get('mode')!='receiver_ready':
+            handoff=handoff_state(root,relay_state,event)
+            if handoff is not None:
+                return handoff
+        if relay_state['state']!='AWAIT_USER_REVIEW' or pending is None:
+            return {"continue":True}
+        item={"decision":"CONTINUE","next_id":"USER-REVIEW","ready":["USER-REVIEW"],
+              "reason":f"先登记当前用户验收决定，执行 relay.py feedback --ticket {relay_state['ticket']} --record {pending}。"}
+    else:
+        item=decision(root)
+        base=relay_base(root,sid,plan['task_id'])
+        brief=quality.load(base) if base else None
+        if brief and not quality.unanswered(brief) and item['decision'] in ('CONTINUE','VERIFY'):
+            from relay import current, check_snapshot
+            head=current(base)
+            if not head and brief['coordinator']!=brief['plan']['producer']:
+                item=collaboration_step(base,sid,item)
+            elif head and head['state']=='ACTIVE' and head['session']==sid and head['owner']==brief['plan']['reviewer']:
+                spec=check_snapshot(base/head['snapshot'],head)
+                if quality.amended_candidate(brief,spec):
+                    item={**item,'decision':'CONTINUE','next_id':'REVISED-SCOPE','ready':['REVISED-SCOPE'],
+                          'reason':'已有明确的新范围。用 relay.py publish --to 交原生产端补齐新判据，保留原任务和工件。'}
+    where=root/".protocol-state"
+    filename=where/("stop-"+state.sha(sid.encode())[:20]+".json")
+    if item["decision"]=="VERIFY":
+        item=verification_step(root,sid,item)
+    if item["decision"]!="CONTINUE":
+        with state.short_lock(where):
+            state.atomic_file(filename,state.canonical(item))
+        return {"continue":True}
+    checkpoint=plan.get("progress",{}).get(item["next_id"],{})
+    progress=None
+    if not item.get("audit_progress") and isinstance(checkpoint,dict) and checkpoint.get("file"):
+        evidence=state.runtime_file(root,checkpoint["file"])
+        if evidence.is_file():
+            progress=state.file_sha(evidence)
+    signature=state.sha(state.canonical([plan["task_id"],item["ready"],item.get("audit_progress"),progress]))
+    with state.short_lock(where):
+        newest=state.read_json(root/"TASK_FLOW.json")
+        if daily and superseded(root,newest,sid,event.get("generation_id")):
+            return {"continue":True}
+        if newest.get("stop_event") in ("user_pause","user_cancel","host_terminated"):
+            return {"continue":True}
+        old=state.read_json(filename) if filename.is_file() else {}
+        attempts=old.get("attempts",0)+1 if old.get("signature")==signature else 1
+        diagnose=attempts>max_retries
+        trace={**item,"at":state.stamp(),"session_hash":state.sha(sid.encode()),
+               "generation_hash":state.sha(str(event.get("generation_id","")).encode()),"attempts":attempts,"signature":signature,
+               "outcome":"CONTINUE_DIAGNOSIS" if diagnose else "REQUEST_CONTINUATION"}
+        state.atomic_file(filename,state.canonical(trace))
+        log=where/"stop-events"/(state.sha(state.canonical([sid,trace["at"]]))+".json")
+        state.atomic_file(log,state.canonical(trace))
+    if diagnose:
+        return {"continue":False,"reason":f"连续 {attempts} 次停止请求未见覆盖或业务证据增加。先核对本次工具输出、权限和游标；可读时直接读取下一未覆盖段或执行下一验证。{item['reason']} 有真实外部依赖时按事项登记依据与恢复条件。"}
+    return {"continue":False,"reason":item["reason"]+" 不重复汇报已出包的批次。其他等待用户的项独立保留。"}
+
+
+def handoff_state(root, relay_state, event):
+    """Manual handoff: the final reply for this ticket must carry the copyable instruction block.
+
+    Returns a Stop response dict to block/annotate, or None to allow this Stop. The observed
+    reply is stored under the relay base so the workbench and the user can see whether it was
+    delivered; a reply that omits it is never silently accepted.
+    """
+    from relay import handoff_block
+    ticket=relay_state['ticket']
+    text=event.get('last_assistant_message')
+    anchor=root/'.protocol-state'/'workbench.json'
+    if not anchor.is_file():
+        return None
+    try:
+        info=state.read_json(anchor)
+        base_path=Path(info['base'])
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+    block=handoff_block(base_path,ticket)
+    if not block:
+        return None
+    delivered=isinstance(text,str) and ticket in text and 'relay.py' in text and '--ticket' in text and ('claim' in text or 'publish' in text or 'review' in text)
+    path=base_path/'handoff-receipts'/(state.sha(ticket.encode())+'.json')
+    record={'ticket':ticket,'revision':relay_state.get('revision'),'at':state.stamp(),
+            'observed':isinstance(text,str),'delivered':delivered,
+            'assistant_text_sha256':state.sha(text.encode('utf-8')) if isinstance(text,str) else None,
+            'expected_sha256':state.sha(block.encode('utf-8'))}
+    before=state.read_json(path) if path.is_file() else None
+    if delivered:
+        if before is None or not before.get('delivered'):
+            state.atomic_file(path,state.canonical({**record,'first_delivered_at':state.stamp()}))
+        return None
+    if not isinstance(text,str):
+        if before is None:
+            state.atomic_file(path,state.canonical({**record,'note':'宿主未提供终答文本；请从工作台或 relay.py prompt 复制本票据指令'}))
+        return None
+    attempts=(before.get('blocked_attempts',0) if before else 0)+1
+    state.atomic_file(path,state.canonical({**record,'blocked_attempts':attempts,
+                                            'note':'终答缺少绑定本次票据的接力指令，宿主已拦截'}))
+    if attempts>2:
+        return {"continue":False,"reason":"终答仍缺少本次票据的接力指令。请从工作台复制，或运行 relay.py prompt 取得当前修订指令。"}
+    return {"continue":False,"reason":"终答尚未附上绑定本次票据的接力指令，请把下面这段原样放在终答中再结束：\n\n"+block}
+
+
+def hook_failure(root,event,max_retries,error):
+    if not isinstance(event,dict) or not isinstance(event.get("cwd"),str) or not event.get("cwd") or Path(event["cwd"]).resolve()!=root:
+        return {"continue":True,"reason":"项目或会话无法绑定，终态未获核验"}
+    name=event.get("hook_event_name")
+    note="任务状态核对失败："+str(error)
+    if name=="PreToolUse":
+        return {"hookSpecificOutput":{"hookEventName":name,"permissionDecision":"deny","permissionDecisionReason":note}}
+    if name=="UserPromptSubmit":
+        return {"continue":True,"hookSpecificOutput":{"hookEventName":name,
+                "additionalContext":note+"。在首次业务变更前核对项目状态并补记本轮用户指派。"}}
+    if name!="Stop" or event.get("stop_reason") in ("user_cancel","user_pause","cancelled","aborted"):
+        return {"continue":True}
+    folder=root/".protocol-state"
+    key=state.sha(str(event.get("session_id","")).encode())[:20]
+    path=folder/("stop-error-"+key+".json")
+    try:
+        with state.short_lock(folder):
+            previous=state.read_json(path) if path.exists() else {}
+            count=previous.get("attempts",0)+1 if previous.get("reason")==note else 1
+            state.atomic_file(path,state.canonical({"at":state.stamp(),"reason":note,"attempts":count,
+                        "outcome":"REQUEST_DIAGNOSIS" if count<=max_retries else "ESCALATE_STATE_ERROR"}))
+    except (OSError,ValueError):
+        return {"continue":True,"reason":"无法写本地诊断记录，项目仍未验收。核对已授权的文件访问。"}
+    return {"continue":count>max_retries,"reason":note+"。核对原始待办和任务文件后继续；未获完成验收。"}
+
+
+def hook_config(root, host="cli"):
+    root=root.resolve()
+    cmd=[Path(sys.executable).resolve().as_posix(),"-B","-X","utf8",Path(__file__).resolve().as_posix(),
+         "--root",root.as_posix(),"--hook","--hook-host",host,"--project-pin",project_pin(root,host)]
+    # CLI command hooks on Windows are interpreted by Git Bash. IDE uses its own launcher.
+    invoke=subprocess.list2cmdline(cmd) if host=="ide" and os.name=="nt" else shlex.join(cmd)
+    hooks={name:[{"hooks":[{"type":"command","command":invoke}]}] for name in ("UserPromptSubmit","Stop","PreToolUse")}
+    hooks["PreToolUse"][0]["matcher"]="^("+"|".join(WRITE_TOOLS)+")$"
+    return {"hooks":hooks}
+
+
+def configure_local_hooks(root,host="cli"):
+    if not (root/"TASK_FLOW.json").is_file():
+        raise ValueError("先初始化已授权的项目范围")
+    settings=root/".codebuddy"/("settings.json" if host=="ide" else "settings.local.json")
+    wanted=hook_config(root,host)["hooks"]
+    legacy=[sys.executable,"-B","-X","utf8",str(Path(__file__).resolve()),"--root",str(root),"--hook"]
+    old_command=subprocess.list2cmdline(legacy) if os.name=="nt" else shlex.join(legacy)
+    with state.short_lock(root/".protocol-state"):
+        data=state.read_json(settings) if settings.is_file() else {}
+        hooks=data.setdefault("hooks",{})
+        changed=False
+        for name,subset in wanted.items():
+            group=hooks.setdefault(name,[])
+            if not isinstance(group,list):
+                raise ValueError("已有项目 hooks 格式不符，请保留原配置并核对")
+            commands=[v.get("command","") for g in group for v in g.get("hooks",[]) if isinstance(v,dict)]
+            command=subset[0]["hooks"][0]["command"]
+            if command in commands:
+                continue
+            if host=="cli" and old_command in commands and commands.count(old_command)==1:
+                for item in group:
+                    for prior in item.get("hooks",[]):
+                        if prior.get("command")==old_command:
+                            prior["command"]=command
+                changed=True
+                continue
+            if any("task_guard.py" in s and "--hook" in s for s in commands):
+                raise ValueError("已有不同版本或路径的任务钩子，请确认要替换的原入口")
+            group.extend(subset)
+            changed=True
+        if changed:
+            if settings.is_file():
+                backup=root/".protocol-state"/("settings.local."+uuid.uuid4().hex+".bak")
+                state.atomic_file(backup,settings.read_bytes())
+                print("原项目配置备份",backup)
+            state.atomic_file(settings,state.canonical(data)+b"\n")
+    print("项目钩子配置",settings,"已写入" if changed else "已一致","；触发与续跑请在当前宿主实测")
+    return 0
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)
+        pending=root/"PENDING.md"
+        pending.write_text("- [ ] P0-02 等用户在场\n- [ ] P0-03 等用户在场\n- [ ] P0-04 等用户在场\n- [ ] P2-04 等用户看样本\n- [ ] AUDIT-01 剩余源码区间逐段核对\n",encoding="utf-8")
+        ids=["P0-02","P0-03","P0-04","P2-04","AUDIT-01"]
+        plan={"task_id":"synthetic-audit","mode":"full","required":ids,"session_id":"fixture",
+              "blocked":{k:{"kind":"user_presence","reason":"需参与","evidence":"试验者冻结的范围","resume_when":"用户到场"} for k in ids[:-1]},
+              "progress":{"AUDIT-01":{"file":"audit-progress.md"}}}
+        state.atomic_file(root/"TASK_FLOW.json",state.canonical(plan))
+        ev={"hook_event_name":"Stop","session_id":"fixture","cwd":str(root)}
+        assert decision(root)["next_id"]=="AUDIT-01" and len(decision(root)["waiting"])==4
+        assert hook(root,dict(ev,session_id="another"),2)["continue"]
+        assert not hook(root,ev,2)["continue"] and not hook(root,ev,2)["continue"]
+        assert not hook(root,ev,2)["continue"]
+        diag=state.read_json(root/".protocol-state"/("stop-"+state.sha(b"fixture")[:20]+".json"))
+        assert diag["outcome"]=="CONTINUE_DIAGNOSIS"
+        (root/"audit-progress.md").write_text("read first interval",encoding="utf-8")
+        assert not hook(root,ev,2)["continue"]
+        pending.write_text(pending.read_text("utf-8").replace("[ ] AUD","[x] AUD"),encoding="utf-8")
+        assert decision(root)["decision"]=="WAIT" and hook(root,ev,2)["continue"]
+        plan["stop_event"]="user_pause"
+        plan["event_evidence"]="fixture pause"
+        state.atomic_file(root/"TASK_FLOW.json",state.canonical(plan))
+        assert hook(root,ev,2)["continue"]
+    print("[PASS] 四项等用户、一项可读仍继续；暂停、错会话、无进展及恢复分别处理")
+    return 0
+
+
+def main():
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--root",default=".")
+    cli.add_argument("--hook",action="store_true")
+    cli.add_argument("--hook-host",choices=("cli","ide"),default="cli",help="CLI 本地设置或 IDE 项目设置与停止反馈协议")
+    cli.add_argument("--project-pin",help=argparse.SUPPRESS)
+    cli.add_argument("--max-retries",type=int,default=2,help="同一无进展签名达到阈值后改为诊断并续跑；客观状态错误有限重试")
+    cli.add_argument("--self-test",action="store_true")
+    cli.add_argument("--init",metavar="TASK_ID",help="为当前已授权全量任务初始化，保留已有记录")
+    cli.add_argument("--session-id")
+    cli.add_argument("--require-independent-review",action="store_true",help="把当前任务锁定到生产自检、独立审核、用户终验")
+    cli.add_argument("--submit",action="store_true",help="在无原生提交钩子时从 stdin 登记本轮用户授权任务摘要")
+    cli.add_argument("--require-checklist",action="store_true",help="已知复杂指派，在提交同时登记清单")
+    cli.add_argument("--deliverables",type=int,default=0,help="本次可独立验收的交付项数")
+    cli.add_argument("--write-count",type=int,default=0,help="本次预计写入的业务文件或目录数")
+    cli.add_argument("--plan-for",metavar="IN_ID",help="从 stdin 将未动工的指派细化为三项或以上的验收清单")
+    cli.add_argument("--plan-file",type=Path,help="含 goal、criterion、depends_on 的 UTF-8 JSON 数组")
+    cli.add_argument("--close-item",metavar="ID",help="校验业务证据并关闭指定事项")
+    cli.add_argument("--evidence",help="项目相对文件或 file#L行号")
+    cli.add_argument("--daily",action="store_true",help="持续接收此精确项目目录内主会话的新派单，不必每日重新登记")
+    cli.add_argument("--event-id",help="宿主消息/生成 ID，重送幂等")
+    cli.add_argument("--resolve",metavar="IN_ID",help="分流已登记的用户输入")
+    cli.add_argument("--as",dest="disposition",choices=("context","revision","duplicate"))
+    cli.add_argument("--target",help="修订或重送关联的原待办 ID")
+    cli.add_argument("--note",default="",help="分流的可核理由")
+    cli.add_argument("--inspect",action="store_true",help="只读列出现有待办 ID，不启动项目或改变状态")
+    cli.add_argument("--bind-next",action="store_true",help="仅在本项目的下一次 Stop 事件绑定新会话")
+    cli.add_argument("--setup-wb-hooks",action="store_true",help="保留项目其余设置，登记三个本地钩子")
+    cli.add_argument("--print-wb-hook",action="store_true",help="生成项目级提交、写入前与停止配置片段，供 WB 在支持的宿主安装")
+    args=cli.parse_args()
+    if args.self_test:
+        return self_test()
+    if not 1<=args.max_retries<=10:
+        cli.error("--max-retries 应为 1 至 10")
+    root=Path(args.root).resolve()
+    if args.inspect:
+        rows=parse_items((root/"PENDING.md").read_text("utf-8-sig"))
+        print(json.dumps({"total":len(rows),"open":[r["id"] for r in rows if not r["done"]]},ensure_ascii=False))
+        return 0
+    if args.resolve:
+        print(json.dumps(intake.resolve(root,args.resolve,args.disposition,args.target,args.note),ensure_ascii=False))
+        return 0
+    if args.require_independent_review:
+        if not args.session_id or not (root/'TASK_FLOW.json').is_file():
+            cli.error('先登记当前任务及会话，再标记独立审核交付')
+        with state.short_lock(root/'.protocol-state'):
+            flow = state.read_json(root/'TASK_FLOW.json')
+            if args.session_id not in (flow.get('session_id'),flow.get('driver_session')):
+                cli.error('仅当前任务会话可登记独立审核交付')
+            state.atomic_file(root/'TASK_FLOW.json',state.canonical({**flow,'independent_review':True}))
+        if not args.submit:
+            print(json.dumps({'task_id':flow['task_id'],'independent_review':True},ensure_ascii=False))
+            return 0
+    if args.submit or args.plan_for or args.close_item:
+        try:
+            plan=state.read_json(args.plan_file) if args.plan_file else None
+            if args.close_item:
+                data=checklist.close(root,args.close_item,args.evidence or "")
+            elif args.plan_for:
+                if plan is None:
+                    plan=json.load(sys.stdin,object_pairs_hook=state.unique_pairs)
+                data=intake.plan_for(root,args.plan_for,plan)
+            else:
+                data=intake.submit(root,sys.stdin.read(),args.session_id or "manual",args.event_id,
+                    deliverables=args.deliverables,write_count=args.write_count,force=args.require_checklist,plan=plan)
+        except (OSError,ValueError,TypeError,AttributeError,KeyError) as exc:
+            print(json.dumps({"error":str(exc)},ensure_ascii=False))
+            return 1 if args.close_item else 2
+        print(json.dumps(data,ensure_ascii=False))
+        return 0
+    if args.print_wb_hook:
+        print(json.dumps(hook_config(root,args.hook_host),ensure_ascii=False,indent=2))
+        return 0
+    if args.init:
+        queue=root/"PENDING.md"
+        if not queue.exists():
+            with queue.open("x",encoding="utf-8") as f:
+                f.write("# 项目待办\n")
+        items=parse_items(queue.read_text("utf-8-sig"))
+        ids=[i["id"] for i in items]
+        if not all(ids) or len(set(ids))!=len(ids):
+            cli.error("先为待办逐项登记唯一 ID")
+        plan={"schema":1,"task_id":args.init,"mode":"full","required":ids,"blocked":{},"next":{},"progress":{}}
+        if args.daily:
+            plan["intake_scope"]="project"
+        elif args.session_id:
+            plan["session_id"]=args.session_id
+        elif args.bind_next:
+            plan["bind_next"]=True
+        try:
+            with (root/"TASK_FLOW.json").open("x",encoding="utf-8") as f:
+                json.dump(plan,f,ensure_ascii=False,indent=2)
+        except FileExistsError:
+            existing=state.read_json(root/"TASK_FLOW.json")
+            if existing.get("task_id")!=args.init or (args.daily and existing.get("intake_scope")!="project"):
+                cli.error("已有不同的项目状态，请核对任务及范围，保留原有状态")
+        print("已登记",len(ids),"项")
+        return configure_local_hooks(root,args.hook_host) if args.setup_wb_hooks else 0
+    if args.setup_wb_hooks:
+        return configure_local_hooks(root,args.hook_host)
+    event={}
+    try:
+        if args.hook:
+            event=json.load(sys.stdin)
+        result=hook(root,event,args.max_retries,args.hook_host,args.project_pin) if args.hook else decision(root)
+    except (OSError,KeyError,ValueError,TypeError,AttributeError) as exc:
+        result={"decision":"UNVERIFIABLE","reason":str(exc)}
+        if args.hook:
+            result=hook_failure(root,event,args.max_retries,exc)
+            print(str(exc),file=sys.stderr)
+    if (args.hook and args.hook_host=="ide" and isinstance(event,dict)
+            and event.get("hook_event_name")=="Stop" and result.get("continue") is False):
+        reason=result["reason"]
+        print(json.dumps({"continue":False,"stopReason":reason},ensure_ascii=False))
+        print(reason,file=sys.stderr)
+        return 2
+    print(json.dumps(result,ensure_ascii=False))
+    return 0 if args.hook or result["decision"]!="UNVERIFIABLE" else 2
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

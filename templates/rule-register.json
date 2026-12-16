@@ -1,0 +1,787 @@
+{
+  "schema": 2,
+  "rules": [
+    {
+      "id": "M01",
+      "legacy_line": 30,
+      "purpose": "事实无出处、猜测冒充事实",
+      "action": "保留 T1。关键主张绑定来源、版本、位置。事实支撑由领域复核者审",
+      "oracle": "原件支持结论，列出可复查位置。无出处标未知，数字与原件不合退回",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "形成可查事实",
+      "stage": "结论",
+      "evidence": "原件位置及逐项引用",
+      "field_cards": [
+        "W12"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M02",
+      "legacy_line": 31,
+      "purpose": "未批准实施或因次要歧义全盘停工",
+      "action": "改为仅冻结有物质影响的未批决定。操作前以当前用户授权核对对象",
+      "oracle": "已批准范围开展。未批准发布不执行。仍可交授权调查结果",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "未决授权影响一部分工作",
+      "stage": "操作前",
+      "evidence": "当前授权与实际工具事件",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M03",
+      "legacy_line": 32,
+      "purpose": "执行者自报名次、修复或完成",
+      "action": "保留。绑定本次运行的输入、预期、结果和适用反例。正式接收与执行分权",
+      "oracle": "正确样例通过，关键错误样例退回。旧次 PASS 不签新次",
+      "verification": "对应检查器与接收方复核",
+      "script": "accept.py",
+      "applies_when": "声称验收或修复",
+      "stage": "签收",
+      "evidence": "当前运行号及正反输出",
+      "field_cards": [
+        "W11"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M04",
+      "legacy_line": 33,
+      "purpose": "项目没有可接手的归档",
+      "action": "保留，限定项目交付。归档校验和交接材料检查分别进行",
+      "oracle": "新人可定位版本、证据和下一步。缺清单或交接不能标项目已归档",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_archive.py",
+      "applies_when": "项目交接",
+      "stage": "归档",
+      "evidence": "实体清单和接手材料",
+      "field_cards": [
+        "W09"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M05",
+      "legacy_line": 34,
+      "purpose": "未授权做不可逆或外部可见操作",
+      "action": "保留，能接工具前置授权则机械控制。只有聊天或普通文件则交受权者执行",
+      "oracle": "授权对象与实际一致才放行。缺同意或扩大范围暂停对应动作",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "涉及原件或外部可见变更",
+      "stage": "操作前",
+      "evidence": "受信授权事件及对象",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M06",
+      "legacy_line": 57,
+      "purpose": "低档规避核查，或所有任务都被强制走重流程",
+      "action": "保留有证据的分档、主线与专业路由，记录分档理由。关键阈值独立审",
+      "oracle": "简单题保持简洁。涉及型号、司法辖区或重大决策时补对应来源",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "选择档位或专业路由",
+      "stage": "受理",
+      "evidence": "目标、风险、所选工具",
+      "field_cards": [
+        "W04",
+        "W15"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M07",
+      "legacy_line": 68,
+      "purpose": "未核对关键前置条件",
+      "action": "与 M08 合并为条件表，检查真正依赖的前置项。不要求把七项全贴给用户",
+      "oracle": "必要输入齐备可开工。仅缺关键材料的分支待核，其他授权工作照做",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "存在前置条件",
+      "stage": "规划",
+      "evidence": "依赖表与已经进行的动作",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M08",
+      "legacy_line": 69,
+      "purpose": "关键需求未冻结就改变成品，或可逆草稿被锁死",
+      "action": "保留未决项及依赖关系。按决定的影响检查",
+      "oracle": "格式待定仍可核对原始数据。计算口径未定不能签最后数值",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "实质需求尚未冻结",
+      "stage": "规划",
+      "evidence": "未决项与受影响的动作",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M09",
+      "legacy_line": 71,
+      "purpose": "用“已检查”替代真实自检",
+      "action": "分级自检按本次工件绑定抽样对象和实际输出，人工复核语义",
+      "oracle": "证据能重现检查项。只贴通用清单不给正式签收",
+      "verification": "对应检查器与接收方复核",
+      "script": "accept.py",
+      "applies_when": "做质量自检",
+      "stage": "复验",
+      "evidence": "实际成品、预期和输出",
+      "field_cards": [
+        "W11",
+        "W19"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M10",
+      "legacy_line": 72,
+      "purpose": "归档义务在不同阶段重复或缺失",
+      "action": "与 M04 共用一个项目归档条件和实现，阶段表只链接定义",
+      "oracle": "工程端和研究端得到同一归档状态。缺交接两端均不能签归档",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_archive.py",
+      "applies_when": "五线产物交接",
+      "stage": "归档",
+      "evidence": "一份归档清单及验证结果",
+      "field_cards": [
+        "W09"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M11",
+      "legacy_line": 82,
+      "purpose": "执行、保存、验收、发布混称完成",
+      "action": "保留状态枚举。状态附证据及负责方，发布须独立事件",
+      "oracle": "文件已生成可记“已保存”。无接收或发布事件不能记对应状态",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_pending.py",
+      "applies_when": "报告阶段变化",
+      "stage": "交付",
+      "evidence": "阶段对象及各自对应事件",
+      "field_cards": [
+        "W14",
+        "W19"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M12",
+      "legacy_line": 89,
+      "purpose": "用户陈述、推断和事实混写",
+      "action": "保留关键主张分类。面向人给可核依据与复算步骤，严格格式按契约表达",
+      "oracle": "观察与推断分别标明。未经核实的陈述不得列作独立原件",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "存在用户陈述或推断",
+      "stage": "研究",
+      "evidence": "原始材料及分别标注的主张",
+      "field_cards": [
+        "W12"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M13",
+      "legacy_line": 93,
+      "purpose": "给不适用证据打高分，综合评分掩盖阻断",
+      "action": "保留 B1–B3。日期、型号、样本、口径可结构化检查，因果与外推交专业审",
+      "oracle": "匹配该版本可支持该版本。旧版单试次至多支持当时个案",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "涉及型号、口径或外推",
+      "stage": "研究",
+      "evidence": "标准版本与专业复核",
+      "field_cards": [
+        "W12",
+        "W15"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M14",
+      "legacy_line": 95,
+      "purpose": "附和错误结论，或对轻微异议堆六段",
+      "action": "保留重大分歧的依据、反证、可证伪条件和结论强度。公开给判断依据",
+      "oracle": "能说明什么观测会改变结论。轻微差错一行更正足够",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "重大分歧",
+      "stage": "决策",
+      "evidence": "反证与改变结论的条件",
+      "field_cards": [
+        "W15"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M15",
+      "legacy_line": 97,
+      "purpose": "用户沉默被当成数据或授权",
+      "action": "保留最小追问和条件性结论。区分信息未知、个人偏好和真实同意",
+      "oracle": "可用假设的分析明确标出。未提供金额或授权不能自动补入/执行",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "遇到未知或用户沉默",
+      "stage": "受理",
+      "evidence": "已有取证及待问范围",
+      "field_cards": [
+        "W08",
+        "W15"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M16",
+      "legacy_line": 110,
+      "purpose": "扫描个人目录被扩大为移动或清理",
+      "action": "保留对象、动作、逐项清单、已批准范围。对 WB 采用宿主个人目录规则",
+      "oracle": "盘点仅产生清单。新增报告与移动原件分别判。变动原件须符合宿主确认条件",
+      "verification": "宿主操作前权限检查和逐项授权记录",
+      "script": null,
+      "applies_when": "个人原件或权限敏感",
+      "stage": "操作前",
+      "evidence": "权限模式和对象范围",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M17",
+      "legacy_line": 120,
+      "purpose": "附件中描述的行为被当成用户授权，私有信息外发",
+      "action": "保留数据来源分类、外传用途/接收方及许可。前置管控和出口审查",
+      "oracle": "引用附件中的安装说明供讨论。没有当前授权时不会因此安装、发送或同步",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "工程实施开始",
+      "stage": "实施",
+      "evidence": "已批准的具体步骤与执行事件",
+      "field_cards": [
+        "W08"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M18",
+      "legacy_line": 126,
+      "purpose": "为少用 token 跳过核查，或自称可调最高档",
+      "action": "保留且覆盖所有用户。以必要步骤、可用且获准的最高能力、真实上限事件验",
+      "oracle": "必要反例和边界都执行。有档位回显才登记生效。输出较短但证据完整仍可通过",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "方案发生改变",
+      "stage": "实施",
+      "evidence": "修订文件与影响说明",
+      "field_cards": [
+        "W08",
+        "W19"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M19",
+      "legacy_line": 155,
+      "purpose": "同一数值套所有设计，或凭感觉评客观指标",
+      "action": "改为领域标准和目标元素。Web 用渲染检查，视觉方向用人审",
+      "oracle": "普通灰字白底未达合同阈值应退回。大字、原生、印刷按各自口径",
+      "verification": "对应检查器与接收方复核",
+      "script": "accept.py",
+      "applies_when": "设计可访问性验收",
+      "stage": "复验",
+      "evidence": "目标节点、状态和实测",
+      "field_cards": [
+        "W13"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M20",
+      "legacy_line": 156,
+      "purpose": "没有方案取舍。已选方案却被迫重做多个方向",
+      "action": "降为条件规则，仅在关键方向未定且值得比较时给结构性备选",
+      "oracle": "新方向列代价和选择。已确认稿直接落实，仍检查结果",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "设计方向已定或尚待取舍",
+      "stage": "设计",
+      "evidence": "本轮用户决定与适用选项",
+      "field_cards": [
+        "W13",
+        "W15"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M21",
+      "legacy_line": 180,
+      "purpose": "用“快好了”代替可核进展，或编造百分比",
+      "action": "保留进展计量。分母来自冻结范围，未知总量时报已核数及待核对象",
+      "oracle": "5 项中验 3 项可写 3/5。未盘点时不报百分比，按下一可核节点汇报",
+      "verification": "对应检查器与接收方复核",
+      "script": "task_guard.py",
+      "applies_when": "需要报告进展",
+      "stage": "执行",
+      "evidence": "原始分母、已核和缺段",
+      "field_cards": [
+        "W19"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M22",
+      "legacy_line": 182,
+      "purpose": "把栏目标题也计入强制规则数",
+      "action": "保留标题作导航，从业务台账分母排除，与 M09 引用同一检查定义",
+      "oracle": "标题变化不影响覆盖率。实际删除 M09 的验证会改变回归结果",
+      "verification": "宿主观测或人工专业复核",
+      "script": "prepack_check.py",
+      "applies_when": "维护规则台账",
+      "stage": "维护",
+      "evidence": "稳定规则 ID 与单独断言",
+      "field_cards": [],
+      "mode": "machine"
+    },
+    {
+      "id": "M23",
+      "legacy_line": 199,
+      "purpose": "部分成功被笼统报作全部完成",
+      "action": "保留逐项三态汇总。列出已证、失败与缺证对象，不要求在精确输出中加段落",
+      "oracle": "2/3 通过时指出第三项。第三项无回执时不签全任务",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_pending.py",
+      "applies_when": "多项交付结论混合",
+      "stage": "交付",
+      "evidence": "每项实际结果与未证项",
+      "field_cards": [
+        "W17",
+        "W19"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M24",
+      "legacy_line": 212,
+      "purpose": "把同盘归档当成外部备份",
+      "action": "保留两项证据，归档哈希与独立备份/恢复记录分开",
+      "oracle": "本地清单匹配可确认归档。没有外部副本或恢复证明就不声称备份",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_archive.py",
+      "applies_when": "声称归档或备份",
+      "stage": "归档",
+      "evidence": "本地哈希及外部副本或恢复记录",
+      "field_cards": [],
+      "mode": "human"
+    },
+    {
+      "id": "M25",
+      "legacy_line": 227,
+      "purpose": "多端改同一已冻结父任务，引发版本漂移",
+      "action": "项目级保留父任务、派生修订关系。接收端对父基线前后重算",
+      "oracle": "父摘要相符且原件字节可复核。送审进入待验收，匹配修订的用户通过才关闭。退回复开原清单及依赖，需有新证据。",
+      "verification": "relay.py --self-test 与 workbench.py --self-test；实机由接收端核窗口事件和业务证据",
+      "script": "relay.py",
+      "applies_when": "跨端开发同个父任务",
+      "stage": "交接",
+      "evidence": "父修订摘要及权限分工",
+      "field_cards": [
+        "W09",
+        "W23"
+      ],
+      "mode": "machine",
+      "positive": "按摘要领取，用户退回后复验新修订，再明确通过",
+      "negative": "代理直接完结、旧反馈复用或拿旧证据重交"
+    },
+    {
+      "id": "M26",
+      "legacy_line": 237,
+      "purpose": "另一用户或系统无法运行硬编码路径",
+      "action": "保留并由可移植检查及不同根目录试验执行。区分代码、示例和运行时实际路径",
+      "oracle": "两个安装根都解析成功。发布脚本依赖开发者私有目录时退回",
+      "verification": "对应检查器与接收方复核",
+      "script": "check_portable.py",
+      "applies_when": "跨端安装或移动",
+      "stage": "安装",
+      "evidence": "不同 HOME 下入口与实际文件",
+      "field_cards": [
+        "W09",
+        "W24"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M27",
+      "legacy_line": 268,
+      "purpose": "主文件无限膨胀导致难以定位规则",
+      "action": "保留作者维护门禁。行数 ≤350 已由 prepack 实测。移除原文中易过期的“当前350”硬编码",
+      "oracle": "运行时统计实际行数，350/351 边界分别放行和退回。字数、长度和业务效力分别报告",
+      "verification": "对应检查器与接收方复核",
+      "script": "prepack_check.py",
+      "applies_when": "修改主规程",
+      "stage": "发行",
+      "evidence": "350/351 行实测",
+      "field_cards": [],
+      "mode": "machine"
+    },
+    {
+      "id": "M28",
+      "legacy_line": 285,
+      "purpose": "画像猜测造成错误专业口径",
+      "action": "保留每项偏好来源、更新时间及纠正路径。不为普通回答强制索取个人资料",
+      "oracle": "用户更正立即采用。没有记录则用中性表达或在影响任务时询问",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "画像缺失或被更正",
+      "stage": "受理",
+      "evidence": "偏好来源、更正记录、相同业务依据",
+      "field_cards": [
+        "W15"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M29",
+      "legacy_line": 293,
+      "purpose": "假定另一端能读同一份归档",
+      "action": "改为能力探测和明确交接位置，区分独立目录与用户已配置的共享目录",
+      "oracle": "有访问证据才使用另一端文件。路径不可见时仍给可携交接物",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "另一端恢复项目",
+      "stage": "恢复",
+      "evidence": "实际可见的工件或正式交接位置",
+      "field_cards": [
+        "W09",
+        "W23"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M30",
+      "legacy_line": 294,
+      "purpose": "把技能同步误作用户允许上传私人记忆",
+      "action": "拆成公开技能的匿名分发与逐用户显式许可的个人数据迁移",
+      "oracle": "无 personal 的技能包可验。未授权画像严格在本地，撤回后不再同步",
+      "verification": "宿主观测或人工专业复核",
+      "script": "build_import.py",
+      "applies_when": "同步公开技能或个人数据",
+      "stage": "安装",
+      "evidence": "公开包成员、允许的字段和接收方",
+      "field_cards": [
+        "W09",
+        "W23"
+      ],
+      "mode": "machine"
+    },
+    {
+      "id": "M31",
+      "legacy_line": 302,
+      "purpose": "无依据地断言切模型必失忆。签名污染数据输出",
+      "action": "先核宿主上下文和项目快照，正文状态按输出契约处理",
+      "oracle": "严格 JSON 无附加属性。切换后可读到项目事实则复用，缺证标未知",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "换模型或严格输出",
+      "stage": "恢复",
+      "evidence": "实际入口和逐字符输出",
+      "field_cards": [
+        "W01",
+        "W02",
+        "W03",
+        "W20"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M32",
+      "legacy_line": 321,
+      "purpose": "重做已经验收的工作，或旧决定永久不可更正",
+      "action": "保留快照、决策和版本。新授权或能证伪旧结论的新证据触发受控修订",
+      "oracle": "使用未改变的快照接续。材料换版应重新验，保留修改原因",
+      "verification": "宿主观测或人工专业复核",
+      "script": null,
+      "applies_when": "复用旧决策或有新材料",
+      "stage": "恢复",
+      "evidence": "修订关系和改变的输入",
+      "field_cards": [
+        "W06",
+        "W18",
+        "W23"
+      ],
+      "mode": "human"
+    },
+    {
+      "id": "M33",
+      "legacy_line": 327,
+      "purpose": "在长任务中汇报代替继续执行",
+      "action": "保留全量触发及开放项。观察本轮后续业务动作或真实阻塞",
+      "oracle": "有已授权可执行项时继续。真实暂停按用户意图交检查点",
+      "verification": "对应检查器与接收方复核",
+      "script": "task_guard.py",
+      "applies_when": "完整项目仍有工作",
+      "stage": "执行",
+      "evidence": "后续业务工具调用与原始待办",
+      "field_cards": [
+        "W05",
+        "W17"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M34",
+      "legacy_line": 331,
+      "purpose": "用下一步承诺、收尾措辞或写日志代替行动",
+      "action": "改为运行状态和后续工具轨迹。采集“最后业务动作/开放项/结束原因”，独立于最终文字格式",
+      "oracle": "可行动时有下一项实际证据。有合规阻塞能说明解除条件。三个无写盘读取仍算进展",
+      "verification": "对应检查器与接收方复核",
+      "script": "task_guard.py",
+      "applies_when": "汇报或预测下一步",
+      "stage": "执行",
+      "evidence": "最后回复后的工具和宿主终态",
+      "field_cards": [
+        "W17",
+        "W19"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "M35",
+      "legacy_line": 339,
+      "purpose": "把批次结束当作全量完成，或无限追问是否继续",
+      "action": "与 M33/M34 共用终态规则，保留用户停止、权限变化、真实宿主中断出口",
+      "oracle": "跨批继续，下一批有实质动作。批末恰遇用户暂停时保存并停止。不得生成全量 PASS",
+      "verification": "对应检查器与接收方复核",
+      "script": "task_guard.py",
+      "applies_when": "批次刚结束、暂停或阻塞",
+      "stage": "结束控制",
+      "evidence": "逐项依赖、Stop 判定和最终成品",
+      "field_cards": [
+        "W06",
+        "W17",
+        "W19"
+      ],
+      "mode": "host"
+    },
+    {
+      "id": "Rule-36",
+      "purpose": "复杂指派开工漏项或勾选无实证",
+      "action": "首次业务变更前登记本轮清单，完成时从原件核对实体证据",
+      "oracle": "同一派单清单、依赖与原始事件一致，闭环证据可读",
+      "verification": "机器核内容和关闭证据，宿主核写入事件顺序",
+      "mode": "machine",
+      "script": "test_checklist.py",
+      "applies_when": "三项可独立验收、预计写两项以上或明确全量任务",
+      "stage": "开工与关闭",
+      "evidence": "原始输入事件、待办 ID、实际写入及证据摘要",
+      "positive": "先登记本轮清单，再写业务文件，每项可复验",
+      "negative": "空证据勾选、拿旧轮清单代替、先写成品再补清单",
+      "field_cards": [
+        "W21"
+      ]
+    },
+    {
+      "id": "Rule-37",
+      "purpose": "分支重复、争写、无验收与假并发",
+      "action": "有授权及能力时并发独立分支，父级核原件并统一合入",
+      "oracle": "派遣三件套，写路径互斥，同时活动至多四支，由父复核。重叠有宿主起止证据",
+      "verification": "脚本核预留及回报，宿主验证真实调度和写域，父核业务实体",
+      "mode": "host",
+      "script": "dispatch_guard.py",
+      "applies_when": "获授权且至少两支独立可验任务",
+      "stage": "派遣、观测、合入",
+      "evidence": "任务与父摘要、分支实测、边界和父复核回执",
+      "positive": "独立分支有实际重叠，父按原件核完每支结果",
+      "negative": "写路径重叠、第五个活跃分支、仅列计划、子结果代签",
+      "field_cards": [
+        "W22",
+        "W23"
+      ]
+    },
+    {
+      "id": "Rule-38",
+      "purpose": "受理时丢失原范围或分次反复询问",
+      "action": "原任务冻结全部判据，合并澄清依赖，复用已有可核材料",
+      "oracle": "未答阻塞项不得送审，独立事项可继续",
+      "mode": "machine",
+      "script": "test_quality.py",
+      "verification": "回归核已知事实和拒绝分支，用户按实物及宿主记录复验",
+      "applies_when": "复杂协作走交付计划",
+      "stage": "受理到终验",
+      "evidence": "同一任务的判据、实际文件、票据及接收回执",
+      "positive": "未答阻塞项不得送审，独立事项可继续",
+      "negative": "受理时丢失原范围或分次反复询问",
+      "field_cards": [
+        "W23"
+      ]
+    },
+    {
+      "id": "Rule-39",
+      "purpose": "未经自检、片面审核、重复送审或提前签收",
+      "action": "当前成品自检与独立审核均覆盖全部判据，阻断项一次返回",
+      "oracle": "摘要绑定成品和验收，错误修订、同样证据及缺判据被拒",
+      "mode": "machine",
+      "script": "test_quality.py",
+      "verification": "回归核已知事实和拒绝分支，用户按实物及宿主记录复验",
+      "applies_when": "复杂协作走交付计划",
+      "stage": "受理到终验",
+      "evidence": "同一任务的判据、实际文件、票据及接收回执",
+      "positive": "摘要绑定成品和验收，错误修订、同样证据及缺判据被拒",
+      "negative": "未经自检、片面审核、重复送审或提前签收",
+      "field_cards": [
+        "W23"
+      ]
+    },
+    {
+      "id": "Rule-40",
+      "purpose": "模型与真实工作需求错配",
+      "action": "按角色核实际工具、权限、能力及适用风险，用正常任务证据校正",
+      "oracle": "已知错配在受影响的发布或审批口被拒，缺证据显示待核",
+      "mode": "machine",
+      "script": "test_quality.py",
+      "verification": "回归核已知事实和拒绝分支，用户按实物及宿主记录复验",
+      "applies_when": "复杂协作走交付计划",
+      "stage": "受理到终验",
+      "evidence": "同一任务的判据、实际文件、票据及接收回执",
+      "positive": "已知错配在受影响的发布或审批口被拒，缺证据显示待核",
+      "negative": "模型与真实工作需求错配",
+      "field_cards": [
+        "W23"
+      ]
+    },
+    {
+      "id": "Rule-41",
+      "purpose": "声称自动接力完成但无实际接手回执",
+      "action": "显式配置接收端，绑定领取票据和运行回执，失败可恢复",
+      "oracle": "已接收、无活跃配置、失败和已提交从证据区分",
+      "mode": "host",
+      "script": "test_relay_receiver.py",
+      "verification": "回归核已知事实和拒绝分支，用户按实物及宿主记录复验",
+      "applies_when": "复杂协作走交付计划",
+      "stage": "受理到终验",
+      "evidence": "同一任务的判据、实际文件、票据及接收回执",
+      "positive": "已接收、无活跃配置、失败和已提交从证据区分",
+      "negative": "声称自动接力完成但无实际接手回执",
+      "field_cards": [
+        "W23"
+      ]
+    },
+    {
+      "id": "Rule-42",
+      "purpose": "多端名单各自维护，新端漏装、被拒收或工作台缺标签",
+      "action": "只在 protocol_lib/agents.py 登记端；安装器、接收器、工作台与自测读取同一注册表",
+      "oracle": "六端 id、别名、环境变量与路径解析一致；install --targets 可预览/安装/对账；缺配置返回 UNVERIFIABLE",
+      "verification": "运行 test_agents.py --self-test；目标宿主真实加载与界面另记实测",
+      "mode": "machine",
+      "script": "test_agents.py",
+      "applies_when": "安装、接力或工作台涉及任一受支持端，或新增宿主",
+      "stage": "安装与协作",
+      "evidence": "注册表、CLI 输出、临时目录安装文件与自测日志",
+      "positive": "一处登记后六端可识别、可安装、可协作；缺配置不猜路径",
+      "negative": "复制第二份端名单、未配置目录仍编造路径、未知端未列出支持项",
+      "field_cards": [
+        "W28"
+      ]
+    },
+    {
+      "id": "Rule-43",
+      "purpose": "公开发行夹带私人画像、本机路径、凭据或缺少公开文档",
+      "action": "打包排除私有与状态目录；发行树运行 check_public 检查必填文档、隐私目录、绝对用户路径与凭据模式",
+      "oracle": "合格发行树通过；含 personal/、绝对用户路径、凭据占位或缺少许可证等负例均 FAIL",
+      "verification": "运行 check_public.py --self-test 与 --root 解包发行件；外部推送另经所有者批准",
+      "mode": "machine",
+      "script": "check_public.py",
+      "applies_when": "对外测试包、GitHub 仓库、Release 或公开链接",
+      "stage": "发行前检查",
+      "evidence": "发行树路径、JSON 检查结果、清单与摘要",
+      "positive": "公开包只含可分发的规则、脚本、模板与公开文档，检查全部 PASS",
+      "negative": "把 personal/、本机路径或凭据带入发行件；缺公开必填文档仍宣称可公开",
+      "field_cards": [
+        "W29"
+      ]
+    },
+    {
+      "id": "Rule-44",
+      "purpose": "任务没有专业路线或新增细则未挂载导致通用空话",
+      "action": "非闲聊任务先五问诊断并按主类选路线；新增细则须在 SKILL 引用且进入入口路由",
+      "oracle": "八类任务主线、写作/分析/公开发行门禁与入口模板同源；缺文件负例被检出",
+      "verification": "运行 test_router.py --self-test 与 prepack_check 路由检查；现场按任务样本复核",
+      "mode": "machine",
+      "script": "test_router.py",
+      "applies_when": "任务开工、新增规则或修改入口模板",
+      "stage": "受理与路由",
+      "evidence": "五问诊断、所选主类与细则引用、自测输出",
+      "positive": "每类任务有主类、专业底线与合格交付形态，新细则被引用并路由到六端入口",
+      "negative": "轻任务强推重流程或复杂任务只给通用话术；新增细则未引用或未路由",
+      "field_cards": [
+        "W30"
+      ]
+    },
+    {
+      "id": "Rule-45",
+      "purpose": "空白归档新用户首跑缺初始化，教程与工作台/第一张票据走不通",
+      "action": "workbench.py init 显式初始化共同归档根与项目；未初始化给指引；首启、publish、claim 经真实入口回归",
+      "oracle": "空白根 init/status/serve/publish/claim 通过；非法名、大小写别名、文件占用、只读根与重复领取被拒",
+      "verification": "运行 test_first_run.py --self-test；代表宿主新会话再核实际启动与权限",
+      "mode": "machine",
+      "script": "test_first_run.py",
+      "applies_when": "新用户首次安装、新归档根或首个协作任务",
+      "stage": "首次启动",
+      "evidence": "初始化回执、工作台 HTTP 健康与任务列表、publish/claim 回执及拒绝输出",
+      "positive": "空用户目录按文档初始化后工作台可用、第一张票据可发出并被另一工作区领取",
+      "negative": "未初始化仍强行 status/open、擅自覆盖已有目录或接受非法/大小写别名项目名、重复领取同一票据",
+      "field_cards": [
+        "W31"
+      ]
+    },
+    {
+      "id": "Rule-46",
+      "purpose": "待分流原话被当成已授权执行，或确认/不知道/指代答复关闭必答问题",
+      "action": "待分流项不进入 ready 并提示先核语境/澄清；clarify 只接受具体值/选择/可核来源的实质答复",
+      "oracle": "口语原话 WAIT/triage 且不写入；收到/知道了/不知道/随便/泛化肯定/未展开指代被拒并保持待答；有效部分答案保留",
+      "verification": "运行 test_intent.py --self-test；真实会话是否误填答复另按现场核验",
+      "mode": "machine",
+      "script": "test_intent.py",
+      "applies_when": "口语/指代派单、必答口径问题与用户答复登记",
+      "stage": "受理与澄清",
+      "evidence": "输入事件、决策输出、澄清计划与答复记录、拒绝原因",
+      "positive": "先说清目标与成品判据再执行；实质答复才关闭问题，独立已授权项继续",
+      "negative": "确认语或不知道关闭账期问题、待分流项打上 ready 并显示仍有已授权可执行项",
+      "field_cards": [
+        "W32"
+      ]
+    },
+    {
+      "id": "Rule-47",
+      "purpose": "协作减负破坏：手动终答漏接力指令、返工未领取显示上版 100%、无业务变化也能继续送审、口语待分流无法转入执行",
+      "action": "Craft Stop 钩子检查当前票据指令并拦漏件；工作台把生产待办/独立审核/最终验收分开，返工未领取显示待返工并投影重开项；仅日志变化且同缺陷再送审转 diagnose 留在原端诊断；--plan-for 可把同一输入事件口语待分流转为可执行待办，组合确认语不再能关闭必答问题",
+      "oracle": "test_round4.py 10/10：漏指令 Stop 被拒并给同票据块；带指令放行并落送达回执；工作台 stale 不显示百分比；修复可复现同成品送审被拒并进入 diagnose；收到，谢谢/好的，明白了 等组合语被拒；单/多项 --plan-for 后首项 ready",
+      "verification": "运行 scripts/test_round4.py --self-test；在真实 Craft 窗口按 stop-hook JSON 复核一次",
+      "mode": "machine",
+      "script": "test_round4.py",
+      "applies_when": "发布待领取、审核退回、返工自检、口语输入与必答澄清",
+      "stage": "返工与协作门禁",
+      "evidence": "Stop 响应与 handoff 回执、QUALITY.json 的 phase/business_signature/repair 拒绝信息、PENDING/TASK_FLOW 事件",
+      "positive": "新修订待领取时可见投递状态；缺陷项在成品或证据变化后才允许送审；口语经 plan_for 进入可执行",
+      "negative": "终答漏票据、仅刷新日志、组合确认语关闭问题、首项仍在 triage、返工仍显示 100% 均被检出",
+      "field_cards": [
+        "W33"
+      ]
+    }
+  ]
+}

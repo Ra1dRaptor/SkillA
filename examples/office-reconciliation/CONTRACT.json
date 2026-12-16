@@ -1,0 +1,27 @@
+{
+  "task_id": "示例-O-105",
+  "revision": "1",
+  "line": "O",
+  "required": [
+    {
+      "id": "O-01",
+      "check": "ledger_total",
+      "expect": {
+        "file": "流水.csv",
+        "total": "105.00",
+        "minor_units": 2,
+        "deliverable": "对账单.md",
+        "display_unit": "元"
+      }
+    },
+    {
+      "id": "O-02",
+      "check": "files_present",
+      "expect": {
+        "files": [
+          "对账单.md"
+        ]
+      }
+    }
+  ]
+}

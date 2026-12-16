@@ -1,0 +1,21 @@
+# 本机私有与运行产物（绝不可进公开发行包）
+personal/
+.private/
+.protocol-state/
+.erp-handoffs/
+.local-changes/
+.portable_sandbox/
+.ruleselftest_sandbox/
+__pycache__/
+*.pyc
+*.pyo
+*.bak-*
+*.tmp-*
+.stage-*
+.old-*
+.env
+.env.*
+.DS_Store
+Thumbs.db
+/dist/
+/交付物/

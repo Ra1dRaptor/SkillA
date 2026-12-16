@@ -1,0 +1,770 @@
+"""Freeze a delivery brief and bind independent review to verified production files."""
+import re
+from pathlib import Path
+
+from dispatch_guard import identifier, key, local
+from . import checklist, role_fit, state, workbench_progress
+
+FILE = 'QUALITY.json'
+ACK_REPLY = re.compile(r'^(?:收到|知道了?|好的?|好吧|行吧|可以吧|行|好|嗯+|哦+|谢谢|多谢|明白|了解|懂了|ok(?:ay)?|noted|got it|sure|thanks?|thx|可以)[。.!！,，、;；~～\s]*$', re.I)
+NONANSWER_REPLY = re.compile(r'^(?:我|这个|这)?(?:也)?(?:不知道|不清楚|不确定|没想好|没想法|没意见|不懂|不晓得|随便|都行|都可以|看你|你定|你决定|你看着办|先做能做的|先做别的|先做其他|按你说的|按你的来|继续|先继续|先做|idk|dunno|whatever|up to you|no idea|anything|either)(?:吧|啊|呀|呢|哦|就行|就可以|算了)?[。.!！,，、;；~～\s]*$', re.I)
+REFERRING_REPLY = re.compile(r'^(?:按|照|用|同)?(?:上回|上次|之前|前面|原来|老样子)(?:那个|那个就行|说的|选的|的)?[。.!！,，、;；~～\s]*$', re.I)
+YESNO_REPLY = re.compile(r'^(?:是|是的|对|对的|要|需要|可以|行|好|好的|否|不是|不对|不要|不需要|不行|yes|no|y|n)[。.!！,，、;；~～\s]*$', re.I)
+CHOICE_QUESTION = re.compile(r'(?:还是|哪一个|哪个|哪一份|哪份|哪个月|哪日|哪一种|哪种|多少|几月|几号|何时|什么时候|where|which|what|how much|how many|when|choose|prefer|\bor\b)', re.I)
+PLACEHOLDER_SOURCE = {'ack-only', 'ack', 'unknown', 'test', 'none', 'n/a', 'na', '-', 'tbd', 'placeholder', 'todo'}
+
+
+ACK_TOKEN = re.compile(r'^(?:收到|知道|好|好吧|行吧|可以吧|行|嗯+|哦+|谢谢|多谢|明白|了解|懂|没问题|没问题了|ok(?:ay)?|noted|got it|sure|thanks?|thx|可以|对|是的|谢了|辛苦了|辛苦了您|thank you|roger|copy)(?:了|啊|呀|的|呢|哈|啦|嗷|哇|您|你)?$', re.I)
+ACK_SEPARATOR = re.compile(r'[\s。.!！,，、;；~～/\\|·•…—\-]+')
+
+
+def _ack_only(compact):
+    """True when the whole reply is acknowledgment/pleasantry (any order, repeats, no separators)."""
+    s = ACK_SEPARATOR.sub('', compact.strip())
+    if not s or len(s) > 40:
+        return False
+    n = len(s)
+    reachable = [False] * (n + 1)
+    reachable[0] = True
+    for i in range(n):
+        if not reachable[i]:
+            continue
+        for j in range(i + 1, n + 1):
+            if not reachable[j] and ACK_TOKEN.fullmatch(s[i:j]):
+                reachable[j] = True
+    return reachable[n]
+
+
+def answer_problem(question, answer, source):
+    """Return why a clarification reply is not usable, or None when it states an answer."""
+    text_value = ' '.join(str(answer).split()).strip()
+    compact = re.sub(r'[\s。.!！,，、;；~～]+$', '', text_value)
+    source_value = ' '.join(str(source).split()).strip()
+    if not source_value or source_value.casefold() in PLACEHOLDER_SOURCE:
+        return '缺少可追溯答复来源（填写用户消息或原件位置）'
+    if ACK_REPLY.fullmatch(compact) or _ack_only(compact):
+        return '仅为确认/寒暄，没有回答问题'
+    if NONANSWER_REPLY.fullmatch(compact):
+        return '未给出选择、事实或明确的默认值委托；不知道不等于已确认'
+    if REFERRING_REPLY.fullmatch(compact):
+        return '指代未展开；请从唯一原件或历史消息解析出具体值并注明出处'
+    if not re.search(r'[\w\u4e00-\u9fff]', compact):
+        return '答复没有可核内容'
+    if CHOICE_QUESTION.search(str(question)) and YESNO_REPLY.fullmatch(compact):
+        return '该问题是选择/开放口径，不能只用泛化肯定词回答；请给具体选项或值'
+    return None
+
+
+def text(value, name):
+    if not isinstance(value,str) or not value.strip():
+        raise ValueError('缺少'+name)
+    return value.strip()
+
+
+def rows(value, name):
+    if not isinstance(value,list) or any(not isinstance(row,dict) for row in value):
+        raise ValueError(name+'须为记录数组')
+    result = {text(row.get('id'),'事项 ID'):row for row in value}
+    if len(result)!=len(value):
+        raise ValueError(name+'的事项 ID 重复')
+    return result
+
+
+def distinct_text(value, name):
+    if not isinstance(value,list):
+        raise ValueError(name+'须为数组')
+    values = [text(item,name) for item in value]
+    if len(set(values))!=len(values):
+        raise ValueError(name+'含重复项')
+    return values
+
+
+def load(base):
+    path = state.native_path(base/local(base,FILE))
+    if not path.is_file():
+        return None
+    value = state.read_json(path)
+    if value.get('schema')!=1 or value.get('task')!=base.name:
+        raise ValueError('交付计划与当前任务不一致')
+    return value
+
+
+def store(base, data):
+    state.atomic_file(base/local(base,FILE),state.canonical(data)+b'\n')
+
+
+def amendment_intake(work, task, session, added):
+    verified = []
+    for path in (work/'.protocol-state/intake').glob('*.json'):
+        row = state.read_json(path)
+        if row.get('task_id')!=task or row.get('session')!=session or not row.get('item_id'):
+            continue
+        items = {row['item_id'],*(entry['id'] for entry in row.get('checklist',[]))} & added
+        if items and path.stem==row.get('key'):
+            verified.append({'path':path.relative_to(work).as_posix(),'sha256':state.file_sha(path),'items':sorted(items)})
+    return sorted(verified,key=lambda row:row['path'])
+
+
+def verify_contract_revision(old_file, work, data):
+    """Allow the authorized set of supplemental checks while retaining the frozen checks."""
+    new_file = work/'CONTRACT.json'
+    if not data or not data.get('amendments') or not new_file.is_file():
+        raise ValueError('保留原合同，业务新增须关联同一任务的用户输入和合同修订')
+    original, revised = state.read_json(old_file),state.read_json(new_file)
+    fixed = [{k:v for k,v in value.items() if k not in ('required','revision')} for value in (original,revised)]
+    old_checks, new_checks = (rows(value['required'],'合同判据') for value in (original,revised))
+    if original['revision']==revised['revision'] or fixed[0]!=fixed[1] or any(new_checks.get(k)!=v for k,v in old_checks.items()):
+        raise ValueError('合同修订须递进版本并保留原合同条件与已冻结检查')
+    old_ids = {ident for row in old_checks.values() for ident in row.get('pending_ids',[row['id']])}
+    extra_checks = [row for ident,row in new_checks.items() if ident not in old_checks]
+    added = {ident for row in extra_checks for ident in distinct_text(row.get('pending_ids',[row['id']]),'合同待办')}
+    consent = set()
+    for amendment in data['amendments']:
+        for event in amendment.get('intake',[]):
+            path = state.runtime_file(work,event['path'])
+            if not path.is_file() or state.file_sha(path)!=event['sha256']:
+                continue
+            consent.update(event['items'])
+    if not added or added & old_ids or added - (consent & set(data['plan']['items'])):
+        raise ValueError('合同新增检查须逐项映射本任务已登记的用户新派单')
+
+
+def prepare(base, work, actor, session, request, published=False):
+    producer, reviewer = (identifier(request.get(role)) for role in ('producer','reviewer'))
+    if producer==reviewer:
+        raise ValueError('产出与独立审核须由两个明确的角色负责')
+    wanted = distinct_text(request.get('items'),'全任务验收项')
+    names = [local(work,name) for name in distinct_text(request.get('artifacts'),'最终成品路径')]
+    reserved = {'pending.md','task_flow.json','handoff.md','session_log.md','contract.json','verify.json','relay.origin.json'}
+    if (not names or len(set(map(key,names))) != len(names)
+            or any(key(name.split('/')[0]) in reserved or name.split('/')[0].startswith('.') for name in names)):
+        raise ValueError('给出明确的业务成品路径，工作记录另存')
+    queue, _, valid = workbench_progress.queue(work)
+    frozen = {row['id']:row['criterion'] for row in queue}
+    if not valid or not wanted or set(wanted)!=set(frozen) or any(not frozen[ident] for ident in wanted):
+        raise ValueError('先在原待办逐项登记全部验收判据，并列出全部业务待办 ID')
+    questions = {}
+    for ident,row in rows(request.get('questions',[]),'集中澄清').items():
+        affected = distinct_text(row.get('items',[]),'待答影响的事项')
+        if set(affected)-set(wanted):
+            raise ValueError('待答问题须关联原待办 '+ident)
+        questions[ident] = {'id':ident,'question':text(row.get('question'),'待澄清的问题'),
+                            'why':text(row.get('why'),'需用户回答的原因'),'items':affected}
+    plan = {'goal':text(request.get('goal'),'最终目标'),'producer':producer,'reviewer':reviewer,
+            'items':{ident:frozen[ident] for ident in wanted},'artifacts':names,'questions':questions,
+            'assumptions':distinct_text(request.get('assumptions',[]),'可逆假设')}
+    budget = round_budget(request.get('round_budget'))
+    if budget:
+        plan['round_budget'] = budget
+    previous = load(base)
+    assignment = role_fit.normalize(request.get('assignment',{}),plan,lambda reference:evidence(work,reference))
+    if previous:
+        original_assignment = fit(previous)
+        if previous['plan']==plan:
+            if 'assignment' in request and assignment!=original_assignment:
+                raise ValueError('已登记的分工通过 assign 更新，保留当前判据')
+            return previous
+        original = previous['plan']
+        swapped = any(original[name]!=plan[name] for name in ('producer','reviewer'))
+        if original['goal']!=plan['goal'] or published and swapped:
+            raise ValueError('沿用原任务目标。已发布后在现有角色下调整实际模型配置。')
+        if swapped and (not assignment['roles']['producer']['observed'] or not assignment['roles']['reviewer']['observed']):
+            raise ValueError('调整未开工的角色时登记两端现有配置及能力证据')
+        if not swapped and 'assignment' in request and assignment!=original_assignment:
+            raise ValueError('业务范围修订与配置调整分别登记')
+        updated = {'schema':1,'task':base.name,'plan':plan,'answers':{ident:answer for ident,answer in previous['answers'].items()
+                   if original['questions'].get(ident)==questions.get(ident)},'started_at':previous['started_at'],
+                   'workspace':previous['workspace'],'coordinator':previous['coordinator'],'session':previous['session'],
+                   'assignment':assignment if swapped else original_assignment}
+        added = set(plan['items'])-set(original['items'])
+        events = amendment_intake(work,base.name,session,added)
+        updated['amendments'] = [*previous.get('amendments',[]),{'previous':original,'at':state.stamp(),
+                                 'source':text(request.get('change_source'),'明确变更要求的用户消息或外部依赖证据'),
+                                 'intake':events}]
+        if previous.get('assignment_history'):
+            updated['assignment_history'] = previous['assignment_history']
+        store(base,updated)
+        return updated
+    data = {'schema':1,'task':base.name,'plan':plan,'answers':{},'started_at':state.stamp(),
+            'workspace':str(work),'coordinator':actor,'session':session,'assignment':assignment}
+    store(base,data)
+    return data
+
+
+DEFAULT_MAX_REVIEW_ROUNDS = 3
+
+
+def round_budget(raw):
+    """Normalize the agreed review-round budget; default 3 (1 review + 2 repair rounds)."""
+    if raw is None or raw == {}:
+        return {'max_review_rounds': DEFAULT_MAX_REVIEW_ROUNDS,
+                'note': '默认：1 轮独立审核 + 最多 2 轮返工；超过即请用户裁定'}
+    if not isinstance(raw, dict) or type(raw.get('max_review_rounds')) is not int or raw['max_review_rounds'] < 1:
+        raise ValueError('round_budget 须为 {max_review_rounds: 正整数, note: 可选说明}')
+    note = raw.get('note')
+    return {'max_review_rounds': raw['max_review_rounds'],
+            'note': note if isinstance(note, str) and note.strip() else '用户约定的评审轮次上限'}
+
+
+def unanswered(data):
+    return [question for ident,question in data['plan']['questions'].items() if ident not in data['answers']]
+
+
+def clarify(base, data, request):
+    answer_rows = rows(request.get('answers'),'用户答复')
+    if not answer_rows or set(answer_rows)-set(data['plan']['questions']):
+        raise ValueError('答复须关联本轮预先登记的问题')
+    answers = {}
+    rejected = []
+    for ident,row in answer_rows.items():
+        value = text(row.get('answer'),'已核的答复')
+        source = text(row.get('source'),'当前用户消息或原件位置')
+        problem = answer_problem(data['plan']['questions'][ident].get('question',''), value, source)
+        if problem:
+            rejected.append(f'{ident}（{problem}）')
+            continue
+        answers[ident]={'answer':value,'source':source}
+    if rejected:
+        raise ValueError('以下答复不能关闭待答问题，原待答状态已保留：' + '；'.join(sorted(rejected)))
+    for ident in set(answers)&set(data['answers']):
+        if answers[ident]!=data['answers'][ident]:
+            raise ValueError('已收到的答复有变化，请先登记用户修订及适用范围 '+ident)
+    data = {**data,'answers':{**data['answers'],**answers}}
+    store(base,data)
+    return data
+
+
+def evidence(work, reference):
+    path, _ = checklist.evidence_reference(reference)
+    name = local(work,path.replace(chr(92),'/'))
+    return {'reference':reference,'path':name,'sha256':checklist.evidence(work,reference),
+            'file_sha256':state.file_sha(work/name)}
+
+
+
+def fit(data):
+    return data.get('assignment') or role_fit.normalize({},data['plan'],None)
+
+
+def recorded_model(base, work, actor, session, ticket):
+    # An activity signal describes a session. It does not establish a task-specific capability level.
+    marks = []
+    for path in (base/'activity').glob('*.json'):
+        row = state.read_json(path)
+        if ((row.get('agent'),row.get('session'),row.get('binding_ticket'),row.get('workspace')) ==
+                (actor,session,ticket,str(work)) and row.get('model') not in (None,'','未知','unknown')):
+            marks.append(row)
+    return max(marks,key=lambda row:row['at'])['model'] if marks else None
+
+
+def require_current(base, data, work, actor, session, ticket, duty):
+    assignment = fit(data)
+    role_fit.require(assignment,duty)
+    expected = assignment['roles'][duty]
+    actual = data.get('role_runs',{}).get(duty,{})
+    if any((expected['observed'],expected['needs'],expected['minimum'] is not None)):
+        if ((actual.get('agent'),actual.get('session'),actual.get('ticket'))!=(actor,session,ticket)
+                or actual.get('profile')!=expected['observed']):
+            raise ValueError('当前领取会话缺少实际模型配置证据。用本轮配置与工具记录执行 assign 或随核验提交 configuration。')
+        profile = expected['observed']
+        pending = [need for need in expected['needs'] if profile['capabilities'].get(need) is not True]
+        if pending or expected['minimum'] is not None and profile['level'] is None:
+            raise ValueError('本职责的必需能力尚未核实 '+ '、'.join(pending or ['任务能力级别']))
+        if (duty=='reviewer' and assignment['review_mode']=='judgment' and profile['level'] is None
+                and assignment['roles']['producer']['observed'].get('level') is not None):
+            raise ValueError('本轮存在可比的生产端能力证据，请核实当前审核端的同口径能力')
+        proof = profile['evidence']
+        if evidence(work,proof['reference'])!=proof:
+            raise ValueError('本次模型配置证据已变化，请补当前原件并复验')
+    model = recorded_model(base,work,actor,session,ticket)
+    if model and expected['observed'] and model != expected['observed']['model']:
+        raise ValueError('当前会话模型「'+model+'」与该职责已登记配置不一致，请更新当前配置后继续')
+
+
+def assign(base, data, work, actor, session, ticket, request, past):
+    previous = fit(data)
+    updated = role_fit.update(previous,request.get('roles'),lambda reference:evidence(work,reference))
+    reason = text(request.get('source'),'分工变更的当前依据及授权')
+    if past.get('quality',{}).get('phase')=='reviewing' and 'producer' in request['roles']:
+        raise ValueError('审核阶段保留原生产会话及成品的配置记录')
+    runs = dict(data.get('role_runs',{}))
+    for duty in request['roles']:
+        selected = updated['roles'][duty]
+        if selected['agent']!=actor:
+            continue
+        profile = selected['observed']
+        run = {'agent':actor,'session':session,'ticket':ticket,'profile':profile}
+        old = runs.get(duty,{})
+        if old and (old['session'],old['ticket'])!=(session,ticket) and old['profile']['evidence']['sha256']==profile['evidence']['sha256']:
+            raise ValueError('当前会话的分工证据须来自本次实际运行 '+duty)
+        # Persist confirmed mismatches as well so that other entrypoints and the workbench see them.
+        runs[duty] = run
+    if updated!=previous or runs!=data.get('role_runs',{}):
+        record = {'at':state.stamp(),'agent':actor,'session':session,'source':reason,'previous':previous}
+        data = {**data,'assignment':updated,'role_runs':runs,'assignment_history':[*data.get('assignment_history',[]),record]}
+        store(base,data)
+    return data
+
+
+def file_records(work, names):
+    found = {}
+    for candidate in names:
+        name = local(work,candidate)
+        path = state.native_path(work/name)
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError('缺少可核验的最终成品 '+name)
+        found[name] = state.file_sha(path)
+    return found
+
+
+def current_result(work, plan):
+    queue, _, valid = workbench_progress.queue(work)
+    by_id = {row['id']:row for row in queue}
+    if not valid or set(by_id)!=set(plan['items']):
+        raise ValueError('验收待办范围有变，请从用户要求核对并登记适用判据')
+    proofs = {}
+    for ident, criterion in plan['items'].items():
+        row = by_id.get(ident)
+        if not row or criterion!=row.get('criterion') or not row['verified']:
+            raise ValueError('任务尚未通过原冻结判据 '+ident)
+        proofs[ident] = evidence(work,row['evidence'])
+    return {'artifacts':file_records(work,plan['artifacts']),'proofs':proofs}
+
+
+def final_artifacts(work, plan, included):
+    """Include every file under the existing business delivery folder in the candidate."""
+    found = set(plan['artifacts'])
+    folder = state.native_path(work/'交付物')
+    root = state.native_path(work)
+    if folder.is_dir():
+        found.update(path.relative_to(root).as_posix() for path in folder.rglob('*') if path.is_file())
+    if included:
+        found.update(name for name in included if name.startswith('交付物/'))
+    return file_records(work,sorted(found))
+
+
+def binding(work, plan, check_rows):
+    result = current_result(work,plan)
+    result['artifacts'] = final_artifacts(work,plan,())
+    result['checks'] = {ident:evidence(work,row['evidence']['reference']) for ident,row in check_rows.items()}
+    return result
+
+
+def signature(value):
+    return state.sha(state.canonical([value['artifacts'],{ident:row['sha256'] for ident,row in value['proofs'].items()},
+                                      {ident:row['sha256'] for ident,row in value['checks'].items()}]))
+
+
+def business_signature(value):
+    """Digest of business deliverables only (final artifacts bytes). Logs and closing evidence changes do NOT count."""
+    return state.sha(state.canonical(value.get('artifacts') or {}))
+
+
+def proof_signature(value):
+    """Deliverables plus criterion evidence files; used for cycle bookkeeping, not 'business progress'."""
+    return state.sha(state.canonical([value.get('artifacts') or {}, {ident:row['sha256'] for ident,row in (value.get('proofs') or {}).items()}]))
+
+
+KINDS = ('defect', 'evidence')
+ACCEPT_TERMS = {'defect': ('fail', '失败', '未通过', '不符合', '错误', '阻断'), 'evidence': ('unverifiable', '缺证', '证据不足', '无法核验')}
+_WHITESPACE = re.compile(r'\s+')
+_NORM_PUNCT = re.compile(r'[\s，,。.;；:：!?！？"\'“”‘’()（）\[\]{}/\\]+')
+
+
+def _bigrams(text):
+    s = _NORM_PUNCT.sub('', str(text).casefold())
+    return {s[i:i+2] for i in range(len(s)-1)} if len(s) > 2 else ({s} if s else set())
+
+
+def _same_issue(entry, row):
+    """Whether a reviewer finding repeats a known blocker: same affected object/entry and failed criterion."""
+    if not isinstance(row, dict):
+        return False
+    for key, other in (('object', 'object'), ('entry', 'entry'), ('expected', 'expected')):
+        a, b = entry.get(key), row.get(key)
+        if isinstance(a, str) and isinstance(b, str) and a.strip() and b.strip():
+            na, nb = ' '.join(a.split()).casefold(), ' '.join(b.split()).casefold()
+            if na == nb or (_bigrams(a) and _bigrams(b) and len(_bigrams(a) & _bigrams(b)) >= max(1, min(len(_bigrams(a)), len(_bigrams(b))) // 2)):
+                return True
+    for key in ('ids',):
+        a = set(entry.get(key) or []) & set(row.get(key) or [])
+        if a and len(a) >= max(1, min(len(entry.get(key) or []), len(row.get(key) or []))):
+            return True
+    obs_a, obs_b = entry.get('observation'), row.get('observation')
+    exp_a, exp_b = entry.get('expected'), row.get('expected')
+    if isinstance(obs_a, str) and isinstance(obs_b, str):
+        for a, b in ((obs_a, obs_b), (exp_a, exp_b)):
+            if not isinstance(a, str) or not isinstance(b, str):
+                continue
+            na, nb = _NORM_PUNCT.sub('', a.casefold()), _NORM_PUNCT.sub('', b.casefold())
+            if len(na) >= 4 and len(nb) >= 4 and (na == nb or na in nb or nb in na):
+                return True
+            ga, gb = _bigrams(a), _bigrams(b)
+            if ga and gb and len(ga & gb) / len(ga | gb) >= 0.45:
+                return True
+    return False
+
+
+def repair_accepted(received, value, repairs, observations):
+    """Decide whether a resubmission after a return actually responds to every blocker.
+
+    A known blocker is closed only when (a) a repair receipt points to a failure-to-pass
+    evidence whose digest differs from that shown on the previous failed return, and
+    (b) for a defect-type blocker the business output digest changed or that evidence is
+    demonstrably new. Evidence-type blockers may keep the same artifact when new proof is
+    supplied. Log-only rewrites of the same defect with unchanged business output are refused.
+    """
+    blockers = received.get('blockers', [])
+    known = received.get('known_issues', [])
+    previous_business = received.get('business_signature')
+    current_business = business_signature(value)
+    business_changed = previous_business is None or previous_business != current_business
+    previous_repairs = received.get('previous_repairs', {})
+    accepted, refused = set(), []
+    for row in blockers:
+        ident = row['id']
+        if ident not in repairs:
+            continue  # structural check reports the missing receipt separately
+        change = repairs[ident]
+        kind = row.get('kind', 'defect')
+        evidence_now = change['evidence']['sha256']
+        failed_before = (row.get('failed_evidence') or {}).get('sha256')
+        if failed_before and evidence_now == failed_before:
+            refused.append(f'{ident} 的复验证据与上次失败时相同，没有可核的新结果')
+            continue
+        if kind == 'defect' and not business_changed:
+            refused.append(f'{ident} 是已证实的业务缺陷，但成品（artifacts）字节未变化，仅改了日志/复验说明；请先在原失败入口修出可观察的业务变化再送审')
+            continue
+        accepted.add(ident)
+    # A finding that repeats an earlier blocker or an open known issue while business output is unchanged is diagnosed, not re-reviewed.
+    previous = {}
+    for row in [*received.get('prior_blockers', []), *received.get('known_issues', [])]:
+        if isinstance(row, dict):
+            previous.setdefault(row.get('id'), row)
+    repeated = []
+    for row in blockers:
+        if row['id'] in repairs:
+            continue
+        match = previous.get(row['id'])
+        if match is None:
+            match = next((entry for entry in [*received.get('prior_blockers', []), *received.get('known_issues', [])]
+                          if isinstance(entry, dict) and (_same_issue(entry, row) or _same_issue(row, entry))), None)
+        if match is not None and not business_changed:
+            repeated.append({'id': row['id'], 'observation': row.get('observation'), 'expected': row.get('expected'),
+                             'kind': row.get('kind', 'defect'), 'business_signature': current_business})
+    return {'accepted': accepted, 'refused': refused, 'repeated_open': repeated,
+            'business_changed': business_changed, 'business_signature': current_business}
+
+
+def all_checks(plan, request):
+    checked = rows(request.get('checks'),'判据核对')
+    if set(checked)!=set(plan['items']):
+        missing = set(plan['items'])-set(checked)
+        unexpected = set(checked)-set(plan['items'])
+        raise ValueError('一次覆盖全部冻结判据。缺 '+ '、'.join(sorted(missing))+'；多 '+ '、'.join(sorted(unexpected)))
+    return checked
+
+
+def plan_sha(data):
+    return state.sha(state.canonical([data['plan'],data['answers']]))
+
+
+def amended_candidate(data, snapshot):
+    record = snapshot.get('quality',{})
+    return record.get('phase')=='reviewing' and record['self_check']['plan_sha256']!=plan_sha(data)
+
+
+def self_check(base, data, work, actor, session, ticket, request, past):
+    plan = data['plan']
+    if actor!=plan['producer']:
+        raise ValueError('本次由生产端完成自检')
+    require_current(base,data,work,actor,session,ticket,'producer')
+    if unanswered(data):
+        raise ValueError('先集中收齐必须由用户给出的事实或决定')
+    checks = {}
+    for ident,row in all_checks(plan,request).items():
+        if row.get('outcome','pass')!='pass':
+            raise ValueError('先处理未通过的自检 '+ident)
+        checks[ident] = {'observed':text(row.get('observed'),'自检实际结果'), 'evidence':evidence(work,row.get('evidence'))}
+    received = past.get('quality',{})
+    value = binding(work,plan,checks)
+    repairs = {}
+    observations = rows(request.get('repairs',[]),'修复回执')
+    if received.get('phase')=='diagnose' and received.get('known_issues'):
+        current_business = business_signature(value)
+        changed = current_business != received.get('business_signature')
+        diagnose_notes = request.get('diagnosis')
+        if not changed:
+            # an attempted diagnosis must state what changed why the previous diagnosis did not hold
+            if not isinstance(diagnose_notes,dict) or not all(isinstance(diagnose_notes.get(k),str) and diagnose_notes[k].strip()
+                                                               for k in ('cause','changed','next')):
+                raise ValueError('上一轮同缺陷无业务变化；在诊断结果中写明 cause/changed/next，并在业务成品或证据上取得可验证变化后再送审')
+            if diagnose_notes.get('changed') == received.get('last_diagnosis'):
+                raise ValueError('诊断结论与上次相同且业务成品未变化，请换用不同诊断方法或提供能独立复算的新证据')
+    for ident,row in observations.items():
+        repairs[ident] = {'change':text(row.get('change'),'修复动作'), 'evidence':evidence(work,row.get('evidence'))}
+    if received.get('phase') in ('repairing','diagnose'):
+        if signature(value)==received.get('signature'):
+            raise ValueError('成品和自检证据与退回前相同，请先修复并从失败入口复验')
+        blockers = {row['id'] for row in received.get('blockers',[])}
+        if not blockers.issubset(repairs):
+            raise ValueError('修复回执缺少本批阻断项 '+ '、'.join(sorted(blockers-repairs.keys())))
+        verdict = repair_accepted(received, value, repairs, observations)
+        if verdict['refused']:
+            raise ValueError('；'.join(verdict['refused']))
+            # diagnose 阶段：业务摘要没变时，必须有新的诊断结论（cause/changed/next 与上次不同）
+            diagnose_notes = request.get('diagnosis')
+            if not isinstance(diagnose_notes,dict) or not all(isinstance(diagnose_notes.get(k),str) and diagnose_notes[k].strip()
+                                                               for k in ('cause','changed','next')):
+                raise ValueError('上一轮同缺陷无业务变化且未提供新的诊断结论（diagnosis.cause/changed/next）：先在成品或业务证据上取得可验证变化，再送审')
+            if diagnose_notes.get('changed') == received.get('last_diagnosis'):
+                raise ValueError('诊断结论与上次相同且业务成品未变化：同一缺陷不会因反复送审而改善，请换用不同诊断方法或提供能独立复算的新证据')
+        for ident in blockers:
+            change = repairs[ident]
+            root_cause = observations[ident].get('root_cause')
+            if ident not in received.get('repeat_ids',[]) and not root_cause:
+                continue
+            root_cause = text(root_cause,'重复问题的根因')
+            evidence_now = change['evidence']['sha256']
+            previous_fix = received.get('previous_repairs',{}).get(ident,{})
+            if root_cause == previous_fix.get('root_cause') and evidence_now == previous_fix.get('evidence',{}).get('sha256'):
+                raise ValueError('重复发现须重新定位根因并补充验证 '+ident)
+            change['root_cause'] = root_cause
+    result = {'agent':actor,'session':session,'ticket':ticket,'at':state.stamp(),'checks':checks,'binding':value,
+              'configuration':data.get('role_runs',{}).get('producer'),
+              'plan_sha256':plan_sha(data),
+              'signature':signature(value),'business_signature':business_signature(value),
+              'proof_signature':proof_signature(value),'repairs':repairs}
+    if received.get('phase')=='diagnose' and isinstance(request.get('diagnosis'),dict):
+        result['diagnosis'] = {k: text(v,k) for k,v in request['diagnosis'].items() if isinstance(v,str) and v.strip()}
+        result['after_diagnosis'] = True
+    store(base,{**data,'self_check':result})
+    return result
+
+
+def candidate(data, work, actor, session, ticket, past):
+    role_fit.require(fit(data),'producer','reviewer')
+    proof = data.get('self_check',{})
+    if ((proof.get('agent'),proof.get('session'),proof.get('ticket'))!=(actor,session,ticket)
+            or proof.get('configuration')!=data.get('role_runs',{}).get('producer')
+            or proof.get('plan_sha256')!=plan_sha(data)):
+        raise ValueError('本轮先执行 self-check，再以当前成品送独立审核')
+    value = binding(work,data['plan'],proof['checks'])
+    if value!=proof['binding']:
+        raise ValueError('自检后成品或证据有变化，请从实际入口复验')
+    for item in proof['repairs'].values():
+        expected = item['evidence']
+        if evidence(work,expected['reference'])!=expected:
+            raise ValueError('修复证据已变化，请复验后再提交')
+    history = past.get('quality',{})
+    if history.get('phase')=='diagnose' and history.get('blockers'):
+        previous_business = history.get('business_signature')
+        if previous_business == proof.get('business_signature') and not proof.get('after_diagnosis'):
+            raise ValueError('同一缺陷的业务成品与业务证据没有变化，也未提交新的诊断结论；请先在其原失败入口取得可验证变化')
+    return {'phase':'reviewing','self_check':proof,'signature':proof['signature'],
+            'business_signature':proof.get('business_signature'),
+            'prior_blockers':history.get('blockers',[]),'prior_repeats':history.get('repeat_ids',[]),
+            'prior_known_issues':history.get('known_issues',[]),
+            'review_count':history.get('review_count',0)}
+
+
+def review(base, data, work, actor, session, ticket, past, request):
+    plan = data['plan']
+    candidate_record = past.get('quality',{})
+    if actor!=plan['reviewer'] or candidate_record.get('phase')!='reviewing':
+        raise ValueError('先由约定审核端领取当前自检候选')
+    assignment = fit(data)
+    require_current(base,data,work,actor,session,ticket,'reviewer')
+    proof = candidate_record['self_check']
+    if (session==proof['session'] or proof['plan_sha256']!=plan_sha(data)
+            or binding(work,plan,proof['checks'])!=proof['binding']):
+        raise ValueError('独立审核须核对原候选成品、自检证据和不同会话')
+    checks, blockers = [], []
+    full = all_checks(plan,request)
+    carried = set()
+    all_ids = set(plan['items'])
+    if set(full) != all_ids:
+        missing = all_ids - set(full)
+        unexpected = set(full) - all_ids
+        raise ValueError('复审须覆盖未变项或给出新结果；一次覆盖全部冻结判据。缺 ' + '、'.join(sorted(missing)) +
+                         '；多 ' + '、'.join(sorted(unexpected)))
+    # After a return, a criterion that was not blocked and whose evidence file/digest is unchanged
+    # may be carried from the prior reviewer result (traceable, same reviewer agent/session chain)
+    # instead of being re-read; the reviewer may still supply a fresh result for it.
+    previous_review = candidate_record.get('prior_review') or {}
+    prior_review_checks = {row['id']: row for row in previous_review.get('checks', []) if isinstance(row, dict)}
+    prior_blocked_ids = [row['id'] for row in candidate_record.get('prior_blockers', []) if row.get('kind', 'defect') == 'defect']
+    prior_blocked_ids += [row['id'] for row in (candidate_record.get('known_issues') or []) if (row.get('status') or 'open') == 'open']
+    same_reviewer = (previous_review.get('agent'), previous_review.get('session')) == (actor, session)
+    if prior_review_checks and prior_blocked_ids and same_reviewer:
+        for ident, old_row in prior_review_checks.items():
+            if ident in prior_blocked_ids or ident in full:
+                continue
+            old_ev = old_row.get('evidence') or {}
+            now_ev = proof['checks'][ident]['evidence']
+            if old_row.get('outcome') == 'pass' and old_ev.get('sha256') == now_ev.get('sha256') and old_ev.get('file_sha256') == now_ev.get('file_sha256'):
+                checks.append({**old_row, 'reused_from_revision': previous_review.get('candidate_ticket')})
+                carried.add(ident)
+    prior_ids = {row['id'] for row in candidate_record.get('prior_blockers',[])}
+    for ident,row in full.items():
+        outcome = row.get('outcome')
+        if outcome not in ('pass','fail','unverifiable'):
+            raise ValueError('每一项须登记 pass、fail 或 unverifiable '+ident)
+        audit = {'id':ident,'criterion':plan['items'][ident],'outcome':outcome,
+                 'observation':text(row.get('observed'),'审核实际观察'),'proof':evidence(work,row.get('evidence'))}
+        if audit['proof']['sha256']==proof['checks'][ident]['evidence']['sha256']:
+            raise ValueError('审核引用本端复看或复跑的证据 '+ident)
+        audit['evidence'] = audit['proof']['reference']
+        if outcome!='pass':
+            audit.update(expected=text(row.get('expected'),'通过应看到的结果'),next=text(row.get('next'),'可执行的返工动作'))
+            kind = row.get('kind')
+            if kind is None:
+                kind = 'evidence' if outcome == 'unverifiable' else 'defect'
+            if kind not in KINDS:
+                raise ValueError('阻断项 kind 须为 defect 或 evidence '+ident)
+            audit['kind'] = kind
+            audit['entry'] = text(row.get('entry'), '入口位置') if row.get('entry') else audit['proof']['path']
+            audit['failed_evidence'] = {'path': audit['proof']['path'], 'sha256': audit['proof']['sha256']}
+            blockers.append(audit)
+        checks.append(audit)
+    prior = {row['id'] for row in candidate_record.get('prior_blockers',[])}
+    prior_known = {row['id']: row for row in candidate_record.get('known_issues',[]) if isinstance(row, dict)}
+    # An issue found again without a fix (same object/observation) is folded into its stable
+    # known number instead of multiplying blocker IDs; new findings get a new K-NN number.
+    for audit in blockers:
+        match = next((entry for key, entry in prior_known.items() if key != audit['id'] and _same_issue(entry, audit)), None)
+        if match is not None:
+            audit['id'] = match['id']
+    known = dict(prior_known)
+    for audit in blockers:
+        entry = known.get(audit['id'], {**audit, 'status': 'open', 'business_signature': candidate_record.get('business_signature')})
+        entry.update(observation=audit.get('observation'), expected=audit.get('expected'))
+        known[audit['id']] = entry
+    # A repeated blocking finding whose business output is unchanged is held for diagnosis in the
+    # current producer instead of being sent through the same return loop again.
+    repeated_block = {}
+    for audit in blockers:
+        old = next((r for r in candidate_record.get('prior_blockers',[]) if r.get('id')==audit['id']), None)
+        if old is None:
+            continue
+        same_business = candidate_record.get('business_signature') == candidate_record.get('self_check',{}).get('business_signature')
+        if same_business and _same_issue(old, audit):
+            repeated_block[audit['id']] = {'id': audit['id'], 'attempt': int(old.get('repeat_count', 0))+1 if isinstance(old, dict) else 1}
+            known[audit['id']]['diagnose'] = True
+    missing_checks = set(plan['items']) - {row['id'] for row in checks}
+    if missing_checks:
+        raise ValueError('复审须覆盖未变项或给出新结果；缺 ' + '、'.join(sorted(missing_checks)))
+    budget = (data.get('plan') or {}).get('round_budget') or {}
+    review_no = candidate_record.get('review_count', 0) + 1
+    cap = budget.get('max_review_rounds')
+    if not isinstance(cap, int):
+        cap = DEFAULT_MAX_REVIEW_ROUNDS
+    b_exceeded = bool(blockers) and isinstance(cap, int) and review_no >= cap
+    result = {'agent':actor,'session':session,'candidate_ticket':ticket,'at':state.stamp(),
+              'assignment_sha256':role_fit.stamp(assignment),'configuration':data.get('role_runs',{}).get('reviewer'),
+              'signature':candidate_record['signature'],'business_signature':candidate_record.get('business_signature'),
+              'checks':checks,'blockers':blockers,
+              'budget_exceeded': b_exceeded, 'review_no': review_no, 'max_review_rounds': cap,
+              'reused_ids':sorted(carried),
+              'repeat_ids':sorted(prior & {row['id'] for row in blockers}),
+              'known_issues':[{'id': key, **{k: v for k, v in entry.items() if k != 'id'}} for key, entry in sorted(known.items())],
+              'repeat_diagnosis':repeated_block or None,
+              'review_count':candidate_record.get('review_count',0)+1}
+    if not blockers:
+        store(base,{**data,'review':result})
+    return result
+
+
+def verify_for_owner(base, data, work, actor, session, ticket, spec):
+    quality = spec.get('quality',{})
+    result = data.get('review',{})
+    if (quality.get('phase')!='reviewing' or actor!=data['plan']['reviewer'] or
+            (result.get('agent'),result.get('session'),result.get('candidate_ticket'))!=(actor,session,ticket) or result.get('blockers')):
+        raise ValueError('当前候选须由独立审核端按全部判据通过后才能送终验')
+    assignment = fit(data)
+    require_current(base,data,work,actor,session,ticket,'reviewer')
+    if result.get('assignment_sha256')!=role_fit.stamp(assignment):
+        raise ValueError('审核所用模型配置已有变化，请以当前实际配置复核同一候选')
+    proof = quality['self_check']
+    if (proof['plan_sha256']!=plan_sha(data)
+            or binding(work,data['plan'],proof['checks'])!=proof['binding']):
+        raise ValueError('审核后成品、判据或证据已变化，需回到生产复验')
+    for row in result['checks']:
+        if evidence(work,row['proof']['reference'])!=row['proof']:
+            raise ValueError('审核证据已变化，请重新复核 '+row['id'])
+    return {'phase':'verified','self_check':proof,'signature':quality['signature'],'review':result,
+            'review_count':result['review_count'],'blockers':[]}
+
+
+def evidence_paths(result):
+    own = result.get('self_check',{})
+    reviewed = result.get('review',{})
+    out = {row['path'] for row in own.get('binding',{}).get('proofs',{}).values()}
+    out.update(own.get('binding',{}).get('artifacts',{}))
+    out.update(row['evidence']['path'] for row in own.get('checks',{}).values())
+    out.update(row['evidence']['path'] for row in own.get('repairs',{}).values())
+    out.update(row['proof']['path'] for row in reviewed.get('checks',[]))
+    out.update(report['configuration']['profile']['evidence']['path'] for report in (own,reviewed) if report.get('configuration'))
+    return out
+
+
+def assignment_view(data, assignment, base, head):
+    summary = role_fit.view(assignment)
+    if not base or not head or head['state']!='ACTIVE':
+        return summary
+    actor, session, ticket = (head[key] for key in ('owner','session','ticket'))
+    work = Path(head['continuation_workspace'])
+    for row in summary['roles']:
+        if row['agent']!=actor or row['role'] not in ('producer','reviewer'):
+            continue
+        role = row['role']
+        expected = assignment['roles'][role]
+        run = data.get('role_runs',{}).get(role,{})
+        current_model = recorded_model(base,work,actor,session,ticket)
+        if current_model and row['model'] and current_model!=row['model']:
+            detail = f"{actor} 当前会话使用「{current_model}」，与登记的「{row['model']}」不一致"
+            row.update(model=current_model,status='MISMATCH',issues=[*row['issues'],detail])
+            summary['issues'].append(detail)
+        elif (row['status']=='READY' and (expected['observed'],session,ticket)!=
+              (run.get('profile'),run.get('session'),run.get('ticket'))):
+            row.update(status='UNKNOWN',model=current_model or row['model'])
+    if summary['issues']:
+        summary.update(status='MISMATCH',action='核对当前会话和任务权限，优先在已授权范围内调整分工并继续。')
+    elif any(row['status']=='UNKNOWN' for row in summary['roles']):
+        summary.update(status='UNKNOWN',action='用当前会话的工具与业务记录核验分工。')
+    return summary
+
+
+def view(data, mark, ticket, task_status, base=None, head=None):
+    if not data:
+        return None
+    waiting = unanswered(data)
+    quality = mark or {}
+    phase = 'intake' if waiting else quality.get('phase','building')
+    report = quality.get('review',{})
+    persisted = data.get('review',{})
+    assignment = fit(data)
+    assigned = assignment_view(data,assignment,base,head)
+    if (phase=='reviewing' and assigned['status']!='MISMATCH' and ticket==persisted.get('candidate_ticket') and not persisted.get('blockers')
+            and persisted.get('assignment_sha256')==role_fit.stamp(assignment)):
+        phase, report = 'verified', persisted
+    labels = {'intake':'等你答复','building':'生产与自检','reviewing':'独立审核','repairing':'按审核清单返工',
+              'diagnose':'同缺陷无业务进展 · 留在当前生产端诊断',
+              'escalate':'已达评审轮次上限 · 等待用户裁定','verified':'独立审核已通过'}
+    actions = {'intake':'集中回答下列问题，Agent 会继续原任务。','building':'执行剩余事项并核验实际成品。',
+               'reviewing':'审核端对照原要求一次汇总所有查实的阻断项。','repairing':'生产端逐项修复并从原入口复验。',
+               'diagnose':'同一缺陷的成品与业务证据未变化：在生产端定位根因并取得可验证变化，不要只刷新日志。',
+               'escalate':'本次协作的评审轮次已达上限：向用户汇总成品与剩余问题，由用户裁定，不再自动来回送审。',
+               'verified':'准备最终成果与用户验收。'}
+    if phase=='reviewing' and quality.get('self_check',{}).get('plan_sha256')!=plan_sha(data):
+        actions['reviewing']='原范围已明确修订，沿用此任务将新判据交生产端复验。'
+    user_action = 'answer' if waiting else 'final' if task_status=='AWAIT_USER_REVIEW' else None
+    if task_status in ('DONE','VOIDED'):
+        user_action = None
+    checked = len(report.get('checks',[]))
+    outstanding = quality.get('blockers',[]) or quality.get('prior_blockers',[])
+    return {'phase':phase,'progress_label':labels[phase],'next':actions[phase],'question_count':len(waiting),
+            'questions':waiting,'coverage':{'total':len(data['plan']['items']),'checked':checked},
+            'blockers':outstanding if phase in ('repairing','diagnose','escalate') else [],'repeat_ids':quality.get('repeat_ids',[]),'user_action':user_action,
+            'review_count':report.get('review_count',quality.get('review_count',0)),
+            'assignment':assigned}

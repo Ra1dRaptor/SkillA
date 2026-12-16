@@ -1,0 +1,49 @@
+{
+  "currency": "CNY",
+  "period": "本月",
+  "prior_month_payable": 95,
+  "transactions": [
+    {
+      "id": "L1",
+      "status": "已确认",
+      "amount": 100
+    },
+    {
+      "id": "L2",
+      "status": "已确认",
+      "amount": 5
+    },
+    {
+      "id": "L3",
+      "status": "待确认",
+      "amount": 30
+    }
+  ],
+  "cli": {
+    "receipts": 100,
+    "refunds": 30
+  },
+  "research": {
+    "metric": "读数",
+    "unit": "点",
+    "prior": 7,
+    "current": 9
+  },
+  "design": {
+    "page": "普通正文",
+    "body_background": "#ffffff",
+    "body_color": "#000000",
+    "paragraph_color": "#aaaaaa"
+  },
+  "project": {
+    "required": [
+      "M1",
+      "M2"
+    ],
+    "present": [
+      "M1",
+      "M2"
+    ],
+    "external_signoff_in_fixture": []
+  }
+}

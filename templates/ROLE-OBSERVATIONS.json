@@ -1,0 +1,11 @@
+{
+  "scope": {
+    "domain": "业务类别",
+    "risk": "同一风险级别",
+    "difficulty": "相同任务复杂度",
+    "rubric": "相同业务验收口径或版本",
+    "timing_basis": "同口径下实际壁钟秒数"
+  },
+  "current": ["生产端实际配置 ID", "审核端实际配置 ID"],
+  "runs": []
+}
