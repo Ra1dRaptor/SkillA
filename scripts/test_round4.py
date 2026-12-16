@@ -427,6 +427,87 @@ def case_substantive_gate(base):
 
 
 
+def case_plan_deliverable(base):
+    """A plan/design document is finished when the document covers it: reviewer findings that
+    belong to a LATER implementation phase are recorded as deferred and must NOT block sign-off."""
+    archive = base / "archive"
+    project, task = "demo", "plan-4"
+    _g_expect(_g_cli("workbench.py", "--archive-root", archive, "init", "--project", "demo").returncode == 0, "init")
+    origin = base / "plan-origin"; origin.mkdir()
+    (origin / "PENDING.md").write_text("- [ ] P-01 方案计划书\n  - 验收判据：文档写清范围、数据规则与实施步骤\n  - 依赖：无\n  - 证据：\n", encoding="utf-8")
+    (origin / "plan.md").write_text("# 方案\n范围/数据规则/实施步骤\n", encoding="utf-8")
+    _g_cli("task_guard.py", "--root", origin, "--init", task, "--session-id", "p0")
+    plan = {"goal": "产出一份完整方案文档", "producer": "workbuddy", "reviewer": "codex",
+            "items": ["P-01"], "artifacts": ["plan.md"], "deliverable": "plan",
+            "non_goals": ["数据库触发器行为", "导出文件哈希校验", "SQLite 并发备份"],
+            "round_budget": {"max_review_rounds": 2}}
+    rc, out = _g_relay(archive, project, task, "prepare", origin, "workbuddy", "p0", plan)
+    _g_expect(rc == 0, f"方案类交付登记应通过：{out}")
+    # 缺 non_goals 的方案类交付必须被拒（防止再次把实施项混进定稿门槛）
+    bad = {**plan, "goal": "另一份方案"}
+    bad.pop("non_goals")
+    rc, out = _g_relay(archive, project, task, "prepare", origin, "workbuddy", "p0", bad)
+    _g_expect(rc != 0 and "non_goals" in str(out), f"方案类交付缺 non_goals 应被拒：{out}")
+    (origin / "e0.txt").write_text("producer self-check: doc covers all criteria\n", encoding="utf-8")
+    _g_expect(_g_close(origin, "P-01", "e0.txt") == 0, "close e0")
+    rc, out = _g_relay(archive, project, task, "self-check", origin, "workbuddy", "p0",
+                          {"checks": [{"id": "P-01", "observed": "文档覆盖范围/数据规则/实施步骤", "evidence": "e0.txt"}]})
+    _g_expect(rc == 0, out)
+    draft = {"goal": plan["goal"], "scope": "isolated fixture", "stage": "方案定稿待审核", "next": "核文档",
+             "files": ["plan.md"], "changes": [], "decisions": [], "attempts": [], "open": [], "completed": []}
+    rc, offer = _g_relay(archive, project, task, "publish", origin, "workbuddy", "p0", draft, receiver="codex")
+    _g_expect(rc == 0 and offer["state"] == "OFFERED", f"方案送审应通过：{offer}")
+    rev = base / "plan-rev"; rev.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", rev, "codex", "r0", ticket=offer["ticket"])
+    _g_expect(rc == 0, rec)
+    rw = Path(rec["continuation_workspace"])
+    (rw / "r0.txt").write_text("independent read: plan covers criteria; DB trigger unchecked\n", encoding="utf-8")
+    rc, passed = _g_relay(archive, project, task, "review", rw, "codex", "r0",
+                             {"checks": [{"id": "P-01", "outcome": "pass", "observed": "文档覆盖全部判据",
+                                          "evidence": "r0.txt"}]}, ticket=offer["ticket"])
+    _g_expect(rc == 0 and passed.get("state") == "INDEPENDENT_REVIEW_PASSED", f"方案文档满足判据应直接通过：{passed}")
+    # 审核通过后由审核端送用户终验（--review），不再套返工循环
+    args = ["--archive-root", archive, "--project", project, "--task", task, "publish", "--agent", "codex",
+            "--session", "r0", "--workspace", rw, "--parent-ticket", offer["ticket"], "--review",
+            "--return-to", "workbuddy"]
+    cfg = rw / "plan-final.json"
+    cfg.write_text(json.dumps({**draft, "goal": plan["goal"], "stage": "方案定稿", "next": "送终验"}, ensure_ascii=False), encoding="utf-8")
+    proc = _g_cli("relay.py", *args, "--request", cfg)
+    passed2 = json.loads(proc.stdout)
+    _g_expect(proc.returncode == 0 and passed2.get("state") in ("AWAIT_USER_REVIEW", "OFFERED"),
+              f"审核通过后应可送终验：{passed2}")
+    # 延后验收项：审核端把实施期发现标 defer 后，不得阻断定稿（进入 deferred 而不是 blockers）
+    origin2 = base / "plan-origin2"; origin2.mkdir()
+    (origin2 / "PENDING.md").write_text("- [ ] P-02 方案计划书二版\n  - 验收判据：文档写清范围与规则\n  - 依赖：无\n  - 证据：\n", encoding="utf-8")
+    (origin2 / "plan2.md").write_text("# 方案二版\n", encoding="utf-8")
+    _g_cli("task_guard.py", "--root", origin2, "--init", "plan-4b", "--session-id", "p0")
+    plan2 = {"goal": "产出方案文档二版", "producer": "workbuddy", "reviewer": "codex",
+             "items": ["P-02"], "artifacts": ["plan2.md"], "deliverable": "plan",
+             "non_goals": ["数据库触发器"], "round_budget": {"max_review_rounds": 2}}
+    rc, out = _g_relay(archive, project, "plan-4b", "prepare", origin2, "workbuddy", "p0", plan2)
+    _g_expect(rc == 0, out)
+    (origin2 / "e.txt").write_text("self-check done\n", encoding="utf-8")
+    _g_expect(_g_close(origin2, "P-02", "e.txt") == 0, "close p-02")
+    rc, out = _g_relay(archive, project, "plan-4b", "self-check", origin2, "workbuddy", "p0",
+                          {"checks": [{"id": "P-02", "observed": "文档覆盖范围与规则", "evidence": "e.txt"}]})
+    _g_expect(rc == 0, out)
+    draft2 = {**draft, "goal": plan2["goal"], "files": ["plan2.md"]}
+    rc, offer3 = _g_relay(archive, project, "plan-4b", "publish", origin2, "workbuddy", "p0", draft2, receiver="codex")
+    _g_expect(rc == 0 and offer3["state"] == "OFFERED", offer3)
+    rev2 = base / "plan-rev2"; rev2.mkdir()
+    rc, rec = _g_relay(archive, project, "plan-4b", "claim", rev2, "codex", "r0", ticket=offer3["ticket"])
+    rw3 = Path(rec["continuation_workspace"])
+    (rw3 / "r.txt").write_text("implementation-level finding: trigger untested\n", encoding="utf-8")
+    rc, res = _g_relay(archive, project, "plan-4b", "review", rw3, "codex", "r0",
+                       {"checks": [{"id": "P-02", "outcome": "unverifiable", "observed": "文档可读，触发器实现期才可验",
+                                    "expected": "触发器的实施验收", "next": "实施阶段纳入验收", "evidence": "r.txt",
+                                    "defer": "实施阶段 P1"}]}, ticket=offer3["ticket"])
+    _g_expect(rc == 0 and res.get("state") == "INDEPENDENT_REVIEW_PASSED",
+              f"标 defer 的实施期发现不应阻断方案定稿：{res}")
+    return ["plan:方案交付须登记non_goals", "plan:文档满足判据即通过", "plan:审核通过后送终验",
+            "plan:defer 发现不阻断定稿"]
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -436,6 +517,7 @@ def self_test():
         done += case_manual_offer(base)
         done += case_no_progress(base)
         done += case_substantive_gate(base)
+        done += case_plan_deliverable(base)
     for line in done:
         print("  ok", line)
     print(f"[PASS] round4 regression probes {len(done)}/{len(done)}")

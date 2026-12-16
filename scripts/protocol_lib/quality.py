@@ -153,6 +153,16 @@ def prepare(base, work, actor, session, request, published=False):
     plan = {'goal':text(request.get('goal'),'最终目标'),'producer':producer,'reviewer':reviewer,
             'items':{ident:frozen[ident] for ident in wanted},'artifacts':names,'questions':questions,
             'assumptions':distinct_text(request.get('assumptions',[]),'可逆假设')}
+    # Deliverable type + explicit non-goals: a plan/design document is finished when the document
+    # covers it; implementation-level checks are a LATER phase and must not block it.
+    deliverable = request.get('deliverable', 'implementation')
+    if deliverable not in DELIVERABLES:
+        raise ValueError('交付类型须为 plan（方案/计划书）或 implementation（可运行实现）')
+    plan['deliverable'] = deliverable
+    if deliverable == 'plan' and not isinstance(request.get('non_goals'), list):
+        raise ValueError('方案类交付须登记 non_goals（本轮不做的实施项，它们不阻塞定稿）')
+    if 'non_goals' in request:
+        plan['non_goals'] = distinct_text(request.get('non_goals'), '本轮不做的实施项')
     budget = round_budget(request.get('round_budget'))
     if budget:
         plan['round_budget'] = budget
@@ -192,6 +202,7 @@ def prepare(base, work, actor, session, request, published=False):
 
 
 DEFAULT_MAX_REVIEW_ROUNDS = 3
+DELIVERABLES = ('plan', 'implementation')
 
 
 def round_budget(raw):
@@ -579,7 +590,7 @@ def review(base, data, work, actor, session, ticket, past, request):
     if (session==proof['session'] or proof['plan_sha256']!=plan_sha(data)
             or binding(work,plan,proof['checks'])!=proof['binding']):
         raise ValueError('独立审核须核对原候选成品、自检证据和不同会话')
-    checks, blockers = [], []
+    checks, blockers, deferred = [], [], []
     full = all_checks(plan,request)
     carried = set()
     all_ids = set(plan['items'])
@@ -625,7 +636,16 @@ def review(base, data, work, actor, session, ticket, past, request):
             audit['kind'] = kind
             audit['entry'] = text(row.get('entry'), '入口位置') if row.get('entry') else audit['proof']['path']
             audit['failed_evidence'] = {'path': audit['proof']['path'], 'sha256': audit['proof']['sha256']}
-            blockers.append(audit)
+            # A finding the reviewer itself places in a LATER phase (implementation / field test)
+            # must not block the current deliverable (e.g. a design plan). It is recorded as a
+            # deferred acceptance item, not a blocking defect; the frozen criterion itself stays unchanged.
+            defer = text(row['defer'], '延后验收项') if isinstance(row.get('defer'), str) and row['defer'].strip() else None
+            if defer:
+                audit['status'] = 'deferred'
+                audit['deferred_to'] = defer
+                deferred.append(audit)
+            else:
+                blockers.append(audit)
         checks.append(audit)
     prior = {row['id'] for row in candidate_record.get('prior_blockers',[])}
     prior_known = {row['id']: row for row in candidate_record.get('known_issues',[]) if isinstance(row, dict)}
@@ -663,7 +683,7 @@ def review(base, data, work, actor, session, ticket, past, request):
     result = {'agent':actor,'session':session,'candidate_ticket':ticket,'at':state.stamp(),
               'assignment_sha256':role_fit.stamp(assignment),'configuration':data.get('role_runs',{}).get('reviewer'),
               'signature':candidate_record['signature'],'business_signature':candidate_record.get('business_signature'),
-              'checks':checks,'blockers':blockers,
+              'checks':checks,'blockers':blockers,'deferred':deferred,
               'budget_exceeded': b_exceeded, 'review_no': review_no, 'max_review_rounds': cap,
               'reused_ids':sorted(carried),
               'repeat_ids':sorted(prior & {row['id'] for row in blockers}),
@@ -673,6 +693,15 @@ def review(base, data, work, actor, session, ticket, past, request):
     if not blockers:
         store(base,{**data,'review':result})
     return result
+
+
+def deferred_view(result):
+    """Deferred (later-phase) acceptance items recorded by the reviewer, never blocking."""
+    rows = result.get('deferred') if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [{'id': r.get('id'), 'observation': r.get('observation'), 'expected': r.get('expected'),
+             'deferred_to': r.get('deferred_to'), 'evidence': r.get('evidence')} for r in rows if isinstance(r, dict)]
 
 
 def verify_for_owner(base, data, work, actor, session, ticket, spec):
@@ -693,7 +722,7 @@ def verify_for_owner(base, data, work, actor, session, ticket, spec):
         if evidence(work,row['proof']['reference'])!=row['proof']:
             raise ValueError('审核证据已变化，请重新复核 '+row['id'])
     return {'phase':'verified','self_check':proof,'signature':quality['signature'],'review':result,
-            'review_count':result['review_count'],'blockers':[]}
+            'review_count':result['review_count'],'blockers':[],'deferred':deferred_view(result)}
 
 
 def evidence_paths(result):
@@ -767,4 +796,5 @@ def view(data, mark, ticket, task_status, base=None, head=None):
             'questions':waiting,'coverage':{'total':len(data['plan']['items']),'checked':checked},
             'blockers':outstanding if phase in ('repairing','diagnose','escalate') else [],'repeat_ids':quality.get('repeat_ids',[]),'user_action':user_action,
             'review_count':report.get('review_count',quality.get('review_count',0)),
+            'deferred':deferred_view(report),
             'assignment':assigned}

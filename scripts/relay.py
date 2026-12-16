@@ -143,7 +143,10 @@ def report(record, spec):
         brief = spec['delivery_brief']
         plan = brief['plan']
         lines += ['', '## 共同交付计划', '', f"生产端 {plan['producer']} · 独立审核端 {plan['reviewer']}"]
+        if plan.get('deliverable'):
+            lines += [f"- 交付类型 · {'方案/计划书（文档定稿，不要求实施验收）' if plan['deliverable']=='plan' else '可运行实现'}"]
         lines += [f'- {ident} · {criterion}' for ident,criterion in sorted(plan['items'].items())]
+        lines += [f'- 本轮不做（不阻塞定稿）· {item}' for item in (plan.get('non_goals') or [])]
         lines += [f"- 已澄清 {ident} · {answer['answer']} · {answer['source']}" for ident,answer in sorted(brief['answers'].items())]
         lines += [f'- 已采用假设 {assumption}' for assumption in plan['assumptions']]
     if spec.get('quality'):
@@ -151,6 +154,8 @@ def report(record, spec):
         lines += ['', '## 交付复核', '', spec['quality']['phase']]
         lines += [f"- {check['id']} · {check['criterion']} · {check['observation']} · {check['evidence']}"
                   for check in review.get('checks',[])]
+        for item in review.get('deferred',[]):
+            lines += [f"- 延后到「{item.get('deferred_to')}」验收（本轮不阻塞）· {item.get('id')} · {item.get('observation')}"]
     if spec.get('pending_round_review'):
         lines += ['', '## 待重新验收', '', spec['pending_round_review']['round']['label'],
                   '修订完成后按原轮判据重新送用户验收。']
@@ -629,7 +634,7 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
                 # publisher session may refresh its own not-yet-claimed candidate before receiver claims it
                 past = check_snapshot(base/local(base,head['snapshot']),head)
             elif (head['state']!='ACTIVE' or (head['owner'],head['session'],head['ticket'])!=(agent,session,ticket)
-                    or Path(head['continuation_workspace']).resolve()!=work):
+                    or (head.get('continuation_workspace') and Path(head['continuation_workspace']).resolve()!=work)):
                 raise ValueError('请在当前领取工作副本及持有会话操作')
             else:
                 past = check_snapshot(base/local(base,head['snapshot']),head)
@@ -664,8 +669,28 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
             duty='producer' if name=='self-check' else 'reviewer'
             if data['plan'][duty]!=agent:
                 raise ValueError('只有该职责的当值会话能提交当前配置')
-            data=quality.assign(base,data,work,agent,session,ticket,{'roles':{duty:request['configuration']},
-                                'source':'当前业务核验及会话配置证据'},past)
+            def normalized(profile):
+                if not isinstance(profile, dict):
+                    return profile
+                row = dict(profile)
+                proof = row.get('evidence')
+                if isinstance(proof, dict) and isinstance(proof.get('reference'), str):
+                    row['evidence'] = proof['reference']
+                row.setdefault('level', None)
+                return row
+            same = (normalized(data.get('role_runs',{}).get(duty,{}).get('profile'))
+                    == normalized(request['configuration']))
+            if self_owned_offer and same and past.get('quality',{}).get('phase')=='reviewing':
+                # a publisher refreshing its own unclaimed candidate re-submits the same
+                # configuration; keep the recorded producer run instead of re-registering
+                runs = dict(data.get('role_runs',{}))
+                runs[duty] = {'agent':agent,'session':session,'ticket':ticket,
+                              'profile':data['role_runs'][duty]['profile']}
+                data = {**data,'role_runs':runs}
+                quality.store(base,data)
+            else:
+                data=quality.assign(base,data,work,agent,session,ticket,{'roles':{duty:request['configuration']},
+                                    'source':'当前业务核验及会话配置证据'},past)
         if name=='self-check':
             return quality.self_check(base,data,work,agent,session,ticket,request,past)
         if not head:
@@ -695,7 +720,8 @@ def return_to_producer(base, archive, work, head, past, data, review):
     summary = {'phase':phase,'review':review,'self_check':established['self_check'],'signature':established['signature'],
                'prior_review': established.get('review') or {},
                'business_signature':established.get('business_signature') or established.get('self_check',{}).get('business_signature') or review.get('business_signature'),
-               'blockers':review['blockers'],'repeat_ids':review['repeat_ids'],'review_count':review['review_count'],
+               'blockers':review['blockers'],'deferred':review.get('deferred',[]),
+               'repeat_ids':review['repeat_ids'],'review_count':review['review_count'],
                'previous_repairs':established['self_check']['repairs'],
                'known_issues':review.get('known_issues',[]),
                'prior_blockers':[{'id': item['id'], 'kind': item.get('kind','defect'), 'object': item.get('object'),
