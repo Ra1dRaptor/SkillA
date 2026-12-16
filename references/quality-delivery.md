@@ -54,6 +54,7 @@
 ## 轮次预算与收敛（第 4 修订）
 
 - `relay.py prepare` 可传 `round_budget: {max_review_rounds: 正整数}`；缺省 3（1 轮独立审核 + 最多 2 轮返工）。这是协作双方的约定上限，不是固定轮数自动通过。
+- 用户要求"两轮完整来回内完成"时：审核端第 1 轮必须把所有判据一次给全结论（不留到下一轮才说），生产端一次修全；若第 1 轮仍有阻断，第 2 轮（返工+复核）即应收敛或进入 `escalate` 由用户裁定，不得开第 3 次来回。
 - 审核端一次 `review` 覆盖全部判据并一次退回；生产端一次修全。`review_count` 达到上限且仍有阻断 → 返回 `phase=escalate`，`publish --to <审核端>` 被拒并提示向用户汇总。必须由用户裁定（缩范围/改判据/接受当前状态），不再自动来回。
 - 无业务进展（同成品仅换日志/复验说明）在 `self-check` 即被拒；返工轮 `publish` 要求 `completed` 有可核新记录，否则拒绝。
 - WorkBuddy 桌面 Craft 若未读 `WORKBUDDY.txt` 或未启用 hooks，以上由 `relay.py`/`quality.py` 的工具层仍然生效（prepare/self-check/publish/review）。

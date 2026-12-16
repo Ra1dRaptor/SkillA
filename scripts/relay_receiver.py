@@ -175,6 +175,7 @@ def quality_steps(claim, archive, route):
             '写一份 checks，每项给 id、outcome、observed 和 evidence。fail 或 unverifiable 还需 expected 和 next。'
             '一次 review 覆盖全部判据，把全部查实的阻断与缺证一次放进请求，让生产端能一次改完；不要零碎挑毛病、不要分多轮才说。'
             '属于后续阶段（如方案定稿后发现的是实施期问题）的发现写 defer: "<阶段>"，记为延后验收项而不是阻断。'
+            '用户若要求两轮内完成：第 1 轮就把所有判据结论一次给全，不要留到下一轮才说。'
             '执行 review。若返回 OFFERED，阻断项已整批回给生产端，由其接收器领取；同缺陷业务无变化时系统会转入 diagnose 留在生产端。'
             '仅在 INDEPENDENT_REVIEW_PASSED 后执行 publish --review，令当前实测成品进入用户终验。'
         )
