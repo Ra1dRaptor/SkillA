@@ -709,6 +709,92 @@ def case_default_budget_and_revision(base: Path):
             "budget:未修订预算publish被拒", "budget:一次性预算修订后可继续送审"]
 
 
+def case_user_reported_scenarios(base: Path):
+    """Isolated regression samples for the two user-reported cases (NOT the original artifacts):
+    (a) a design-plan task that keeps getting implementation-phase findings (the 'plan v4' shape);
+    (b) an implementation task that repeats the same failing criterion with no content progress
+        (the 'software v14' shape) and stays in producer diagnosis instead of another human relay.
+    """
+    done = []
+    # (a) 计划书：实施期发现作为独立 deferred_findings 登记后，方案文档判据全过即可定稿（不再被实施期发现反复打回）
+    archive = base / "archive"
+    project, task = "demo", "user-plan-v4"
+    origin = base / "user-plan-origin"; origin.mkdir()
+    (origin / "PENDING.md").write_text("- [ ] UP-01 方案计划书\n  - 验收判据：方案写清目标与范围、使用流程、数据与隐私规则、实施步骤和验收标准\n  - 依赖：无\n  - 证据：\n", "utf-8")
+    (origin / "plan.md").write_text("# 方案\n目标与范围\n使用流程\n数据与隐私规则\n实施步骤\n验收标准\n", "utf-8")
+    _g_cli("task_guard.py", "--root", origin, "--init", task, "--session-id", "p0")
+    plan = {"goal": "产出一份完整方案文档", "producer": "workbuddy", "reviewer": "codex",
+            "items": ["UP-01"], "artifacts": ["plan.md"], "deliverable": "plan",
+            "non_goals": ["数据库触发器实现验证", "导出文件哈希校验", "SQLite 并发备份"],
+            "round_budget": {"max_review_rounds": 2}}
+    rc, out = _g_relay(archive, project, task, "prepare", origin, "workbuddy", "p0", plan)
+    _g_expect(rc == 0, out)
+    (origin / "e0.txt").write_text("doc covers all five sections\n", "utf-8")
+    _g_close(origin, "UP-01", "e0.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", origin, "workbuddy", "p0",
+                       {"checks": [{"id": "UP-01", "observed": "五节齐备", "evidence": "e0.txt"}]})
+    _g_expect(rc == 0, out)
+    draft = {"goal": plan["goal"], "scope": "fixture", "stage": "s", "next": "n", "files": ["plan.md"],
+             "changes": [], "decisions": [], "attempts": [], "open": [], "completed": []}
+    rc, offer = _g_relay(archive, project, task, "publish", origin, "workbuddy", "p0", draft, receiver="codex")
+    _g_expect(rc == 0 and offer["state"] == "OFFERED", offer)
+    rev = base / "user-plan-rev"; rev.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", rev, "codex", "r0", ticket=offer["ticket"])
+    rw = Path(rec["continuation_workspace"])
+    (rw / "r0.txt").write_text("plan doc readable; impl checks are later phase\n", "utf-8")
+    rc, res = _g_relay(archive, project, task, "review", rw, "codex", "r0",
+                       {"checks": [{"id": "UP-01", "outcome": "pass", "observed": "五节齐备", "evidence": "r0.txt"}],
+                        "deferred_findings": [{"phase": "实施阶段 P1", "finding": "数据库触发器未实现验证",
+                                               "non_goal": "数据库触发器实现验证", "item": "UP-01"}]},
+                       ticket=offer["ticket"])
+    _g_expect(rc == 0 and res.get("state") == "INDEPENDENT_REVIEW_PASSED",
+              f"计划书有效 defer（独立 deferred_findings）应定稿通过：{str(res)[:240]}")
+    done.append("scenario:计划书(仿v4)实施期发现独立延后不阻断定稿")
+
+    # (b) 实现类重复失败：同一判据同一失败值 + 只有空白/日志变化 → 留在生产端诊断，不产生新人工接力
+    project2, task2 = "demo", "user-soft-v14"
+    origin2 = base / "user-soft-origin"; origin2.mkdir()
+    (origin2 / "PENDING.md").write_text("- [ ] US-01 运行可执行文件打印 TOTAL=105\n  - 验收判据：运行可执行文件须打印 TOTAL=105\n  - 依赖：无\n  - 证据：\n", "utf-8")
+    (origin2 / "run.py").write_text("print('TOTAL=135')\n", "utf-8")
+    _g_cli("task_guard.py", "--root", origin2, "--init", task2, "--session-id", "p0")
+    plan2 = {"goal": "交付打印 TOTAL=105 的可执行文件", "producer": "workbuddy", "reviewer": "codex",
+             "items": ["US-01"], "artifacts": ["run.py"], "round_budget": {"max_review_rounds": 3}}
+    rc, out = _g_relay(archive, project2, task2, "prepare", origin2, "workbuddy", "p0", plan2)
+    _g_expect(rc == 0, out)
+    (origin2 / "e0.txt").write_text("ran: TOTAL=135\n", "utf-8")
+    _g_close(origin2, "US-01", "e0.txt")
+    rc, out = _g_relay(archive, project2, task2, "self-check", origin2, "workbuddy", "p0",
+                       {"checks": [{"id": "US-01", "observed": "TOTAL=135", "evidence": "e0.txt"}]})
+    _g_expect(rc == 0, out)
+    rc, offer2 = _g_relay(archive, project2, task2, "publish", origin2, "workbuddy", "p0",
+                          {**draft, "goal": plan2["goal"], "files": ["run.py"]}, receiver="codex")
+    _g_expect(rc == 0 and offer2["state"] == "OFFERED", offer2)
+    rev2 = base / "user-soft-rev"; rev2.mkdir()
+    rc, rec = _g_relay(archive, project2, task2, "claim", rev2, "codex", "r0", ticket=offer2["ticket"])
+    rw2 = Path(rec["continuation_workspace"])
+    (rw2 / "r0.txt").write_text("ran: TOTAL=135 expected 105\n", "utf-8")
+    rc, ret = _g_relay(archive, project2, task2, "review", rw2, "codex", "r0",
+                       {"checks": [{"id": "US-01", "outcome": "fail", "observed": "TOTAL=135", "expected": "TOTAL=105",
+                                    "next": "打印 105", "evidence": "r0.txt"}]}, ticket=offer2["ticket"])
+    _g_expect(rc == 0 and ret["state"] == "OFFERED", ret)
+    p1 = base / "user-soft-p1"; p1.mkdir()
+    rc, rec = _g_relay(archive, project2, task2, "claim", p1, "workbuddy", "p1", ticket=ret["ticket"])
+    pw = Path(rec["continuation_workspace"])
+    (pw / "run.py").write_text("print('TOTAL=135')\n\n", "utf-8")   # only trailing newline added
+    (pw / "e1.txt").write_text("re-ran: TOTAL=135\n", "utf-8")
+    _g_close(pw, "US-01", "e1.txt")
+    rc, out = _g_relay(archive, project2, task2, "self-check", pw, "workbuddy", "p1",
+                       {"checks": [{"id": "US-01", "observed": "TOTAL=135", "evidence": "e1.txt"}],
+                        "repairs": [{"id": "US-01", "change": "重跑同样的输出", "evidence": "e1.txt", "root_cause": "常量未改"}]},
+                       ticket=ret["ticket"])
+    _g_expect(rc != 0, f"实现类重复失败+空白变化不应通过进展门禁：{str(out)[:200]}")
+    board = workbench(archive, task2)
+    _g_expect(board["review_view"]["phase"] == "repairing" and board["final_view"] == "未到终验",
+              f"应留在生产端修复/诊断且未到终验：{board.get('review_view')} {board.get('final_view')}")
+    done.append("scenario:实现类(仿v14)重复失败只有空白变化被拒并留在生产端诊断")
+    return done
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -721,6 +807,7 @@ def self_test():
         done += case_plan_deliverable(base)
         done += case_negative_progress_controls(base)
         done += case_default_budget_and_revision(base)
+        done += case_user_reported_scenarios(base)
     for line in done:
         print("  ok", line)
     print(f"[PASS] round4 regression probes {len(done)}/{len(done)}")
