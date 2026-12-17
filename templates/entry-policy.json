@@ -42,7 +42,9 @@
     "task-router": "全任务诊断、专业路线与深度匹配",
     "writing-line": "写作、文案、报告与口播表达",
     "analysis-line": "数据分析、统计推断与图表",
-    "public-release": "公开发行、脱敏与 GitHub 交付"
+    "public-release": "公开发行、脱敏与 GitHub 交付",
+    "clarify-first": "口语化任务先问清需求再开工",
+    "many-hands-off": "协作防来回倒的硬规则"
   },
   "wb_intro": "所有任务常开严谨研发协议。有可用 Skill 时在宿主允许的位置取回 engineering-research-protocol。支持 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi；WorkBuddy 本地 Word、表格、PPT、脑图等任务遵循对应领域工具入口。Ask、Quick 与 Craft 的工具权限分别核对。",
   "agent_intro": "读取本项目实际生效的工程协议和本次任务所需细则。当前正文位于 {{SKILL_ROOT}}/SKILL.md。可用已授权的本地画像位于 {{SKILL_ROOT}}/personal/PROFILE-LOCAL.md。支持宿主：WorkBuddy、Codex、DSH、豆包工作、通义千问、Kimi。"

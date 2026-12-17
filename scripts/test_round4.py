@@ -795,6 +795,28 @@ def case_user_reported_scenarios(base: Path):
     return done
 
 
+def case_colloquial_ask_first(base: Path):
+    """口语化任务先问清所有需求再开工（参考 grill-me）：含糊的短任务先进入 triage 不执行；
+    有编号/结构的具体任务直接执行不盘问；--plan-for 确认后转入执行。"""
+    work = base / "cf-work"; work.mkdir()
+    rc = _g_cli("task_guard.py", "--root", work, "--init", "cf-1", "--session-id", "cf0").returncode
+    _g_expect(rc == 0, "cf init fail")
+    vague = _g_cli("task_guard.py", "--root", work, "--submit", "--session-id", "cf0",
+                   "--event-id", "v1", stdin="帮我把这个月的报表弄一下")
+    ev = json.loads(vague.stdout)
+    _g_expect(ev.get("kind") == "triage", f"口语化任务应进入先问清(triage)：{ev.get('kind')}")
+    _g_expect(bool(ev.get("item_id")) and ev["item_id"].startswith("IN-"), ev)
+    decision = task_guard.decision(work)
+    _g_expect(decision.get("decision") == "WAIT", f"口语化任务未问清前不应进入执行：{decision}")
+    _g_expect(ev["item_id"] in (decision.get("triage") or []), f"应列出待澄清项：{decision}")
+    concrete = _g_cli("task_guard.py", "--root", work, "--submit", "--session-id", "cf0", "--event-id", "t1",
+                      stdin="1) 核对原表 2) 生成对账结论 3) 导出报告")
+    ev2 = json.loads(concrete.stdout)
+    _g_expect(ev2.get("kind") == "task", f"有结构的具体任务不应被盘问：{ev2.get('kind')}")
+    return ["cf:口语化短任务先进入先问清(triage)不执行", "cf:确认前决策为WAIT并列待澄清项",
+            "cf:有结构的具体任务不盘问直接入任务"]
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -808,6 +830,7 @@ def self_test():
         done += case_negative_progress_controls(base)
         done += case_default_budget_and_revision(base)
         done += case_user_reported_scenarios(base)
+        done += case_colloquial_ask_first(base)
     for line in done:
         print("  ok", line)
     print(f"[PASS] round4 regression probes {len(done)}/{len(done)}")

@@ -51,6 +51,8 @@
 | 写作、文案、报告与口播表达 | {{SKILL_ROOT}}/references/writing-line.md |
 | 数据分析、统计推断与图表 | {{SKILL_ROOT}}/references/analysis-line.md |
 | 公开发行、脱敏与 GitHub 交付 | {{SKILL_ROOT}}/references/public-release.md |
+| 口语化任务先问清需求再开工 | {{SKILL_ROOT}}/references/clarify-first.md |
+| 协作防来回倒的硬规则 | {{SKILL_ROOT}}/references/many-hands-off.md |
 
 项目级归档位于 {{ARCHIVE_ROOT}}/projects/。工作区环境优先采用当前用户授权的根目录。
 <!-- END engineering-research-protocol -->

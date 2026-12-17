@@ -7,7 +7,7 @@ STATUS = re.compile(r"(?:现在|目前|当前)?(?:任务)?(?:进度|状态)(?:�
 PAUSE = re.compile(r"(?:请|现在)?(?:暂停(?:任务|工作)?|停一下|先停下|先暂停|停止(?:工作|任务)?|stop|pause)[。.!！ ]*",re.I)
 RESUME = re.compile(r"(?:请|现在)?(?:继续(?:执行|工作|任务|跑|做)?|恢复(?:工作|任务|执行)?|resume|continue)[。.!！ ]*",re.I)
 INFO = re.compile(r"(?:收到|知道了|谢谢|好的|明白|ok|thanks)[。.!！ ]*",re.I)
-ACTION = re.compile(r"(?:需要|请|帮我|修复|修好|排查|审核|核对|分析|检查|优化|补上|补一|添加|加入|新增|修改|调整|开发|实现|整改|整理|导出|生成|研究|读取|测试|调研|改成|改为|继续|处理|做一个|做一份|做一张|新建|起草|撰写|编译|重算|算出来|给出|出一份|给我做|给我生成|investigate|implement|fix|test|add|update|build|review|create|audit|draft|write|produce|reconcile)",re.I)
+ACTION = re.compile(r"(?:需要|请|帮我|写|编写|统计|汇总|计算|做|弄|搞|修复|修好|排查|审核|核对|分析|检查|优化|补上|补一|添加|加入|新增|修改|调整|开发|实现|整改|整理|导出|生成|研究|读取|测试|调研|改成|改为|继续|处理|做一个|做一份|做一张|新建|起草|撰写|编译|重算|算出来|给出|出一份|给我做|给我生成|investigate|implement|fix|test|add|update|build|review|create|audit|draft|write|produce|reconcile)",re.I)
 MATERIAL_SPLIT = re.compile(r"[，,。;；\s]*(?:原表别动|原件别动|别动原件|不要改原表|原样保留|原表不要改)[。.!！]*$")
 
 
@@ -32,8 +32,63 @@ def kind(text):
     # 口语请求只有剥离「原件保留」类约束后才能判为任务；含糊表达留待分流，由 plan_for 转入。
     material = MATERIAL_SPLIT.sub("", text.strip()).strip()
     if ACTION.search(material) or checklist.ALL.search(material) or checklist.BATCH.search(material):
-        return "task"
+        # 口语化（有动作词但没有可执行结构：无编号/多条交付项、无标点/换行分隔、未注明范围或交付格式）
+        # 的任务先问清需求再开工，归入 triage；有结构（编号/分条/明确范围与格式）的仍直接执行。
+        return "triage" if is_conversational(material) else "task"
     return "triage"
+
+
+# ---- 口语化任务：先问清需求再开工 ----
+# 设计参考 grill-me 的做法：沿决策树逐项拷问，能自己查的不问用户，一次集中问清缺项，确认前不动工。
+# 判据：有动作词但缺少可执行结构（未编号、无分条、无明确范围/交付格式），即口语化。
+VAGUE_MARKERS = re.compile(r"(?:帮忙|帮个忙|处理一下|弄一下|搞一下|弄个|搞个|随便|大概|差不多|之类的|什么的|那些|感觉|好像|应该|可能|方便的话|看看能不能|能不能帮|帮忙看|顺手|大概齐|大致|这个|那个)", re.I)
+# 有具体交付动词 + 明确对象/结果/约束 = 可执行的任务描述，直接进入任务（不再盘问）。
+# 只有「含糊动词 + 含糊对象」或带模糊限定词的口语短句才进入先问清流程。
+CONCRETE_MARKERS = re.compile(r"(?:交付物|最终|范围|验收|判据|格式|输出|报告|清单|表格|代码|文件夹|文件|目录|接口|API|函数|模块|字段|单位|口径|版本|标准|要求|必须|不得|禁止|注意|边界|上限|下限|至少|不超过|第\s*\d+\s*条|共\s*\d+\s*项|对账|核对|差额|日志|纪要|总结|汇总|导出|生成|整理成|输出到|写入|保存到|支持|实现|做成|做成|包含|覆盖|不包含|\.\w{2,5}\b|https?://|/[\w.-]+/?)", re.I)
+STRUCTURE_MARKERS = re.compile(r"(?:^\s*\d+[.、)）]|\n\s*\d+[.、)）]|[；;]|：|:)", re.M)
+
+
+def is_conversational(text):
+    """True when a task request is colloquial: vague words with no concrete deliverable.
+
+    Concrete tasks (specific object + result + constraints, e.g. 「帮我生成对账表并核对差额，
+    原表不要改」) are NOT interrogated even when they use 帮我/请. Colloquial requests
+    (带模糊限定词、无明确交付物/约束) go to triage and wait for a consolidated clarification.
+    """
+    s = text.strip()
+    if not s:
+        return False
+    if STRUCTURE_MARKERS.search(s):
+        return False
+    if CONCRETE_MARKERS.search(s):
+        return False
+    if VAGUE_MARKERS.search(s):
+        return True
+    # 无结构、无具体交付物、无模糊词的短口语：按口语化处理（先问清）。
+    return len(s) <= 40
+
+
+def clarify_questions(text, limit=5):
+    """Build a decision-tree style list of必须由用户决定的问题 for a colloquial request.
+
+    Returns [{id, question, why}] — each asks a real scope/decision point that cannot be
+    answered from the materials. The model composes the final wording for the user; this
+    gives the structured intake so the gate can require an answer before any work begins.
+    """
+    s = text.strip()
+    out = []
+    out.append({"id": "q-scope", "question": "这次具体要做到什么程度：只要结论/建议，还是要可直接使用的成品（文件、代码或表格）？", "why": "交付深度决定判据与工作量，不能凭猜测开工"})
+    out.append({"id": "q-output", "question": "成品以什么形式交出（哪个文件/目录、什么格式、给谁看）？", "why": "交付物与读者是验收的前提"})
+    if re.search(r"(?:上次|上回|之前|原来|那个|这个|它)", s):
+        out.append({"id": "q-ref", "question": "你提到的那件事/项目具体指什么（名称、路径或范围）？", "why": "指代须先解析成具体对象才能确定范围"})
+    if re.search(r"(?:报|查|找|搜|比|评|推荐|选|买|价格|多久|多少|哪天|什么时候|哪个)", s):
+        out.append({"id": "q-source", "question": "依据什么来源/范围来查（原件、内部资料、公开信息或你指定渠道）？", "why": "来源与范围决定结论适用边界"})
+    if re.search(r"(?:不许|不要|别|必须|只能|保留|不动|不能)", s):
+        out.append({"id": "q-constraint", "question": "有你特别在意、不能违反的限制吗（例如原件不许改、特定格式或口径）？", "why": "约束若不确认会被当默认值处理"})
+    if re.search(r"(?:做|开发|写|搭|建|加|改|修|实现|部署)", s) and not re.search(r"(?:只要|仅需|只需)", s):
+        out.append({"id": "q-authority", "question": "开工后可以直接做可逆的本地改动，还是需要每一步先确认？", "why": "授权范围影响能否自动推进"})
+    out.append({"id": "q-done", "question": "你看到什么就算这次做对了（可观察的验收标准）？", "why": "没有可测判据就无法验收"})
+    return out[:limit]
 
 
 def conditions(text):
