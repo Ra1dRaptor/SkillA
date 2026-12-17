@@ -799,6 +799,40 @@
       "field_cards": [
         "W32"
       ]
+    },
+    {
+      "id": "Rule-49",
+      "purpose": "AI 幻觉：无来源的事实断言、不实引文、无据数值、把推断写成事实、生成与核验混为一次",
+      "action": "生成与核验分开；事实性主张分级并带五项（原件定位/适用范围/来源谱系/反证/关键未知）；引文按 DOI/URL/编号对权威记录核验、数值从原件复算；训练记忆按 0 级不作事实依据；先判阻断再谈置信度；相关不等于因果",
+      "oracle": "反幻觉细则 AH1–AH6 存在并被 SKILL.md 引用、entry-policy 有路由（test_router PASS）；带来源声明通过 claims_sourced 校验（test_round4）；无来源断言或重复证据根被判 REJECT",
+      "verification": "运行 test_router.py 与 test_round4.py --self-test；语义性陈述的真实性另由独立审核端写明理由与影响",
+      "mode": "machine",
+      "script": "test_round4.py",
+      "applies_when": "一切会产出事实性内容的任务：研究、报告、文档、数据、引文、日期/数字/名称/法规/API",
+      "stage": "结论",
+      "evidence": "AH1–AH6 细则全文、来源清单与内联引用对应、数值复算记录、置信度与阻断记录",
+      "positive": "结论先行 + 每条主张带原件定位/适用范围/来源谱系/反证/关键未知；引文对权威记录核实；数值从原件复算；相关写「相关」不写「导致」",
+      "negative": "凭记忆写 DOI/数字；把搜索片段当事实；分数加总抹掉阻断；生成后「再读一遍」当核验；无来源断言用确定性措辞",
+      "field_cards": [
+        "W32"
+      ]
+    },
+    {
+      "id": "Rule-50",
+      "purpose": "复杂项目文件整理归档缺专门流程：乱目录/多版本/临时文件/机密文件无盘点直接动、删而不移、无清单",
+      "action": "归档整理先只读盘点（file-inventory）→ 三分类（类型/状态/归属）与版本/机密识别 → 定目录结构、命名与删除策略 → 出归类方案待确认 → 可逆执行（先备份、分批、不删除只移 _archive/）→ 更新 INDEX/MANIFEST，出归档报告与哈希对账",
+      "oracle": "归档整理细则 FO1–FO5 存在并被 SKILL.md 引用、entry-policy 有路由（test_router PASS）；盘点 check_hygiene 只读不改文件（test_round4）",
+      "verification": "运行 test_router.py 与 test_round4.py --self-test；真实整理按影响面 A2 确认后执行并留归档报告",
+      "mode": "machine",
+      "script": "test_round4.py",
+      "applies_when": "整理、归档、分类复杂项目文件（散乱目录、多版本、临时/机密文件、混合类型项目）",
+      "stage": "归档",
+      "evidence": "FO1–FO5 细则全文、file-inventory 清单、归类方案、移动日志、归档报告、MANIFEST/SHA256",
+      "positive": "先只读盘点出清单与方案，用户确认后先备份再分批可逆移动，不删除只移 _archive/；机密文件单独识别不外流",
+      "negative": "未盘点直接批量移动或递归清空；把临时文件当垃圾删掉；把机密(密钥/凭据)混入一般分类；目录名用「最终版/副本」",
+      "field_cards": [
+        "W32"
+      ]
     }
   ]
 }

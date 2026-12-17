@@ -29,7 +29,7 @@
 - `SECURITY.md`：报告漏洞的私下渠道与不要公开敏感信息；支持范围。
 - `.gitignore`：排除 `personal/`、`.protocol-state/`、`__pycache__/`、`.local-changes/`、`*.bak-*`、`.env` 等。
 - `.github/workflows/ci.yml`：在常见 Python 版本上跑 `prepack_check --root .`、`check_public.py`、`check_bundle.py --self-test` 与关键自测。
-- **公开说明与本机交接分开**：给测试者/Release 的 Markdown 只写安装入口、支持范围与实测状态、已知限制、反馈方式、版本号与两个 ZIP 的 SHA-256；生产会话 ID、内部任务 ID、本机绝对路径、原始证据索引只留在本地 `reports/` 内部交接，不进入公开材料、安装 ZIP、Git 仓库或 Release 文案。README 的兼容表用三列陈述证据层级：**文件就位**（安装规则/临时目录可核）、**本次请求实际取回**（宿主实际加载/读取）、**实际业务走通**（真实任务成品与回执）；未实测写「未实测」，不得用「本机实测」一栏混同三层。
+- **公开说明与本机交接分开**：给测试者/Release 的 Markdown 只写安装入口、支持范围与实测状态、已知限制、反馈方式、版本号与两个 ZIP 的 SHA-256；生产会话 ID、内部任务 ID、本机绝对路径、原始证据索引只留在本地 `reports/` 内部交接，不进入公开材料、安装 ZIP、Git 仓库或 Release 文案。README 的兼容表用三列陈述证据层级：**文件就位**（安装规则/临时目录可核）、**本次请求实际取回**（宿主实际加载/读取）、**实际业务走通**（真实任务成品与回执）；未实测写「未实测」，不得用「本机实测」一栏混同三层。所有者决定放弃真机实测的端（豆包工作/通义千问/Kimi）在表中写「接口就绪（已放弃真机实测，只保留接口）」，三列记「—」，不写「未实测」也不写成已通过。
 - 建议的发行结构（供 GitHub Release 附件或安装 ZIP）：
   1. `engineering-research-protocol_vX.Y.Z.zip`：解压后为 `engineering-research-protocol/`，内含 `SKILL.md`，供 WorkBuddy/豆包等导入或安装脚本使用。
   2. `engineering-research-protocol_trial_vX.Y.Z.zip`：外层带 README/QUICKSTART/设置指令与安装 ZIP，供发给测试者。
@@ -57,7 +57,7 @@
 2. 打包：`build_import.py --out <输出目录>`（技能 ZIP）与 `--form bundle`（试用包）。
 3. 解包 ZIP 到空白目录，跑 `prepack_check.py --root <解包技能根> --release`（清单、规则锁、行为回归、全量自测）。
 4. 对解包发行树跑公开检查 `check_public.py --root ... --json`，再跑 `check_bundle.py` 把源、两个 ZIP、公开说明与 Git 仓库作为同一分发清单核对。
-5. 在至少一个真实宿主（如 WorkBuddy）按三列层级实测：「文件就位」、当前新请求「实际取回」、至少一个真实「业务走通」并留模型/请求/工具/产物/回执；其他宿主如实记未实测，不把静态检查写成宿主实测通过。
+5. 在至少一个真实宿主（如 WorkBuddy）按三列层级实测：「文件就位」、当前新请求「实际取回」、至少一个真实「业务走通」并留模型/请求/工具/产物/回执；其他宿主如实记未实测，不把静态检查写成宿主实测通过；所有者明确放弃真机实测的端（豆包工作/通义千问/Kimi）只保留接口（注册表+受管区块/技能目录+stdin-json 适配器），不要求也不冒充真机实测。
 6. 计算并公开各发行 ZIP 的 SHA-256；公开说明/Release Notes 列出版本、安装路径、支持范围、已知限制、反馈方式与两个校验值，内部会话与绝对路径只留本地报告。
 
 ## PR5 GitHub 上传与测试者分发

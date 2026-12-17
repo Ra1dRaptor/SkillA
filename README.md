@@ -13,9 +13,9 @@
 | `workbuddy` | 技能目录 `$WORKBUDDY_HOME/skills/engineering-research-protocol`（默认 `~/.workbuddy`）+ 设置页指令 | ✓ 本机安装 v4.0.0、`--check` 与设置正文同步 | 未在新会话确认：当前窗口启动于安装前，Skill 工具仍返回启动时 v3.10.0 缓存；磁盘 `VERSION`/`SKILL.md` 回读为 v4.0.0，请新开窗口复核 | 当前真实 WorkBuddy 会话按磁盘 v4.0.0 规则完成过一次发布核对并保留工具与成品证据；**新会话自动取回下尚未复验** |
 | `codex` | 受管区块 `$CODEX_HOME/AGENTS.md`（默认 `~/.codex/AGENTS.md`） | 安装规则/临时目录测试通过；未写入真实 Codex 配置 | 未实测 | 未实测 |
 | `dsh` | 受管区块 `$DSH_HOME/AGENTS.md`（默认 `~/.dsh/AGENTS.md`） | 安装规则/临时目录测试通过；插件启用需宿主核 | 未实测 | 未实测 |
-| `doubao` | 技能目录 `$DOUBAO_WORK_SKILLS_DIR/engineering-research-protocol`（必须显式配置） | 临时目录安装/缺配置拒绝自测通过；未写入真实客户端 | 未实测 | 未实测 |
-| `qwen` | 受管区块 `$QWEN_HOME/QWEN.md`（默认 `~/.qwen/QWEN.md`） | 安装规则/临时目录测试通过；未写入真实宿主配置 | 未实测 | 未实测 |
-| `kimi` | 受管区块 `$KIMI_CODE_HOME/AGENTS.md`（默认 `~/.kimi-code/AGENTS.md`） | 安装规则/临时目录测试通过；未写入真实宿主配置 | 未实测 | 未实测 |
+| `doubao` | 技能目录 `$DOUBAO_WORK_SKILLS_DIR/engineering-research-protocol`（必须显式配置） | 接口就绪（安装/缺配置拒绝自测通过；**已放弃真机实测**，只保留接口） | — | — |
+| `qwen` | 受管区块 `$QWEN_HOME/QWEN.md`（默认 `~/.qwen/QWEN.md`） | 接口就绪（安装规则/临时目录测试通过；**已放弃真机实测**，只保留接口） | — | — |
+| `kimi` | 受管区块 `$KIMI_CODE_HOME/AGENTS.md`（默认 `~/.kimi-code/AGENTS.md`） | 接口就绪（安装规则/临时目录测试通过；**已放弃真机实测**，只保留接口） | — | — |
 
 - 豆包工作的用户 Skills 目录随客户端版本与配置而异，Windows 无公开固定路径：**必须显式给出**，未给出时脚本返回 `UNVERIFIABLE` 并说明，不猜测。
 - 说明与依据见 [SOURCES.md](SOURCES.md)；安装与核对详见 [QUICKSTART.md](QUICKSTART.md) 与 [DISTRIBUTION.md](DISTRIBUTION.md)。
@@ -77,7 +77,8 @@ python -B -X utf8 scripts/test_intent.py --self-test
 ```
 
 - 本发行包只含可分发技能材料；**不含** `personal/` 私人画像、运行状态、本机用户路径与会话标识。
-- 豆包工作 / 通义千问 / Kimi 的真实宿主加载、自动领取适配器与界面显示未在对应运行时现场验证；使用 `relay_receiver.py` 时这些端默认用 `stdin-json` 自定义命令适配器，模型与账号由操作者本机配置。
+- 豆包工作 / 通义千问 / Kimi：**按所有者决定放弃真机实测，只保留安装与协作接口**（注册表、受管区块/技能目录位置、`stdin-json` 自定义命令适配器）。接口就绪不等于在对应宿主实测通过；使用 `relay_receiver.py` 时模型与账号由操作者本机配置。
+- 发布边界（所有者 2026-12-17 决定）：公共测试版以接口可用为目标；WorkBuddy 新会话取回与 Codex 复审仍按实况记录；豆包/千问/Kimi 不做真机验证。
 - WorkBuddy 的实际新会话取回仍需在新窗口按 [QUICKSTART.md](QUICKSTART.md) 再核；本仓库不把旧窗口缓存的规则正文当作 v4.0.0 已生效。
 - 规则效果随宿主模型、模式与版本变化；发现失效请按 SECURITY.md / CONTRIBUTING.md 反馈。
 

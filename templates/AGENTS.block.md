@@ -53,6 +53,9 @@
 | 公开发行、脱敏与 GitHub 交付 | {{SKILL_ROOT}}/references/public-release.md |
 | 口语化任务先问清需求再开工 | {{SKILL_ROOT}}/references/clarify-first.md |
 | 协作防来回倒的硬规则 | {{SKILL_ROOT}}/references/many-hands-off.md |
+| 反幻觉：生成与核验分离、引文数值外部核验 | {{SKILL_ROOT}}/references/anti-hallucination.md |
+| 文档产出：报告/方案/纪要/邮件/口播的契约与自检 | {{SKILL_ROOT}}/references/document-production.md |
+| 归档整理：复杂项目文件的盘点/分类/命名/归档 | {{SKILL_ROOT}}/references/file-organization.md |
 
 项目级归档位于 {{ARCHIVE_ROOT}}/projects/。工作区环境优先采用当前用户授权的根目录。
 <!-- END engineering-research-protocol -->

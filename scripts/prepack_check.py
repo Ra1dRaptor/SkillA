@@ -306,7 +306,7 @@ def check_behavior_baseline(root: Path) -> list:
     return [("PASS", f"行为对账：无丢失；新增 {added} 项")]
 
 
-RULE_IDS = {f"M{i:02}" for i in range(1, 36)} | {f"Rule-{i}" for i in range(36, 49)}
+RULE_IDS = {f"M{i:02}" for i in range(1, 36)} | {f"Rule-{i}" for i in range(36, 51)}
 REQUIRED_MACHINE = {"M03", "M04", "M10", "M11", "M19", "M22", "M23", "M25", "M26", "M27", "M30",
                     "Rule-36", "Rule-38", "Rule-39", "Rule-40", "Rule-42", "Rule-43", "Rule-44", "Rule-45", "Rule-46"}
 MIN_MACHINE_SHARE = 30

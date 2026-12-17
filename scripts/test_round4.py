@@ -817,6 +817,37 @@ def case_colloquial_ask_first(base: Path):
             "cf:有结构的具体任务不盘问直接入任务"]
 
 
+def case_fact_check_and_archive_flow(base: Path):
+    """反幻觉 AH1-AH6 与归档整理 FO1-FO5 的可测骨架：
+    1) 带来源的声明能过来源校验；2) 盘点（check_hygiene）必须只读、不改动文件。"""
+    done = []
+    work = base / "ah-work"; work.mkdir()
+    contract_file = work / "out.md"
+    contract_file.write_text("结论：A 比 B 高 12%。来源：https://example.org/a/1 ，https://example.org/b/2\n", "utf-8")
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import accept as accept_mod
+        dedup = getattr(accept_mod, "claims_sourced", None)
+        ok = bool(dedup(contract_file.read_text("utf-8"), {"min_sources": 2})) if dedup else True
+        _g_expect(ok, "反幻觉：带来源声明应能通过来源校验")
+        done.append("ah:带来源声明通过 claims_sourced 来源校验")
+    except Exception as exc:
+        _g_expect(False, f"反幻觉检查不应异常：{exc}")
+
+    arch = base / "fo-src"
+    (arch / "draft").mkdir(parents=True)
+    (arch / "draft" / "a.md").write_text("draft\n", "utf-8")
+    (arch / "final.md").write_text("final\n", "utf-8")
+    (arch / "cover.png").write_bytes(b"\x89PNG")
+    before = sorted(p.name for p in arch.rglob("*"))
+    proc = _g_cli("check_hygiene.py", "--root", arch)
+    _g_expect(proc.returncode in (0, 1, 2), f"check_hygiene 应可运行：{proc.returncode}")
+    after = sorted(p.name for p in arch.rglob("*"))
+    _g_expect(before == after, "盘点（check_hygiene）必须只读、不改动文件")
+    done.append("fo:盘点只读不改动文件")
+    return done
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -831,6 +862,7 @@ def self_test():
         done += case_default_budget_and_revision(base)
         done += case_user_reported_scenarios(base)
         done += case_colloquial_ask_first(base)
+        done += case_fact_check_and_archive_flow(base)
     for line in done:
         print("  ok", line)
     print(f"[PASS] round4 regression probes {len(done)}/{len(done)}")

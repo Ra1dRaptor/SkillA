@@ -149,6 +149,9 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 
 - 口语化任务先问清所有需求再开工见 [先问清再开工](references/clarify-first.md)。
 - 协作防来回倒的硬规则（一次受理、一次做到位、一次给全、轮次预算与预算修订）见 [少来回](references/many-hands-off.md)。
+- 反幻觉：生成与核验分离、引文/数值外部核验、置信度与因果边界见 [反幻觉](references/anti-hallucination.md)。
+- 文档产出（报告/方案/纪要/邮件/口播）的契约、证据、结构与自检见 [文档产出](references/document-production.md)。
+- 归档整理：复杂项目文件的盘点、分类、命名、归档与可逆执行见 [归档整理](references/file-organization.md)。
 - 研究、调研与证据见 [细则](references/research-line.md)。
 - 工程需求、实现、验收与交接见 [细则](references/engineering-line.md)。
 - 界面、原生、印刷与可访问性见 [细则](references/design-line.md)。

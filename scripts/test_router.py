@@ -28,8 +28,15 @@ GATES = {
     "writing-line.md": ["W1", "W2", "W3", "W4", "W5"],
     "analysis-line.md": ["A1", "A2", "A3", "A4", "A5"],
     "public-release.md": ["PR1", "PR2", "PR3", "PR4", "PR5"],
+    "clarify-first.md": ["CF1", "CF2", "CF3", "CF4", "CF5"],
+    "many-hands-off.md": ["MH1", "MH2", "MH3", "MH4"],
+    "anti-hallucination.md": ["AH1", "AH2", "AH3", "AH4", "AH5", "AH6"],
+    "document-production.md": ["DOC1", "DOC2", "DOC3", "DOC4", "DOC5"],
+    "file-organization.md": ["FO1", "FO2", "FO3", "FO4", "FO5"],
 }
-ROUTES = ("task-router", "writing-line", "analysis-line", "public-release")
+ROUTES = ("task-router", "writing-line", "analysis-line", "public-release",
+          "clarify-first", "many-hands-off", "anti-hallucination",
+          "document-production", "file-organization")
 
 
 def evaluate(root: Path):
