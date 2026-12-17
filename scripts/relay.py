@@ -723,6 +723,7 @@ def return_to_producer(base, archive, work, head, past, data, review):
                'blockers':review['blockers'],'deferred':review.get('deferred',[]),
                'repeat_ids':review['repeat_ids'],'review_count':review['review_count'],
                'previous_repairs':established['self_check']['repairs'],
+               'previous_artifacts':established['self_check'].get('normalized_artifacts') or established['self_check'].get('artifacts') or {},
                'known_issues':review.get('known_issues',[]),
                'prior_blockers':[{'id': item['id'], 'kind': item.get('kind','defect'), 'object': item.get('object'),
                                   'entry': item.get('entry'), 'expected': item.get('expected'),
@@ -751,9 +752,10 @@ def return_to_producer(base, archive, work, head, past, data, review):
     stage = '按一份独立审核清单返工'
     next_action = '依次修复及复跑全部阻断项，自检通过后再送审。'
     if review.get('budget_exceeded'):
-        stage = '超过约定的评审轮次上限，等待用户裁定'
-        next_action = ('已达本次协作约定的评审轮次上限（第 %s 轮），停止继续来回送审：向用户汇总当前成品、'
-                       '已修项与剩余阻断，由用户裁定是否调整范围/判据或接受当前状态。' % review.get('review_no'))
+        stage = '已达评审轮次预算：停止自动送审，生产端在原工作副本继续诊断修复'
+        next_action = ('已达本次协作约定的评审轮次上限（第 %s 轮）。停止自动送审（不再开第三轮人工接力）；'
+                       '生产端在原工作副本继续诊断、修复并留证，不因计数停止工作，也不请求用户再次复制提示词；'
+                       '只有出现必须由用户决定或授权的新事项时才请用户处理。' % review.get('review_no'))
     elif review.get('repeat_diagnosis'):
         stage = '同一缺陷无业务进展，留在当前生产端诊断'
         next_action = ('先定位 ' + '、'.join(sorted(review['repeat_diagnosis'])) +
@@ -819,7 +821,12 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
             progress_gate(base, work, draft, last, quality_data)
             prior_phase = ((last.get('quality') or {}).get('phase') if isinstance(last, dict) else None)
             if last and prior_phase == 'escalate' and receiver:
-                raise ValueError('已达约定的评审轮次上限，停止自动送审：请向用户汇总当前成品、已修项和剩余阻断，由用户裁定后再继续')
+                revised_cap = ((quality_data.get('plan') or {}).get('round_budget') or {}).get('max_review_rounds')
+                reviewed = ((last.get('quality') or {}).get('review') or {}).get('review_no') or 0
+                budget_revised = isinstance(revised_cap, int) and revised_cap > reviewed
+                if not budget_revised:
+                    raise ValueError('已达约定的评审轮次上限，停止自动送审。生产端留在原工作副本继续诊断与修复并留证（不要请求用户重复复制提示词）；'
+                                     '确需继续审核时，先用 relay.py prepare 以用户明确要求登记一次性预算修订（change_source），再 publish 到同一审核端。')
         if assurance and not draft.get('workflow'):
             brief = quality_data['plan']
             final = assurance['phase']=='verified'

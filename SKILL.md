@@ -142,8 +142,8 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 生产端 `relay.py self-check` 全量复验并绑定本次文件，再 `publish --to`；返工轮必须在交接 `completed` 写明新变化，业务成品与上一轮相同且无新凭据的送审会被拒绝。审核端从原件逐项独立查证，一次 `review` 录入全部判据结果和所有查实、会影响放行的事项；同缺陷业务无变化时进入当前生产端诊断，不增加人工接棒。
 - 门禁退回原生产端，覆盖全部返工及依赖项。重复问题定位根因并换验证思路。审核通过才提交 `publish --review`，用户终验本次成品。退回复用原任务。
 - 优先使用已获授权的本机接收器。人工接力直接附可复制提示。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。
-- 协作有轮次预算：`relay.py prepare` 可登记 `round_budget.max_review_rounds`（默认 3：1 轮独立审核 + 最多 2 轮返工）。到上限仍有阻断时系统进入 `escalate`，停止自动送审，向用户汇总成品与剩余问题由用户裁定——不允许无限来回。
-- 方案/计划书类交付（`deliverable: plan` + `non_goals`）以文档覆盖判据即定稿；审核端把落在实施阶段的发现写 `defer: "<阶段>"` 记为后续验收项，不进 `blockers`，不阻断定稿。
+- 协作有轮次预算：`relay.py prepare` 可登记 `round_budget.max_review_rounds`（默认 2：1 轮完整初审 + 1 轮综合返工复审）。到上限仍有阻断时系统进入 `escalate`，停止自动送审（不开第三次人工来回）；生产端留在原工作副本继续诊断修复并留证，不请求用户再次复制；只有真实需要用户决定或授权的事项才请用户处理。确需继续审核时用 `prepare` 带 `change_source` 登记一次性预算修订。
+- 方案/计划书类交付（`deliverable: plan` + `non_goals`）以文档覆盖判据即定稿；**当前冻结判据 fail/unverifiable 永不被 defer 覆盖**。属于实施阶段的发现只能作为独立 `deferred_findings`（写明 phase + 对应 non_goals 之一 + 关联判据）登记，进 `deferred` 而不进 `blockers`。
 
 ## 按任务调阅
 

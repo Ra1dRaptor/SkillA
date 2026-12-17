@@ -41,7 +41,8 @@ def self_test():
                           'session_id':'C','required':['E-01','E-02'],'independent_review':True}))
         plan = {'goal':goal,'producer':'workbuddy','reviewer':'codex','items':['E-01','E-02'],'artifacts':['result.txt'],
                 'questions':[{'id':'input-period','question':'Which period is reconciled?','why':'Date not visible in source','items':['E-02']}],
-                'assumptions':['Use existing output layout']}
+                'assumptions':['Use existing output layout'],
+                'round_budget':{'max_review_rounds':4,'note':'fixture: three review rounds + headroom for the final pass'}}
         for name, contents in {'production-config.txt':'real file-write and execute event from strong configuration',
                                'review-config.txt':'file-read and independent run event from entry configuration',
                                'review-alternate.txt':'independent reconciliation rerun and defect detection, equal task band',

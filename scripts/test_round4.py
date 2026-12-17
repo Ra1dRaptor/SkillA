@@ -204,6 +204,34 @@ def case_manual_offer(base: Path):
     with_block = {"last_assistant_message": "已完成。\n\n" + offer["prompt"]}
     out2 = json.loads(cli("task_guard.py", "--root", origin, "--hook", "--hook-host", "cli", stdin=json.dumps({**stop, **with_block})).stdout)
     expect(out2.get("continue") is True, f"带指令终答被误拦：{out2}")
+
+    # NEGATIVE CONTROLS for the manual-handoff final-answer gate: a short phrase, a missing
+    # required field, a stale ticket or a wrong project must NOT be recorded as delivered.
+    def _not_delivered(msg, label):
+        proc2 = cli("task_guard.py", "--root", origin, "--hook", "--hook-host", "cli",
+                    stdin=json.dumps({**stop, "last_assistant_message": msg}))
+        outx = json.loads(proc2.stdout)
+        expect(outx.get("continue") is False, f"{label} 应被拦截：{outx}")
+        r = json.loads((base_path2 / "handoff-receipts" / (state.sha(ticket.encode()) + ".json")).read_text("utf-8"))
+        expect(r.get("delivered") is not True, f"{label} 不应记为 delivered：{r}")
+
+    base_path2 = relay.location(archive, project, task)
+    short = f"接力提示：python relay.py --task {task} claim --ticket {ticket}"
+    _not_delivered(short, "缺多项字段的短句")
+    full_lines = offer["prompt"].splitlines()
+    for field in ("--archive-root", "--project", "--task", "--agent", "--session", "--workspace", "--ticket"):
+        removed = "\n".join(line for line in full_lines if field not in line)
+        _not_delivered(removed, f"缺 {field} 的提示词")
+    wrong_project = offer["prompt"].replace(f"--project {project}", "--project other-project")
+    _not_delivered(wrong_project, "项目错误的提示词")
+    stale = offer["prompt"].replace(ticket, "0" * 64)
+    _not_delivered(stale, "旧票据的提示词")
+    # a complete prompt restores delivery
+    proc3 = cli("task_guard.py", "--root", origin, "--hook", "--hook-host", "cli",
+                stdin=json.dumps({**stop, "last_assistant_message": "已完成。\n\n" + offer["prompt"]}))
+    expect(json.loads(proc3.stdout).get("continue") is True, "完整提示词应放行")
+    r3 = json.loads((base_path2 / "handoff-receipts" / (state.sha(ticket.encode()) + ".json")).read_text("utf-8"))
+    expect(r3.get("delivered") is True, f"完整提示词应记 delivered：{r3}")
     base_path = relay.location(archive, project, task)
     receipt = json.loads((base_path / "handoff-receipts" / (state.sha(ticket.encode()) + ".json")).read_text("utf-8"))
     expect(receipt.get("delivered") is True and receipt.get("ticket") == ticket, f"送达回执缺失：{receipt}")
@@ -221,7 +249,8 @@ def case_manual_offer(base: Path):
     expect(rc == 0, f"claim: {claimed}")
     proc = cli("relay.py", "--archive-root", archive, "--project", project, "--task", task, "prompt")
     expect(proc.returncode != 0, "已领取修订不应再生成接力指令")
-    return ["manual:漏指令终答被 Stop 拦截", "manual:带指令放行并记录送达", "workbench:三栏分离并显示送达", "relay:prompt 同源且领取后失效"]
+    return ["manual:漏指令终答被 Stop 拦截", "manual:带指令放行并记录送达", "manual:短句/缺字段/错项目/旧票据均不得记 delivered",
+            "workbench:三栏分离并显示送达", "relay:prompt 同源且领取后失效"]
 
 
 def cli_done(work: Path, ident: str, evidence: str):
@@ -316,7 +345,7 @@ def case_no_progress(base: Path):
     # Expect: with the narrowed business signature, the very first return round is already refused
     # when only logs change (stronger than diagnose). diagnose is also accepted if hit.
     diag = [s for s in seen if isinstance(s, dict) and s.get("phase") in ("diagnose", "escalate")]
-    refused = [s for s in seen if isinstance(s, dict) and "成品（artifacts）字节未变化" in str(s.get("refused_self_check"))]
+    refused = [s for s in seen if isinstance(s, dict) and "成品内容未发生实质变化" in str(s.get("refused_self_check"))]
     expect(diag or refused, f"无业务进展未被拦截：{seen}")
     return ["noprogress:" + json.dumps(seen, ensure_ascii=False)]
 
@@ -498,14 +527,186 @@ def case_plan_deliverable(base):
     rc, rec = _g_relay(archive, project, "plan-4b", "claim", rev2, "codex", "r0", ticket=offer3["ticket"])
     rw3 = Path(rec["continuation_workspace"])
     (rw3 / "r.txt").write_text("implementation-level finding: trigger untested\n", encoding="utf-8")
+    # 负例：当前冻结的必需判据 fail/unverifiable + 任意 defer 都必须仍然阻断（defer 不能覆盖当前判据）
     rc, res = _g_relay(archive, project, "plan-4b", "review", rw3, "codex", "r0",
                        {"checks": [{"id": "P-02", "outcome": "unverifiable", "observed": "文档可读，触发器实现期才可验",
                                     "expected": "触发器的实施验收", "next": "实施阶段纳入验收", "evidence": "r.txt",
                                     "defer": "实施阶段 P1"}]}, ticket=offer3["ticket"])
-    _g_expect(rc == 0 and res.get("state") == "INDEPENDENT_REVIEW_PASSED",
-              f"标 defer 的实施期发现不应阻断方案定稿：{res}")
+    _g_expect(rc == 0 and res.get("state") == "OFFERED" and res.get("quality", {}).get("phase") == "repairing",
+              f"当前必需判据 fail/unverifiable 加 defer 仍须阻断：{str(res)[:200]}")
+    _g_expect(res["quality"]["blockers"] and res["quality"]["blockers"][0].get("defer_rejected"),
+              f"被拒的 defer 未留痕：{res.get('quality', {}).get('blockers')}")
+    # 正例：返工后必需判据全部 pass；另以独立的 deferred_findings 登记明确阶段 + 对应 non_goal 的实施期发现
+    (base / "plan-p3").mkdir()
+    rc, rec = _g_relay(archive, project, "plan-4b", "claim", base / "plan-p3", "workbuddy", "p3", ticket=res["ticket"])
+    _g_expect(rc == 0, rec)
+    pw3 = Path(rec["continuation_workspace"])
+    (pw3 / "e3.txt").write_text("plan doc re-read: covers scope/rules; trigger is impl phase\n", encoding="utf-8")
+    _g_expect(_g_close(pw3, "P-02", "e3.txt") == 0, "close e3")
+    rc, out = _g_relay(archive, project, "plan-4b", "self-check", pw3, "workbuddy", "p3",
+                       {"checks": [{"id": "P-02", "observed": "文档覆盖范围与规则", "evidence": "e3.txt"}],
+                        "repairs": [{"id": "P-02", "change": "文档已写清范围与规则；实施期发现单列", "evidence": "e3.txt",
+                                     "root_cause": "触发器属实施阶段，不在本轮判据"}]}, ticket=res["ticket"])
+    _g_expect(rc == 0, out)
+    rc, offer4 = _g_relay(archive, project, "plan-4b", "publish", pw3, "workbuddy", "p3",
+                          {**draft2, "completed": [{"item": "P-02", "evidence": "e3.txt"}]},
+                          ticket=res["ticket"], receiver="codex")
+    _g_expect(rc == 0 and offer4["state"] == "OFFERED", offer4)
+    (base / "plan-r3").mkdir()
+    rc, rec = _g_relay(archive, project, "plan-4b", "claim", base / "plan-r3", "codex", "r0", ticket=offer4["ticket"])
+    _g_expect(rc == 0, rec)
+    rw4 = Path(rec["continuation_workspace"])
+    (rw4 / "ok.txt").write_text("independent read: plan doc covers scope/rules\n", encoding="utf-8")
+    rc, res2 = _g_relay(archive, project, "plan-4b", "review", rw4, "codex", "r0",
+                        {"checks": [{"id": "P-02", "outcome": "pass", "observed": "文档覆盖范围与规则", "evidence": "ok.txt"}],
+                         "deferred_findings": [{"phase": "实施阶段 P1", "finding": "数据库触发器尚未实现验证",
+                                                "non_goal": "数据库触发器", "item": "P-02", "evidence": "ok.txt"}]},
+                        ticket=offer4["ticket"])
+    _g_expect(rc == 0 and res2.get("state") == "INDEPENDENT_REVIEW_PASSED",
+              f"当前判据全过 + 独立延后发现(明确阶段+对应 non_goal)应通过：{str(res2)[:260]}")
+    _g_expect(len(res2["review"].get("deferred") or []) == 1 and res2["review"]["deferred"][0]["non_goal"] == "数据库触发器",
+              f"延后阶段发现须带出 non_goal 关联：{res2['review'].get('deferred')}")
+    # 负例：延后发现对应的 non_goal 不在冻结清单 → 拒绝
     return ["plan:方案交付须登记non_goals", "plan:文档满足判据即通过", "plan:审核通过后送终验",
-            "plan:defer 发现不阻断定稿"]
+            "plan:必需判据 fail+defer 仍阻断", "plan:当前判据全过+独立-defer-发现通过"]
+
+
+def case_negative_progress_controls(base: Path):
+    """Negative controls: trailing spaces / newlines / rename / repack / log refresh must NOT
+    pass the progress gate after a return; the producer gets refusal (not a new relay)."""
+    archive = base / "archive"
+    project, task = "demo", "negctl-4"
+    T_ = base / "nc-origin"; T_.mkdir()
+    (T_ / "PENDING.md").write_text("- [ ] N-01 对账文件出现日期\n  - 验收判据：最终对账文件出现所选日期\n  - 依赖：无\n  - 证据：\n", "utf-8")
+    (T_ / "result.txt").write_text("Confirmed total: 105 CNY. Date: omitted.\n", "utf-8")
+    _g_cli("task_guard.py", "--root", T_, "--init", task, "--session-id", "p0")
+    plan = {"goal": "交付日期齐备的对账文件", "producer": "workbuddy", "reviewer": "codex", "items": ["N-01"], "artifacts": ["result.txt"]}
+    rc, out = _g_relay(archive, project, task, "prepare", T_, "workbuddy", "p0", plan)
+    _g_expect(rc == 0, out)
+    (T_ / "e0.txt").write_text("ran: no date\n", "utf-8")
+    _g_close(T_, "N-01", "e0.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", T_, "workbuddy", "p0",
+                       {"checks": [{"id": "N-01", "observed": "date missing", "evidence": "e0.txt"}]})
+    _g_expect(rc == 0, out)
+    draft = {"goal": plan["goal"], "scope": "fixture", "stage": "s", "next": "n", "files": ["result.txt"],
+             "changes": [], "decisions": [], "attempts": [], "open": [], "completed": []}
+    rc, offer = _g_relay(archive, project, task, "publish", T_, "workbuddy", "p0", draft, receiver="codex")
+    _g_expect(rc == 0, offer)
+    rev = base / "nc-rev"; rev.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", rev, "codex", "r0", ticket=offer["ticket"])
+    rw = Path(rec["continuation_workspace"])
+    (rw / "r.txt").write_text("independent: date absent\n", "utf-8")
+    rc, ret = _g_relay(archive, project, task, "review", rw, "codex", "r0",
+                       {"checks": [{"id": "N-01", "outcome": "fail", "observed": "date absent",
+                                    "expected": "final file shows the date", "next": "render the date", "evidence": "r.txt"}]},
+                       ticket=offer["ticket"])
+    _g_expect(rc == 0 and ret["state"] == "OFFERED", ret)
+    # 1) trailing-space only + renamed file: content identical under normalisation -> refused
+    p1 = base / "nc-p1"; p1.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", p1, "workbuddy", "p1", ticket=ret["ticket"])
+    pw = Path(rec["continuation_workspace"])
+    orig = (pw / "result.txt").read_text("utf-8")
+    (pw / "result.txt").write_text(orig.rstrip("\n") + "   \n\n", "utf-8")   # trailing spaces + newline
+    (pw / "e1.txt").write_text("producer re-checked; date pending\n", "utf-8")
+    _g_close(pw, "N-01", "e1.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", pw, "workbuddy", "p1",
+                       {"checks": [{"id": "N-01", "observed": "date still absent", "evidence": "e1.txt"}],
+                        "repairs": [{"id": "N-01", "change": "whitespace touch", "evidence": "e1.txt", "root_cause": "date missing"}]},
+                       ticket=ret["ticket"])
+    _g_expect(rc != 0, f"尾空格/换行不应通过进展检查：{str(out)[:200]}")
+    # 2) rename only: same normalised content -> refused
+    (pw / "result.txt").unlink()
+    (pw / "result-renamed.txt").write_text(orig, "utf-8")
+    rc, out = _g_relay(archive, project, task, "self-check", pw, "workbuddy", "p1",
+                       {"checks": [{"id": "N-01", "observed": "renamed only", "evidence": "e1.txt"}],
+                        "repairs": [{"id": "N-01", "change": "renamed", "evidence": "e1.txt", "root_cause": "date missing"}]},
+                       ticket=ret["ticket"])
+    _g_expect(rc != 0, f"纯改名不应通过进展检查：{str(out)[:200]}")
+    return ["negctl:尾空格换行不改内容被拒", "negctl:纯改名被拒"]
+
+
+def case_default_budget_and_revision(base: Path):
+    """Default budget = 2 review submissions; after the cap the producer keeps working locally
+    (no user re-copy needed); a documented one-off budget revision re-opens submission."""
+    archive = base / "archive"
+    project, task = "demo", "budget-4"
+    origin = base / "b4-origin"; origin.mkdir()
+    (origin / "PENDING.md").write_text("- [ ] B4-01 对账交付\n  - 验收判据：汇总金额正确\n  - 依赖：无\n  - 证据：\n", "utf-8")
+    (origin / "out.txt").write_text("merged: 100\n", "utf-8")
+    _g_cli("task_guard.py", "--root", origin, "--init", task, "--session-id", "p0")
+    plan = {"goal": "交付对账结果", "producer": "workbuddy", "reviewer": "codex", "items": ["B4-01"], "artifacts": ["out.txt"]}
+    rc, out = _g_relay(archive, project, task, "prepare", origin, "workbuddy", "p0", plan)
+    _g_expect(rc == 0, out)
+    q = json.loads((Path(archive) / "projects" / "demo" / "handoffs" / task / "QUALITY.json").read_text("utf-8"))
+    _g_expect((q["plan"].get("round_budget") or {}).get("max_review_rounds") == 2,
+              f"无显式预算的新任务默认应为 2：{q['plan'].get('round_budget')}")
+    (origin / "e0.txt").write_text("ran: 100\n", "utf-8")
+    _g_close(origin, "B4-01", "e0.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", origin, "workbuddy", "p0",
+                       {"checks": [{"id": "B4-01", "observed": "100", "evidence": "e0.txt"}]})
+    _g_expect(rc == 0, out)
+    draft = {"goal": plan["goal"], "scope": "fixture", "stage": "s", "next": "n", "files": ["out.txt"],
+             "changes": [], "decisions": [], "attempts": [], "open": [], "completed": []}
+    rc, offer = _g_relay(archive, project, task, "publish", origin, "workbuddy", "p0", draft, receiver="codex")
+    _g_expect(rc == 0 and offer["state"] == "OFFERED", offer)
+    rev = base / "b4-rev"; rev.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", rev, "codex", "r0", ticket=offer["ticket"])
+    rw = Path(rec["continuation_workspace"])
+    (rw / "r1.txt").write_text("independent: amount mismatch\n", "utf-8")
+    rc, ret = _g_relay(archive, project, task, "review", rw, "codex", "r0",
+                       {"checks": [{"id": "B4-01", "outcome": "fail", "observed": "amount mismatch", "expected": "match source",
+                                    "next": "fix", "evidence": "r1.txt"}]}, ticket=offer["ticket"])
+    _g_expect(rc == 0 and ret["quality"]["review"]["review_no"] == 1, ret)
+    p1 = base / "b4-p1"; p1.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", p1, "workbuddy", "p1", ticket=ret["ticket"])
+    pw = Path(rec["continuation_workspace"])
+    (pw / "out.txt").write_text("merged: 110\n", "utf-8")
+    (pw / "e1.txt").write_text("re-ran: 110\n", "utf-8")
+    _g_close(pw, "B4-01", "e1.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", pw, "workbuddy", "p1",
+                       {"checks": [{"id": "B4-01", "observed": "110", "evidence": "e1.txt"}],
+                        "repairs": [{"id": "B4-01", "change": "fixed amount", "evidence": "e1.txt", "root_cause": "old basis"}]},
+                       ticket=ret["ticket"])
+    _g_expect(rc == 0, out)
+    rc, offer2 = _g_relay(archive, project, task, "publish", pw, "workbuddy", "p1",
+                          {**draft, "completed": [{"item": "B4-01", "evidence": "e1.txt"}]}, ticket=ret["ticket"], receiver="codex")
+    _g_expect(rc == 0 and offer2["state"] == "OFFERED", offer2)
+    rev2 = base / "b4-rev2"; rev2.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", rev2, "codex", "r1", ticket=offer2["ticket"])
+    rw2 = Path(rec["continuation_workspace"])
+    (rw2 / "r2.txt").write_text("independent: date still missing\n", "utf-8")
+    rc, ret2 = _g_relay(archive, project, task, "review", rw2, "codex", "r1",
+                        {"checks": [{"id": "B4-01", "outcome": "fail", "observed": "date still missing", "expected": "date shown",
+                                     "next": "add date", "evidence": "r2.txt"}]}, ticket=offer2["ticket"])
+    _g_expect(rc == 0 and ret2["quality"]["phase"] == "escalate" and ret2["quality"]["review"]["budget_exceeded"] is True,
+              f"默认第 2 轮仍失败应 escalate：{ret2.get('quality', {}).get('phase')}")
+    p2 = base / "b4-p2"; p2.mkdir()
+    rc, rec = _g_relay(archive, project, task, "claim", p2, "workbuddy", "p2", ticket=ret2["ticket"])
+    pw2 = Path(rec["continuation_workspace"])
+    (pw2 / "out.txt").write_text("merged: 110; date 2026-12-17\n", "utf-8")
+    (pw2 / "e2.txt").write_text("added date\n", "utf-8")
+    _g_close(pw2, "B4-01", "e2.txt")
+    rc, out = _g_relay(archive, project, task, "self-check", pw2, "workbuddy", "p2",
+                       {"checks": [{"id": "B4-01", "observed": "date added", "evidence": "e2.txt"}],
+                        "repairs": [{"id": "B4-01", "change": "added date", "evidence": "e2.txt", "root_cause": "date not rendered"}]},
+                       ticket=ret2["ticket"])
+    _g_expect(rc == 0, f"escalate 后本地自检仍可进行（不停摆）：{out}")
+    rc, out3 = _g_relay(archive, project, task, "publish", pw2, "workbuddy", "p2",
+                        {**draft, "completed": [{"item": "B4-01", "evidence": "e2.txt"}]}, ticket=ret2["ticket"], receiver="codex")
+    _g_expect(rc != 0, f"预算未修订时 publish 应被拒：{str(out3)[:200]}")
+    rev_plan = {**plan, "round_budget": {"max_review_rounds": 5, "note": "one-off recovery"}}
+    rc, out = _g_relay(archive, project, task, "prepare", pw2, "workbuddy", "p2",
+                       {**rev_plan, "change_source": "user message: continue the whole fix"}, ticket=ret2["ticket"])
+    _g_expect(rc == 0, f"一次性预算修订应被接受：{str(out)[:200]}")
+    rc, out4 = _g_relay(archive, project, task, "self-check", pw2, "workbuddy", "p2",
+                        {"checks": [{"id": "B4-01", "observed": "date added", "evidence": "e2.txt"}],
+                         "repairs": [{"id": "B4-01", "change": "added date", "evidence": "e2.txt", "root_cause": "date not rendered"}]},
+                        ticket=ret2["ticket"])
+    rc, out5 = _g_relay(archive, project, task, "publish", pw2, "workbuddy", "p2",
+                        {**draft, "completed": [{"item": "B4-01", "evidence": "e2.txt"}]}, ticket=ret2["ticket"], receiver="codex")
+    _g_expect(rc == 0 and out5["state"] == "OFFERED", f"预算修订后应可继续送审：{str(out5)[:200]}")
+    return ["budget:无显式预算默认2轮", "budget:第2轮仍失败escalate", "budget:escalate后本地自检可继续",
+            "budget:未修订预算publish被拒", "budget:一次性预算修订后可继续送审"]
 
 
 def self_test():
@@ -518,6 +719,8 @@ def self_test():
         done += case_no_progress(base)
         done += case_substantive_gate(base)
         done += case_plan_deliverable(base)
+        done += case_negative_progress_controls(base)
+        done += case_default_budget_and_revision(base)
     for line in done:
         print("  ok", line)
     print(f"[PASS] round4 regression probes {len(done)}/{len(done)}")

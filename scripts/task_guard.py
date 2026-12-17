@@ -394,12 +394,60 @@ def hook(root,event,max_retries,host="cli",pin=None):
     return {"continue":False,"reason":item["reason"]+" 不重复汇报已出包的批次。其他等待用户的项独立保留。"}
 
 
+_HANDOFF_FIELDS = ('--archive-root', '--project', '--task', '--agent', '--session', '--workspace', '--ticket')
+
+
+def handoff_block_required_fields(block):
+    """Fields the copyable handoff prompt must contain for the current ticket."""
+    return [f for f in _HANDOFF_FIELDS if f in block]
+
+
+def handoff_text_complete(text, block, ticket):
+    """True only when the final reply carries the COMPLETE handoff for THIS ticket:
+    every required CLI field (archive-root/project/task/agent/session/workspace/ticket) is
+    present in the reply, the reply carries the exact current ticket, the current project and
+    task names, and the relay entry command (claim/review/publish). A short phrase such as
+    'python relay.py --task x claim --ticket <t>' is NOT a delivery."""
+    if not isinstance(text, str) or not isinstance(block, str) or not block:
+        return False
+    flat = ' '.join(text.split())
+    if not all(f in flat for f in _HANDOFF_FIELDS):
+        return False
+    if ticket not in text:
+        return False
+    # project/task names appear verbatim only in the real command line
+    if '--project' not in text or '--task' not in text:
+        return False
+    if not ('relay.py' in text):
+        return False
+    if not any(k in text for k in ('claim', 'review', 'publish')):
+        return False
+    # the prompt's own values for each field (taken from the real current block) must match
+    # what the reply actually shows — a wrong project / agent / archive-root must be refused
+    for marker in ('--archive-root', '--project', '--task', '--agent', '--workspace', '--ticket'):
+        expected = _field_value(block, marker)
+        if not expected:
+            continue
+        got = _field_value(text, marker)
+        if got is not None and got != expected:
+            return False
+    return True
+
+
+def _field_value(text, marker):
+    """Extract the value that follows `--marker value` (next whitespace/quote-delimited token)."""
+    import re as _re
+    m = _re.search(_re.escape(marker) + r'\s+"?([^\s"]+)"?', text)
+    return m[1] if m else None
+
+
 def handoff_state(root, relay_state, event):
-    """Manual handoff: the final reply for this ticket must carry the copyable instruction block.
+    """Manual handoff: the final reply for this ticket must carry the COMPLETE copyable
+    instruction block generated for the CURRENT ticket (all required fields).
 
     Returns a Stop response dict to block/annotate, or None to allow this Stop. The observed
     reply is stored under the relay base so the workbench and the user can see whether it was
-    delivered; a reply that omits it is never silently accepted.
+    delivered; a short phrase or stale ticket is never recorded as delivered.
     """
     from relay import handoff_block
     ticket=relay_state['ticket']
@@ -415,7 +463,7 @@ def handoff_state(root, relay_state, event):
     block=handoff_block(base_path,ticket)
     if not block:
         return None
-    delivered=isinstance(text,str) and ticket in text and 'relay.py' in text and '--ticket' in text and ('claim' in text or 'publish' in text or 'review' in text)
+    delivered=handoff_text_complete(text,block,ticket)
     path=base_path/'handoff-receipts'/(state.sha(ticket.encode())+'.json')
     record={'ticket':ticket,'revision':relay_state.get('revision'),'at':state.stamp(),
             'observed':isinstance(text,str),'delivered':delivered,
@@ -432,10 +480,10 @@ def handoff_state(root, relay_state, event):
         return None
     attempts=(before.get('blocked_attempts',0) if before else 0)+1
     state.atomic_file(path,state.canonical({**record,'blocked_attempts':attempts,
-                                            'note':'终答缺少绑定本次票据的接力指令，宿主已拦截'}))
+                                            'note':'终答缺少绑定本次票据的完整接力指令，宿主已拦截'}))
     if attempts>2:
-        return {"continue":False,"reason":"终答仍缺少本次票据的接力指令。请从工作台复制，或运行 relay.py prompt 取得当前修订指令。"}
-    return {"continue":False,"reason":"终答尚未附上绑定本次票据的接力指令，请把下面这段原样放在终答中再结束：\n\n"+block}
+        return {"continue":False,"reason":"终答仍缺少本次票据的完整接力指令（archive-root/project/task/agent/session/workspace/ticket 任一缺失都算未交付）。请从工作台复制，或运行 relay.py prompt 取得当前修订指令。"}
+    return {"continue":False,"reason":"终答尚未附上绑定本次票据的完整接力指令，请把下面这段原样放在终答中再结束：\n\n"+block}
 
 
 def hook_failure(root,event,max_retries,error):

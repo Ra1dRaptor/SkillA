@@ -1,4 +1,5 @@
 """Freeze a delivery brief and bind independent review to verified production files."""
+import hashlib
 import re
 from pathlib import Path
 
@@ -175,6 +176,26 @@ def prepare(base, work, actor, session, request, published=False):
                 raise ValueError('已登记的分工通过 assign 更新，保留当前判据')
             return previous
         original = previous['plan']
+        # A one-off budget revision of an ALREADY frozen task (authorized by an explicit user
+        # message) keeps goal / items / artifacts / roles and only changes round_budget. It must
+        # carry change_source and is recorded in amendments for the audit trail.
+        only_budget = (set(plan) - {'round_budget'}) == set(original) and all(
+            plan.get(k) == original.get(k) for k in set(plan) - {'round_budget'}) and plan.get('round_budget') != original.get('round_budget')
+        if only_budget:
+            source = text(request.get('change_source'), '明确变更要求的用户消息或外部依赖证据')
+            updated = {'schema':1,'task':base.name,'plan':plan,'answers':previous['answers'],
+                       'started_at':previous['started_at'],'workspace':previous['workspace'],
+                       'coordinator':previous['coordinator'],'session':previous['session'],
+                       'assignment':previous['assignment']}
+            updated['amendments'] = [*previous.get('amendments',[]),{'previous':original,'at':state.stamp(),
+                                     'source':source,'intake':{},'kind':'budget_revision'}]
+            if previous.get('assignment_history'):
+                updated['assignment_history'] = previous['assignment_history']
+            for extra in ('role_runs','review','self_check'):
+                if extra in previous:
+                    updated[extra] = previous[extra]
+            store(base,updated)
+            return updated
         swapped = any(original[name]!=plan[name] for name in ('producer','reviewer'))
         if original['goal']!=plan['goal'] or published and swapped:
             raise ValueError('沿用原任务目标。已发布后在现有角色下调整实际模型配置。')
@@ -193,6 +214,9 @@ def prepare(base, work, actor, session, request, published=False):
                                  'intake':events}]
         if previous.get('assignment_history'):
             updated['assignment_history'] = previous['assignment_history']
+        for extra in ('role_runs','review'):
+            if extra in previous:
+                updated[extra] = previous[extra]
         store(base,updated)
         return updated
     data = {'schema':1,'task':base.name,'plan':plan,'answers':{},'started_at':state.stamp(),
@@ -201,15 +225,18 @@ def prepare(base, work, actor, session, request, published=False):
     return data
 
 
-DEFAULT_MAX_REVIEW_ROUNDS = 3
+DEFAULT_MAX_REVIEW_ROUNDS = 2
 DELIVERABLES = ('plan', 'implementation')
 
 
 def round_budget(raw):
-    """Normalize the agreed review-round budget; default 3 (1 review + 2 repair rounds)."""
+    """Normalize the agreed review-round budget; default 2 (1 full review + 1 consolidated re-review).
+    Reaching the budget stops automatic re-submission (no third human relay); the producer keeps
+    diagnosing/reparing in its own work copy. It never stops an authorized task nor opens user
+    wait unless a real user decision/authorization is the blocker."""
     if raw is None or raw == {}:
         return {'max_review_rounds': DEFAULT_MAX_REVIEW_ROUNDS,
-                'note': '默认：1 轮独立审核 + 最多 2 轮返工；超过即请用户裁定'}
+                'note': '默认：1 轮独立审核 + 1 轮综合复审；达到后停止自动送审，生产端在原工作副本继续诊断修复，不请求用户重复复制'}
     if not isinstance(raw, dict) or type(raw.get('max_review_rounds')) is not int or raw['max_review_rounds'] < 1:
         raise ValueError('round_budget 须为 {max_review_rounds: 正整数, note: 可选说明}')
     note = raw.get('note')
@@ -416,38 +443,103 @@ def _same_issue(entry, row):
     return False
 
 
-def repair_accepted(received, value, repairs, observations):
+def _normalized_bytes(work, rel):
+    """Canonical content digest of a deliverable for progress comparison: text files get
+    whitespace normalised (trailing spaces, CRLF vs LF, BOM) and trailing newlines collapsed, so
+    cosmetic edits (尾空格/换行/重打包/改名) cannot masquerade as business progress. Binary files
+    are hashed as-is. Returns None when the file cannot be read."""
+    path = state.native_path(Path(work) / rel)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    return _normalized_digest(raw)
+
+
+def _normalized_digest(raw):
+    if b'\x00' in raw[:4096]:
+        return hashlib.sha256(raw).hexdigest()
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return hashlib.sha256(raw).hexdigest()
+    norm = text.replace('\r\n', '\n').replace('\r', '\n')
+    norm = '\n'.join(line.rstrip() for line in norm.split('\n')).strip('\n')
+    return hashlib.sha256(norm.encode('utf-8')).hexdigest()
+
+
+def _artifact_content_changed(work, previous_artifacts, current_artifacts):
+    """True when at least one deliverable's NORMALISED content changed (not just bytes/whitespace/
+    rename/repack). `previous_artifacts` is the stored {path: raw_sha} map from the last accepted
+    self-check; because the old raw bytes are gone from the work copy, the comparison uses the
+    normalised digests recorded then (`previous_norm`, {path: norm_sha}) when available."""
+    cur = dict(current_artifacts or {})
+    if not previous_artifacts:
+        return bool(cur)
+    prev_norm = {}
+    for rel, sha in previous_artifacts.items():
+        if isinstance(sha, str) and sha.startswith('norm:'):
+            prev_norm[sha[5:]] = rel
+    if not prev_norm:
+        # fall back: no normalised baseline recorded -> compare raw bytes
+        return any(cur.get(rel) != sha for rel, sha in previous_artifacts.items()) or set(cur) - set(previous_artifacts)
+    cur_norms = set()
+    for rel in cur:
+        n = _normalized_bytes(work, rel)
+        if n is None:
+            continue
+        cur_norms.add(n)
+    return not cur_norms <= set(prev_norm)
+
+
+def repair_accepted(received, value, repairs, observations, work=None, previous_artifacts=None):
     """Decide whether a resubmission after a return actually responds to every blocker.
 
-    A known blocker is closed only when (a) a repair receipt points to a failure-to-pass
-    evidence whose digest differs from that shown on the previous failed return, and
-    (b) for a defect-type blocker the business output digest changed or that evidence is
-    demonstrably new. Evidence-type blockers may keep the same artifact when new proof is
-    supplied. Log-only rewrites of the same defect with unchanged business output are refused.
+    Progress is judged per CRITERION, not per file digest:
+      - bytes/whitespace/rename/repack/log changes alone are NOT progress (negative controls);
+      - a defect is accepted only when the reviewer's previous failing observation is now
+        comparable to a changed value or independent evidence (before/after on that criterion);
+      - evidence-type blockers may keep the artifact when genuinely new proof is supplied;
+      - when the same failing observation/evidence reappears unchanged, the task stays in
+        producer diagnosis (no new human relay).
+    NOTE: the machine only checks structure + comparable values; it does not understand arbitrary
+    natural-language semantics. Subjective criteria rely on the reviewer's recorded rationale.
     """
     blockers = received.get('blockers', [])
     known = received.get('known_issues', [])
     previous_business = received.get('business_signature')
     current_business = business_signature(value)
-    business_changed = previous_business is None or previous_business != current_business
-    previous_repairs = received.get('previous_repairs', {})
-    accepted, refused = set(), []
+    previous_artifacts = previous_artifacts if isinstance(previous_artifacts, dict) else {}
+    content_changed = _artifact_content_changed(work, previous_artifacts, value.get('artifacts') or {}) if work is not None else (previous_business != current_business)
+    accepted, refused, unchanged = set(), [], []
     for row in blockers:
         ident = row['id']
+        change = repairs.get(ident)
+        # criterion-level before/after recorded by the producer (best effort; may be absent)
+        before = row.get('observed_value') if row.get('observed_value') is not None else (row.get('failed_evidence') or {}).get('sha256')
+        after = None
+        if isinstance(change, dict):
+            after = change.get('after') if change.get('after') is not None else change.get('evidence', {}).get('sha256')
+        if before is not None and after is not None and str(before) == str(after):
+            unchanged.append({'id': ident, 'before': str(before), 'after': str(after)})
         if ident not in repairs:
             continue  # structural check reports the missing receipt separately
-        change = repairs[ident]
         kind = row.get('kind', 'defect')
         evidence_now = change['evidence']['sha256']
         failed_before = (row.get('failed_evidence') or {}).get('sha256')
         if failed_before and evidence_now == failed_before:
             refused.append(f'{ident} 的复验证据与上次失败时相同，没有可核的新结果')
             continue
-        if kind == 'defect' and not business_changed:
-            refused.append(f'{ident} 是已证实的业务缺陷，但成品（artifacts）字节未变化，仅改了日志/复验说明；请先在原失败入口修出可观察的业务变化再送审')
+        if kind == 'defect' and not content_changed:
+            refused.append(f'{ident} 是已证实的业务缺陷，但成品内容未发生实质变化（仅字节/空白/日志/重命名/重打包）；请先在原失败入口修出可观察的业务变化再送审')
+            continue
+        # A repeated finding with the same observation and the same evidence value is not progress
+        if before is not None and after is not None and str(before) == str(after):
+            refused.append(f'{ident} 的失败观察与上次相同（{before}），未取得可核进展；留在生产端诊断，不要再次送审')
             continue
         accepted.add(ident)
-    # A finding that repeats an earlier blocker or an open known issue while business output is unchanged is diagnosed, not re-reviewed.
+    # A finding that repeats an earlier blocker or an open known issue while output content is
+    # unchanged stays in producer diagnosis, not re-review.
     previous = {}
     for row in [*received.get('prior_blockers', []), *received.get('known_issues', [])]:
         if isinstance(row, dict):
@@ -460,11 +552,13 @@ def repair_accepted(received, value, repairs, observations):
         if match is None:
             match = next((entry for entry in [*received.get('prior_blockers', []), *received.get('known_issues', [])]
                           if isinstance(entry, dict) and (_same_issue(entry, row) or _same_issue(row, entry))), None)
-        if match is not None and not business_changed:
+        same_obs = isinstance(match, dict) and _same_issue(match, row) if match else False
+        if match is not None and (not content_changed or same_obs):
             repeated.append({'id': row['id'], 'observation': row.get('observation'), 'expected': row.get('expected'),
                              'kind': row.get('kind', 'defect'), 'business_signature': current_business})
     return {'accepted': accepted, 'refused': refused, 'repeated_open': repeated,
-            'business_changed': business_changed, 'business_signature': current_business}
+            'business_changed': content_changed, 'business_signature': current_business,
+            'unchanged': unchanged}
 
 
 def all_checks(plan, request):
@@ -501,35 +595,33 @@ def self_check(base, data, work, actor, session, ticket, request, past):
     value = binding(work,plan,checks)
     repairs = {}
     observations = rows(request.get('repairs',[]),'修复回执')
+    previous_artifacts = received.get('previous_artifacts') or {}
     if received.get('phase')=='diagnose' and received.get('known_issues'):
-        current_business = business_signature(value)
-        changed = current_business != received.get('business_signature')
+        content_changed = _artifact_content_changed(work, previous_artifacts, value.get('artifacts') or {})
         diagnose_notes = request.get('diagnosis')
-        if not changed:
+        if not content_changed:
             # an attempted diagnosis must state what changed why the previous diagnosis did not hold
             if not isinstance(diagnose_notes,dict) or not all(isinstance(diagnose_notes.get(k),str) and diagnose_notes[k].strip()
                                                                for k in ('cause','changed','next')):
-                raise ValueError('上一轮同缺陷无业务变化；在诊断结果中写明 cause/changed/next，并在业务成品或证据上取得可验证变化后再送审')
+                raise ValueError('上一轮同缺陷无业务内容变化（空白/换行/日志/重命名/重打包不算）；在诊断结果中写明 cause/changed/next，并在业务成品或证据上取得可验证变化后再送审')
             if diagnose_notes.get('changed') == received.get('last_diagnosis'):
                 raise ValueError('诊断结论与上次相同且业务成品未变化，请换用不同诊断方法或提供能独立复算的新证据')
     for ident,row in observations.items():
-        repairs[ident] = {'change':text(row.get('change'),'修复动作'), 'evidence':evidence(work,row.get('evidence'))}
-    if received.get('phase') in ('repairing','diagnose'):
+        receipt = {'change':text(row.get('change'),'修复动作'), 'evidence':evidence(work,row.get('evidence'))}
+        if row.get('before') is not None:
+            receipt['before'] = row['before']
+        if row.get('after') is not None:
+            receipt['after'] = row['after']
+        repairs[ident] = receipt
+    if received.get('phase') in ('repairing','diagnose','escalate'):
         if signature(value)==received.get('signature'):
             raise ValueError('成品和自检证据与退回前相同，请先修复并从失败入口复验')
         blockers = {row['id'] for row in received.get('blockers',[])}
         if not blockers.issubset(repairs):
             raise ValueError('修复回执缺少本批阻断项 '+ '、'.join(sorted(blockers-repairs.keys())))
-        verdict = repair_accepted(received, value, repairs, observations)
+        verdict = repair_accepted(received, value, repairs, observations, work=work, previous_artifacts=previous_artifacts)
         if verdict['refused']:
             raise ValueError('；'.join(verdict['refused']))
-            # diagnose 阶段：业务摘要没变时，必须有新的诊断结论（cause/changed/next 与上次不同）
-            diagnose_notes = request.get('diagnosis')
-            if not isinstance(diagnose_notes,dict) or not all(isinstance(diagnose_notes.get(k),str) and diagnose_notes[k].strip()
-                                                               for k in ('cause','changed','next')):
-                raise ValueError('上一轮同缺陷无业务变化且未提供新的诊断结论（diagnosis.cause/changed/next）：先在成品或业务证据上取得可验证变化，再送审')
-            if diagnose_notes.get('changed') == received.get('last_diagnosis'):
-                raise ValueError('诊断结论与上次相同且业务成品未变化：同一缺陷不会因反复送审而改善，请换用不同诊断方法或提供能独立复算的新证据')
         for ident in blockers:
             change = repairs[ident]
             root_cause = observations[ident].get('root_cause')
@@ -541,11 +633,18 @@ def self_check(base, data, work, actor, session, ticket, request, past):
             if root_cause == previous_fix.get('root_cause') and evidence_now == previous_fix.get('evidence',{}).get('sha256'):
                 raise ValueError('重复发现须重新定位根因并补充验证 '+ident)
             change['root_cause'] = root_cause
+    norm_baseline = {}
+    for rel in (value.get('artifacts') or {}):
+        nd = _normalized_bytes(work, rel)
+        if nd:
+            norm_baseline[rel] = 'norm:' + nd
     result = {'agent':actor,'session':session,'ticket':ticket,'at':state.stamp(),'checks':checks,'binding':value,
               'configuration':data.get('role_runs',{}).get('producer'),
               'plan_sha256':plan_sha(data),
               'signature':signature(value),'business_signature':business_signature(value),
-              'proof_signature':proof_signature(value),'repairs':repairs}
+              'proof_signature':proof_signature(value),'repairs':repairs,
+              'artifacts':value.get('artifacts') or {},
+              'normalized_artifacts':norm_baseline}
     if received.get('phase')=='diagnose' and isinstance(request.get('diagnosis'),dict):
         result['diagnosis'] = {k: text(v,k) for k,v in request['diagnosis'].items() if isinstance(v,str) and v.strip()}
         result['after_diagnosis'] = True
@@ -636,17 +735,19 @@ def review(base, data, work, actor, session, ticket, past, request):
             audit['kind'] = kind
             audit['entry'] = text(row.get('entry'), '入口位置') if row.get('entry') else audit['proof']['path']
             audit['failed_evidence'] = {'path': audit['proof']['path'], 'sha256': audit['proof']['sha256']}
-            # A finding the reviewer itself places in a LATER phase (implementation / field test)
-            # must not block the current deliverable (e.g. a design plan). It is recorded as a
-            # deferred acceptance item, not a blocking defect; the frozen criterion itself stays unchanged.
+            # A frozen REQUIRED criterion that is fail/unverifiable always blocks. `defer` never
+            # removes a current required finding; it only marks a finding the reviewer places in a
+            # LATER phase (see the separate `deferred_findings` below, which requires an explicit
+            # phase + a matching frozen non-goal and must not be attached to a failed criterion).
             defer = text(row['defer'], '延后验收项') if isinstance(row.get('defer'), str) and row['defer'].strip() else None
             if defer:
-                audit['status'] = 'deferred'
-                audit['deferred_to'] = defer
-                deferred.append(audit)
-            else:
-                blockers.append(audit)
+                # defer attached to a fail/unverifiable required criterion: keep it as a blocker and
+                # record the attempted deferral for the audit trail, never move it out of blockers.
+                audit['defer_attempted'] = defer
+                audit['defer_rejected'] = '当前冻结的必需判据不允许用 defer 覆盖：该判据仍为阻断'
+            blockers.append(audit)
         checks.append(audit)
+    deferred = deferred_validations(plan, full, request)
     prior = {row['id'] for row in candidate_record.get('prior_blockers',[])}
     prior_known = {row['id']: row for row in candidate_record.get('known_issues',[]) if isinstance(row, dict)}
     # An issue found again without a fix (same object/observation) is folded into its stable
@@ -679,6 +780,10 @@ def review(base, data, work, actor, session, ticket, past, request):
     cap = budget.get('max_review_rounds')
     if not isinstance(cap, int):
         cap = DEFAULT_MAX_REVIEW_ROUNDS
+    # Budget constrains REPEATED HUMAN RELAYS, not an authorized production task. Once the
+    # review count reaches the cap the producer keeps diagnosing/reparing in its own work copy;
+    # automatic re-submission stops (no third manual exchange). Reaching the cap never stops the
+    # task nor asks the user to copy prompts unless a real user decision is the blocker.
     b_exceeded = bool(blockers) and isinstance(cap, int) and review_no >= cap
     result = {'agent':actor,'session':session,'candidate_ticket':ticket,'at':state.stamp(),
               'assignment_sha256':role_fit.stamp(assignment),'configuration':data.get('role_runs',{}).get('reviewer'),
@@ -693,6 +798,39 @@ def review(base, data, work, actor, session, ticket, past, request):
     if not blockers:
         store(base,{**data,'review':result})
     return result
+
+
+def deferred_validations(plan, full, request):
+    """Validate SEPARATE later-phase findings (`deferred_findings`), never overriding a required
+    criterion. A finding is deferred only when the plan froze a matching non-goal AND names the
+    later phase it belongs to; every accepted finding is attached to a frozen item so it can't
+    be lost on sign-off. Required-criterion outcomes are not consulted here: pass stays pass,
+    fail/unverifiable blocks regardless of any `defer` text on that row."""
+    rows = request.get('deferred_findings') if isinstance(request, dict) else None
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise ValueError('deferred_findings 须为发现数组')
+    non_goals = [n for n in (plan.get('non_goals') or []) if isinstance(n, str) and n.strip()]
+    accepted = []
+    for row in rows:
+        phase = text(row.get('phase'), '延后阶段')
+        finding = text(row.get('finding'), '延延后阶段发现')
+        if not non_goals:
+            raise ValueError('无已冻结 non_goals，不能登记延后阶段发现（deferred_findings）')
+        related = row.get('non_goal') if isinstance(row.get('non_goal'), str) and row['non_goal'].strip() else None
+        if related is None:
+            raise ValueError('延后阶段发现须指明对应 non_goal（phase、finding、non_goal）')
+        match = next((g for g in non_goals if related.strip() == g or related.strip() in g or g in related.strip()), None)
+        if match is None:
+            raise ValueError('延后阶段发现对应的 non_goal 不在已冻结清单：' + related)
+        related_item = row.get('item') if isinstance(row.get('item'), str) and row['item'].strip() else None
+        if related_item is None or related_item not in plan['items']:
+            raise ValueError('延后阶段发现须关联一条冻结判据（item 字段）')
+        accepted.append({'phase': phase, 'finding': finding, 'non_goal': match, 'item': related_item,
+                         'status': 'deferred', 'deferred_to': phase,
+                         'evidence': text(row.get('evidence'), '延后阶段发现证据') if isinstance(row.get('evidence'), str) and row['evidence'].strip() else None})
+    return accepted
 
 
 def deferred_view(result):
