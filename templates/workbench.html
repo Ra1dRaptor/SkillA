@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>研发协作工作台</title>
+  <link rel="stylesheet" href="/workbench.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#task">跳到任务详情</a>
+  <header class="top">
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>研发协作工作台</span></div>
+    <div id="connection" class="connection"><span class="pulse" aria-hidden="true"></span><span id="sync-line">读取共同归档…</span></div>
+  </header>
+  <div class="shell">
+    <aside class="sidebar" aria-label="任务列表">
+      <div class="sidebar-heading"><h2>协作任务</h2><span id="count" class="count"></span></div>
+      <input id="search" type="search" aria-label="搜索任务" placeholder="搜索项目、任务、轮次或窗口">
+      <div class="filters" aria-label="任务筛选">
+        <button type="button" data-filter="all" aria-pressed="true">全部</button>
+        <button type="button" data-filter="active" aria-pressed="false">进行中</button>
+        <button type="button" data-filter="review" aria-pressed="false">待验收</button>
+        <button type="button" data-filter="done" aria-pressed="false">已验收</button>
+        <button type="button" data-filter="voided" aria-pressed="false">已作废</button>
+      </div>
+      <nav id="task-list" aria-label="协作任务"></nav>
+    </aside>
+    <main id="task" tabindex="-1" aria-label="任务详情">
+      <section class="empty"><h1>协作任务</h1><p>正在读取本机任务记录…</p></section>
+    </main>
+  </div>
+  <div id="task-announcement" class="sr-only" role="status" aria-atomic="true"></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

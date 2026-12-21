@@ -1,0 +1,13 @@
+{
+  "task_id": "示例-O-105",
+  "items": {
+    "O-01": {
+      "verified": true,
+      "receipt": "验收/CURRENT.json"
+    },
+    "O-02": {
+      "verified": true,
+      "receipt": "验收/CURRENT.json"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "goal": "完成对账并交付可追溯的核验结果",
+  "producer": "workbuddy",
+  "reviewer": "codex",
+  "items": ["E-01", "E-02"],
+  "artifacts": ["交付物/对账结果.md"],
+  "questions": [{"id": "accounting-period", "question": "请确认本次结算期。", "why": "原件含多个结算期。", "items": ["E-02"]}],
+  "assumptions": ["沿用已确认的现有结果格式"],
+  "assignment": {
+    "review_mode": "reproducible",
+    "rubric": "由相同账目和验收规则核生产与独立复算的实际能力",
+    "roles": {"producer": {"needs": ["写入交付物", "运行对账"]}, "reviewer": {"needs": ["读取原账", "独立复算"]}}
+  }
+}

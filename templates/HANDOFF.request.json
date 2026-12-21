@@ -1,0 +1,64 @@
+{
+  "goal": "保留用户交付目标和原话",
+  "stage": "E4 交给生产端",
+  "scope": "已授权本机实施与独立审核",
+  "next": "核验现有入口后完成 E-02 并复跑",
+  "files": [
+    "docs/decision.md",
+    "test.txt"
+  ],
+  "changes": [
+    {
+      "path": "docs/decision.md",
+      "change": "核对目标入口",
+      "reason": "建立可复验基线"
+    }
+  ],
+  "decisions": [
+    {
+      "choice": "采用已验证接口",
+      "reason": "兼容已有调用",
+      "basis": "docs/decision.md"
+    }
+  ],
+  "attempts": [
+    {
+      "action": "运行空输入",
+      "result": "可重现错误",
+      "basis": "test.txt"
+    }
+  ],
+  "completed": [
+    {
+      "item": "E-01",
+      "evidence": "test.txt"
+    }
+  ],
+  "open": [
+    {
+      "item": "E-02",
+      "next": "实现并复验",
+      "criterion": "正确输入过，错误输入退回",
+      "dependency": "已确认接口"
+    }
+  ],
+  "workflow": {
+    "need": "needed",
+    "reason": "需要另一端独立复核成品及原始数据",
+    "final_criteria": [
+      "交付可打开的对账表和差异说明",
+      "漏项、重复及错误输入已在最终文件复验"
+    ],
+    "round": {
+      "label": "原件核对",
+      "goal": "确认本轮对账口径和输入范围",
+      "criteria": [
+        "核对凭据逐条对应原始输入"
+      ],
+      "items": [
+        "E-01"
+      ],
+      "review": "agent"
+    }
+  }
+}
