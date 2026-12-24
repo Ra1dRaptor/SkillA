@@ -736,11 +736,15 @@ def _strip_quoted_spans(text: str) -> str:
 
 
 def _has_unnegated_handoff(probe: str, pattern, _re) -> bool:
-    negations = ('不要', '别', '勿', '禁止', '无需', '不用', '避免', '不可', '不得', '不准', '切忌')
+    # Match negation phrases in the current clause (up to 24 chars of object phrase before keyword).
+    # Negative lookbehind excludes common compounds containing 别 (特别/分别/识别/级别/辨别/性别),
+    # so `请特别把结果复制给…` is treated as a real handoff request while `别把…复制给…` is negation.
+    neg_tail_re = _re.compile(
+        r'(?:不要|请勿|切勿|禁止|避免|无需|不用|不可|不得|不准|切忌|(?<![特分识级辨性])别|勿)[^，。；：！？]{0,24}$'
+    )
     for m in pattern.finditer(probe):
         clause = _re.split(r'[，。；：！？,.\;:!\?]', probe[:m.start()])[-1]
-        tail = clause[-12:]
-        if any(neg in tail for neg in negations):
+        if neg_tail_re.search(clause):
             continue
         return True
     return False

@@ -3,7 +3,8 @@
 
 - **修正用户级 Hook 默认写入路径**：WorkBuddy 桌面版 5.x 主进程将 `CODEBUDDY_CONFIG_DIR` 设为 `~/.workbuddy`，引擎按 `getHomeDir()/settings.json` 读取用户配置；原默认只写 `~/.codebuddy/settings.json` 导致桌面版不触发钩子。`hook_install.py` 默认改为同时合并 `~/.workbuddy/settings.json` 与 `~/.codebuddy/settings.json`（`default_settings_path()` 返回 `~/.workbuddy/settings.json`），显式传 `settings_path` 时行为不变；卸载后若无剩余 hook 则移除空 `hooks` 键以还原原文件结构。
 - **generic 口头转交拦截防误伤与目录卫生**：匹配前先剔除围栏代码块与引号引用段，跳过同分句内含否定词（不要/禁止/避免等）的匹配；防重复拦截回执统一写到 `~/.workbuddy/protocol-state/generic-handoff/`（按会话+文本哈希、支持 `ERP_HOOK_STATE_DIR` 覆盖），不再在用户工作目录创建 `.protocol-state`。
-- **测试**：`test_r34_handoff_hooks.py` 扩充至 29 项（含本次用户实测漏拦原文阴性对照、否定句、混排真实转交、无目录污染与双默认路径断言）；`hook_install.py --self-test` 新增默认双目录安装/幂等/卸载还原用例。
+- **送审前自猎加固**：`hook_install.py` 默认多文件安装/卸载前先对全部目标做 `_preflight_paths` 预检（任一目标 JSON 损坏则整体拒绝且零落盘）；否定句匹配采用带排除复合词环视的正则（`特别/分别/识别/级别/辨别/性别` 中的 `别` 不算否定，避免真实交棒被漏拦）。
+- **测试**：`test_r34_handoff_hooks.py` 扩充至 30 项（含本次用户实测漏拦原文阴性对照、否定句、`特别/分别` 复合词正例、混排真实转交、无目录污染与双默认路径断言）；`hook_install.py --self-test` 新增默认双目录安装/幂等/卸载还原与预检零部分写入用例。
 
 ## v4.1.0-rc.2（公共测试候选 · 协作防来回、自审实证与专业思维按需硬门）
 

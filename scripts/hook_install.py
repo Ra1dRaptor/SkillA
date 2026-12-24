@@ -133,17 +133,27 @@ def _strip_ours(hooks: dict, drop_empty_events: bool) -> dict:
     return result
 
 
+def _preflight_paths(paths: list[Path]) -> None:
+    """Validate every target settings file before writing any of them (avoid partial installs)."""
+    for p in paths:
+        _load(p)
+
+
 def install(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
     if settings_path is not None:
         return _install_one(Path(settings_path), scripts_dir, dry_run)
-    results = [_install_one(p, scripts_dir, dry_run) for p in default_settings_paths()]
+    paths = default_settings_paths()
+    _preflight_paths(paths)
+    results = [_install_one(p, scripts_dir, dry_run) for p in paths]
     return _aggregate(results, default_settings_path(), mode='install')
 
 
 def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
     if settings_path is not None:
         return _uninstall_one(Path(settings_path), scripts_dir, dry_run)
-    results = [_uninstall_one(p, scripts_dir, dry_run) for p in default_settings_paths()]
+    paths = default_settings_paths()
+    _preflight_paths(paths)
+    results = [_uninstall_one(p, scripts_dir, dry_run) for p in paths]
     return _aggregate(results, default_settings_path(), mode='uninstall')
 
 
@@ -406,6 +416,21 @@ def _self_test() -> int:
             assert u_m['state'] == 'uninstalled' and u_m['changed'] is True, u_m
             assert json.loads(wb_cfg.read_text('utf-8')) == {'sandbox': {'enabled': True}, 'enabledPlugins': {'a': True}}
             assert json.loads(cb_cfg.read_text('utf-8')) == {'theme': 'dark'}
+
+            # Preflight atomicity: one corrupted target must block ALL writes (no partial install/uninstall)
+            cb_cfg.write_bytes(b'{"hooks": broken')
+            wb_before_bad = wb_cfg.read_bytes()
+            cb_before_bad = cb_cfg.read_bytes()
+            for op in (install, uninstall):
+                try:
+                    op(scripts_dir=scripts_a)
+                    raise AssertionError('preflight should reject corrupted sibling settings')
+                except ValueError:
+                    pass
+            assert wb_cfg.read_bytes() == wb_before_bad and cb_cfg.read_bytes() == cb_before_bad
+            # status() on corrupted target reports installed=False without raising
+            st_bad = status(scripts_dir=scripts_a)
+            assert st_bad['installed'] is False
         finally:
             globals()['default_settings_paths'] = orig_defaults
 

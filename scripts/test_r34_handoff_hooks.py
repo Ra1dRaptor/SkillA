@@ -314,6 +314,20 @@ def self_test() -> int:
         neg_res = tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'session_id': 'neg-s', 'last_assistant_message': neg_text})
         check('generic-negated-mentions-not-blocked', neg_res is None, str(neg_res))
 
+        # Words containing 别 (特别/分别/识别/级别) must NOT be mistaken for negation
+        bie_compounds = [
+            '请把这段特别重要的交接提示词复制给审核端 Codex，让它直接开始审核，不要拖延。' + '这次改动比较关键请务必细看。' * 12,
+            '麻烦把下面三个模块分别转交给审核端并行处理，具体任务和判据见下，' + '各模块都已经自测通过。' * 15,
+            '请识别下面这段问题后把结论复制给审核端，让它确认根因是否找对了，' + '我们这边已经排查了很久。' * 12,
+        ]
+        assert all(len(bt) > 120 for bt in bie_compounds), [len(bt) for bt in bie_compounds]
+        bie_ok = all(
+            (r := tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'session_id': 'bie-s', 'last_assistant_message': bt})) is not None
+            and r.get('continue') is False
+            for bt in bie_compounds
+        )
+        check('generic-bie-compounds-not-false-negation', bie_ok, f'bie_ok={bie_ok}')
+
         mixed_text = (
             '平时请不要把不完整的草稿复制给审核端，那样只会浪费来回次数。'
             '但这次已经按规则完成自审，请把下面的内容复制给审核端 Codex 直接开始审核：' + '本轮改动涉及三个核心模块与配套测试。' * 6
