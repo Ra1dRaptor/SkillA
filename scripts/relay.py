@@ -10,7 +10,7 @@ from pathlib import Path
 
 from dispatch_guard import concurrency_view, identifier, key, local, status
 from install import archive_root
-from protocol_lib import checklist, collaboration, quality, state, workbench_lifecycle
+from protocol_lib import checklist, collaboration, quality, state, submit_gates, workbench_lifecycle
 
 ANCHORS = ('PENDING.md', 'TASK_FLOW.json', 'HANDOFF.md', 'SESSION_LOG.md', 'CONTRACT.json', 'VERIFY.json')
 REVIEW_NOTE = '.protocol-state/relay-review.json'
@@ -234,13 +234,14 @@ def _local_script(work):
     return Path(__file__).resolve().as_posix()
 
 
-def prompt(record, archive, work=None, receipt=None):
+def prompt(record, archive, work=None, receipt=None, spec=None):
     parts=[f'请在你自己的工作区接手 {record["project"]}/{record["task"]} 第 {record["revision"]} 版，当前接收角色为 {record["receiver"]}。',
            f'共同归档根为 {archive}，交接摘要为 {record["ticket"]}。',
            '使用与发布端相同或兼容的新版本 scripts/relay.py。待安装时使用发送端提供的本机脚本。',
            '先 claim，再读回执中的 local_snapshot 下的 HANDOFF.md 和 checkpoint.json；在 continuation_workspace 接续工作。',
            '把下面命令的脚本位置、会话标识和工作区换成你当前的实际值。']
     script = _local_script(work) if work is not None else '<relay.py 的本地路径>'
+    scripts_dir = str(Path(script).parent)
     cmd=(f'python -B -X utf8 "{script}" --archive-root "{archive}" '
          f'--project {record["project"]} --task {record["task"]} claim '
          f'--agent {record["receiver"]} --session "<当前会话 ID>" --workspace "<接收端工作区>" '
@@ -248,13 +249,38 @@ def prompt(record, archive, work=None, receipt=None):
     parts.extend(['',cmd,'',f'下一步：按原判据接续；{record.get("stage") or "继续原任务"}。'])
     if record.get('next'):
         parts.append('当前动作：'+record['next'])
+    q = (spec or {}).get('quality') or {}
+    phase = q.get('phase') or (record.get('quality_phase'))
+    brief_plan = ((spec or {}).get('delivery_brief') or {}).get('plan') or {}
+    deliv = brief_plan.get('deliverable', 'implementation')
+    domain = brief_plan.get('domain', 'engineering')
+    if phase in ('reviewing', 'closure_reviewing'):
+        parts += ['',
+                  '【审核端一次做全硬要求（防挤牙膏、防多轮来回）】',
+                  '1. 独立复跑与查证全部冻结判据（审核证据文件不得与生产自检证据相同），禁止只看自检报告就放行或退回。',
+                  f'2. 必须先按需调用专业思维：运行 python -B -X utf8 "{Path(scripts_dir) / "thinking_router.py"}" --stage review --task "<目标与判据>" --deliverable {deliv} --domain {domain} 查询必需方法 ID，逐条真实填写 review 请求顶层 thinking={{"applied":[{{"id","trigger","finding","decision_change"}}]}}（禁写「已思考」「符合预期」，缺必需 ID 或套话会被机器拒绝）。',
+                  '3. 每条 fail/unverifiable 判据必须给出具体 expected（≥8字非套话）与 pass_test={"verify_by","positive","negative"}（各≥10字非套话：用什么命令/入口验、正例看到什么算过、反例什么必须拒）。',
+                  '4. 有阻断退回时，review 请求还须带 scope_freeze_ack=true 与 resubmit_conditions（至少 1 条 ≥10 字的整体下次送审准入标准）：审核端承诺本次已一次找全阻断，生产端满足全部条件且无新回归即通过，不临时追加未冻结主观要求。第二轮起新出现的阻断须附 escape_note={"kind_reason","why_missed"} 解释上轮为何未发现。',
+                  '5. 审核完成后无论通过还是退回，给用户的最终回复末尾必须原样附上工具返回 JSON 中 handoff_delivery.prompt 的完整代码块（若返回 owner_prompt 则向用户给出验收请求）；禁止只写「已审核/已退回」就结束。']
+    elif phase in ('repairing', 'diagnose', 'escalate', 'converging'):
+        parts += ['',
+                  '【生产端返工一次修全硬要求（防二次退回）】',
+                  '1. claim 后先读快照 REPAIR_CONTRACT.md 与 repair_contract：逐项按 pass_test（verify_by/positive/negative）一次修完全部子问题与同件关联项，定位根因，禁止只修一条就交。',
+                  f'2. 修完必须先 self-check 再 publish --to：self-check 请求除全部判据 checks 与修复回执 repairs（change + 与原失败证据不同的新 evidence）外，必须带 thinking（先运行 python -B -X utf8 "{Path(scripts_dir) / "thinking_router.py"}" --stage self_check --task "<目标与本轮改动>" --deliverable {deliv} --domain {domain} 查必需 ID）与 hidden_audit（≥4 类攻击向量 probes、≥2 条 adversarial_objections 且 disposition 为 refuted/fixed、no_unresolved_defects=true；可用 probe_runner.py run 生成探针 run_id 后直接引用）。',
+                  '3. self-check 通过后到 publish 之间不要改动任何工作区文件；半成品、只改日志/重命名/自报 after 都会被机器拒绝。返工轮交接 completed 写明本轮新变化（item+evidence）。',
+                  '4. 人工接力时，给用户的最终回复末尾必须原样附上 publish 返回 JSON 的 handoff_delivery.prompt 完整代码块。']
+    elif brief_plan:
+        parts += ['',
+                  '【生产端首次送审硬要求】',
+                  f'完成全部冻结判据后先 self-check（带 thinking（stage=self_check，用 thinking_router.py 查询）与 hidden_audit（≥4 类攻击向量实测 + ≥2 条对抗异议及证据））再 publish --to {brief_plan.get("reviewer") or "审核端"}。未自审或半成品直接送审会被机器拒绝。',
+                  '给用户的最终回复末尾必须原样附上 publish 返回 JSON 的 handoff_delivery.prompt 完整代码块。']
+    else:
+        parts += ['',
+                  '【普通协作交棒硬要求】下次跨端 publish --to 前必须先在草稿带 handoff_check（verified 已完成证据、criteria_for_receiver 接手判据、thinking stage=handoff 记录）。',
+                  '给用户的最终回复末尾必须原样附上 handoff_delivery.prompt 完整代码块，不能只写一句「请转交」。']
     parts.extend(['',
                   '依照原任务授权继续待办和验证。工作区产物保持原字节，面向外部的分发按该任务已有许可。',
-                  '一次做到位：送审前按全部冻结判据自查并有直接证据；返工只在取得可验证业务变化或新证据后再送审。',
-                  '每次协作必须有实质进展：返工轮在交接 completed 写明本轮新变化（item+evidence），否则送审会被拒绝。',
-                  '核对实际能力和角色，继续本端可做项。只有需要另一端时才移交，最终附下一段可复制提示词。',
-                  '接手记录有 delivery_brief 时，按其中角色行动。生产端使用 self-check 再发布，审核端用 review 汇总全部判据和实证。',
-                  '收到退回时，读 checkpoint.json 中合并的问题与可写副本待办，逐项修复及复验。',
+                  '每次协作必须有实质进展：核对实际能力和角色，继续本端可做项；按需运行 python scripts/thinking_router.py 选择本阶段专业思维，全力一次做到位、减少来回。',
                   '全部业务验收齐备后以 --review 送人验收。提交成品与对应修订，你负责承接用户的通过或退回。'])
     if receipt:
         parts.extend(['', '领取后回读核对：']
@@ -285,7 +311,7 @@ def handoff_block(base, ticket=None):
         spec = state.read_json(base/local(base, head['snapshot'] + '/checkpoint.json'))
         record['stage'] = spec.get('stage')
         record['next'] = spec.get('next')
-        prompt_text = prompt(record, base.parents[3], Path(head['workspace']) if head.get('workspace') else None)
+        prompt_text = prompt(record, base.parents[3], Path(head['workspace']) if head.get('workspace') else None, spec=spec)
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return prompt_text
@@ -458,12 +484,24 @@ def handoff_files(work, spec):
 def result_for(base, head, spec):
     record = {**head, 'stage':spec.get('stage'), 'next':spec.get('next')}
     work = Path(head['workspace']) if head.get('workspace') else None
+    p_text = prompt(record, base.parents[3], work, spec=spec) if head['state'] == 'OFFERED' else None
+    handoff_delivery = None
+    if p_text:
+        handoff_delivery = {
+            'required_in_final_reply': True,
+            'instruction': '给用户的最终回复末尾必须原样附上 prompt 的完整代码块（含 claim 命令、票据、判据与准出标准），禁止只写「已移交/已退回」。发送前可运行 task_guard.py --root <工作区> --check-handoff-reply <终答草稿.txt> 确认 delivered=true。',
+            'prompt': p_text,
+            'prompt_sha256': state.sha(p_text.encode('utf-8')),
+        }
+    owner_text = review_prompt(head) if head['state'] == 'AWAIT_USER_REVIEW' else None
     return {**head, 'archive_snapshot':str(base / head['snapshot']), 'stage':spec['stage'], 'next':spec['next'],
             'goal':spec['goal'], 'workflow':spec.get('workflow'), 'round_result':spec.get('round_result'),
             'quality':spec.get('quality'), 'delivery_brief':spec.get('delivery_brief'),
-            'prompt':prompt(record,base.parents[3],work) if head['state']=='OFFERED' else None,
+            'prompt':p_text, 'next_agent_prompt':p_text, 'handoff_delivery':handoff_delivery,
             'handoff':handoff_view(base,head),
-            'owner_prompt':review_prompt(head) if head['state']=='AWAIT_USER_REVIEW' else None}
+            'owner_prompt':owner_text,
+            'owner_review_delivery': ({'instruction': '请在最终回复中向用户呈现本次验收请求（用户回复「通过」或「不通过」即可）', 'prompt': owner_text}
+                                      if owner_text else None)}
 
 
 def handoff_view(base, head):
@@ -497,7 +535,7 @@ def save_revision(base, archive, source, spec, issued, prior_events, verify_sour
         state.atomic_file(stage/'checkpoint.json',content)
         state.atomic_file(stage/'HANDOFF.md',report(result,spec).encode('utf-8'))
         if issued['state'] == 'OFFERED':
-            state.atomic_file(stage/'复制给下一端.txt',prompt(result,archive).encode('utf-8'))
+            state.atomic_file(stage/'复制给下一端.txt',prompt(result,archive,spec=spec).encode('utf-8'))
         check_snapshot(stage,result)
         if verify_source:
             verify_source()
@@ -773,6 +811,14 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
                 raise ValueError('须由登记本任务的会话继续')
             try:
                 prepared = quality.prepare(base,work,agent,session,request,published=bool(head))
+                if isinstance(request.get('thinking'), dict):
+                    plan_now = prepared.get('plan') or {}
+                    itext = str(plan_now.get('goal') or '') + '；' + '；'.join(str(v) for v in (plan_now.get('items') or {}).values())
+                    tnorm = submit_gates.validate_thinking('intake', itext, request['thinking'],
+                                                          domain=plan_now.get('domain', 'engineering'),
+                                                          deliverable=plan_now.get('deliverable', 'implementation'))
+                    prepared = {**prepared, 'intake_thinking': tnorm}
+                    quality.store(base, prepared)
             except ValueError:
                 _mirror_pending(base, work, agent, session)
                 raise
@@ -833,15 +879,26 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
                                     'source':'当前业务核验及会话配置证据'},past)
         if name=='self-check':
             ensure_batch(base,data,past.get('quality'))
-            return quality.self_check(base,data,work,agent,session,ticket,request,past)
+            sc = quality.self_check(base,data,work,agent,session,ticket,request,past)
+            return {**sc, 'next_guidance': {
+                'next_action': 'self-check 已通过。不要停下问用户「要不要送审」：立即在同一授权内用 relay.py publish --to 送交约定审核端。',
+                'after_publish': 'publish 返回后，最终回复末尾必须原样附上 handoff_delivery.prompt 完整代码块。',
+                'thinking_applied': len((sc.get('thinking') or {}).get('applied') or []),
+                'hidden_categories': (sc.get('hidden_audit') or {}).get('categories_covered') or [],
+            }}
         if not head:
             raise ValueError('当前无已领取的审核候选')
         ensure_batch(base,data,past.get('quality'))
         result = quality.review(base,data,work,agent,session,ticket,past,request)
         if not result['blockers']:
             return {'state':'INDEPENDENT_CLOSURE_PASSED' if result.get('review_mode')=='closure' else 'INDEPENDENT_REVIEW_PASSED',
-                    'review':result}
-        return return_to_producer(base,archive,work,head,past,data,result)
+                    'review':result,
+                    'next_guidance': '独立审核全部通过：继续执行 relay.py publish --review 提交用户终验，并在最终回复中向用户给出 owner_review_delivery.prompt 验收请求。'}
+        res = return_to_producer(base,archive,work,head,past,data,result)
+        return {**res, 'next_guidance': {
+            'mandatory_final_reply': '最终回复末尾必须原样附上本返回 JSON 中 handoff_delivery.prompt 的完整代码块（给生产端的完整接手提示词），禁止只写审核结论。',
+            'resubmit_conditions': result.get('resubmit_conditions') or [],
+        }}
 
 
 def return_to_producer(base, archive, work, head, past, data, review):
@@ -1027,6 +1084,11 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
             raise ValueError('只有送用户验收时才设置退回接收端')
         if assurance and not receiver:
             return_to = quality_data['plan']['producer']
+        plain_hc = None
+        handoff_extra = set()
+        if assurance is None and receiver and receiver != agent:
+            plain_hc = submit_gates.validate_plain_handoff(work, draft)
+            handoff_extra = {row['evidence']['path'] for row in plain_hc['verified']}
         spec = describe(work,draft)
         goal_amended = bool(quality_data and any(isinstance(a, dict) and a.get('kind') == 'goal_revision'
                                                  for a in (quality_data.get('amendments') or [])))
@@ -1043,6 +1105,7 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
         requires_checks = not receiver or assurance and assurance['phase'] in ('reviewing','closure_reviewing')
         def collect_sources(described):
             files = submission_files(work,described) if requires_checks else handoff_files(work,described)
+            files = set(files) | handoff_extra
             if assurance:
                 files = set(files) | quality.evidence_paths(assurance)
                 if assurance.get('amended_from'):
@@ -1057,6 +1120,8 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
                 raise ValueError('本次移交的成品范围与已自检成品不同')
         spec = describe(work,draft,sources)
         spec['concurrency'] = concurrency_view(work)
+        if plain_hc is not None:
+            spec['handoff_check'] = plain_hc
         if assurance and assurance.get('self_check') and agent==quality_data['plan']['producer']:
             recorded = (assurance['self_check'].get('workspace') or {}).get('map') or {}
             stale = [name for name in spec['files']
@@ -1079,7 +1144,7 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
                 current_quality = quality_candidate(base,quality_data,work,agent,session,receiver,parent,draft,last,old)
                 if current_quality != assurance:
                     raise ValueError('归档期间审核证据已变化')
-            expected = {key:value for key,value in spec.items() if key not in ('release_review','workflow','round_result','pending_round_review','quality','delivery_brief','concurrency')}
+            expected = {key:value for key,value in spec.items() if key not in ('release_review','workflow','round_result','pending_round_review','quality','delivery_brief','concurrency','handoff_check')}
             if saved != expected or concurrency_view(work) != spec.get('concurrency') or collected!=sources or review_plan(base,work,agent,session,receiver,draft,parent,last,quality_data) != (plan,round_result,pending_round):
                 raise ValueError('归档期间源文件或本轮验收记录发生变化，请按当前工作状态重试')
 

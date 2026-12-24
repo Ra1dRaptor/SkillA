@@ -77,7 +77,7 @@ def self_test(as_json=False):
         shutil.copyfile(package/"VERSION",stage/"VERSION")
         target=stage/"templates/rule-register.json"
         baseline=state.read_json(target)
-        check("P5-23-of-52",[52,23,"PASS"],[prepack_check.rule_metrics(stage)["total"],prepack_check.rule_metrics(stage)["counts"]["machine"],prepack_check.check_rule_executability(stage)[0][0]])
+        check("P5-26-of-55",[55,26,"PASS"],[prepack_check.rule_metrics(stage)["total"],prepack_check.rule_metrics(stage)["counts"]["machine"],prepack_check.check_rule_executability(stage)[0][0]])
         for case,change in (
                 ("P5-missing-class",lambda data: data["rules"][0].pop("mode")),
                 ("P5-phantom-checker",lambda data: data["rules"][-2].update(script="absent.py")),

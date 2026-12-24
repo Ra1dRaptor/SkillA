@@ -1,6 +1,6 @@
 # 安装和首个试验
 
-要求 Python 3.10+，只使用标准库。直接上传技能 ZIP 时选择内部带 `engineering-research-protocol/SKILL.md` 的 `engineering-research-protocol_v4.1.0-rc.1.zip`；在 WorkBuddy 的技能上传入口导入后，把 [templates/WORKBUDDY.txt](templates/WORKBUDDY.txt) 的正文（不含首行版本标题）贴入设置自定义指令，再新开 Craft 会话核对取回。若上传后没有实际规则目录，或要安装到 Codex/DSH/豆包工作/通义千问/Kimi，从解压后的技能目录运行安装器。
+要求 Python 3.10+，只使用标准库。直接上传技能 ZIP 时选择内部带 `engineering-research-protocol/SKILL.md` 的 `engineering-research-protocol_v4.1.0-rc.2.zip`；在 WorkBuddy 的技能上传入口导入后，把 [templates/WORKBUDDY.txt](templates/WORKBUDDY.txt) 的正文（不含首行版本标题）贴入设置自定义指令，再新开 Craft 会话核对取回。若上传后没有实际规则目录，或要安装到 Codex/DSH/豆包工作/通义千问/Kimi，从解压后的技能目录运行安装器。
 
 ```bash
 # 源门禁（在解压后的技能目录，含 scripts/ 与 SKILL.md）
@@ -69,3 +69,13 @@ python -B -X utf8 scripts/workbench.py --archive-root "<本机可写目录>/erp-
 首次使用时直接给 Agent 说明要达到的目标和最后要拿到的成果；当前端判断任务路线与是否协作。前面口语化请求会先进入待分流，Agent 给你可纠正的成品理解或集中问真正缺的信息，确认前不执行；待办进度和协作状态可在工作台查看。
 
 先在临时工作区跑对账示例（`examples/audit-release/README.md`），再验证普通派单、Stop 事件和中途汇报之后的业务调用。发布前检查发行包见 [DISTRIBUTION.md](DISTRIBUTION.md)、`check_public.py` 与 `check_bundle.py`。
+
+### WorkBuddy 用户级 Stop 交棒门禁（建议启用）
+
+为避免跨窗交棒漏贴「复制给下一端」提示词，安装技能后在技能目录运行：
+
+```bash
+python -B -X utf8 scripts/hook_install.py --install
+```
+
+它只往 `~/.codebuddy/settings.json` 合并带 `--erp-hook` 标记的 Stop/PreToolUse 项，自动按内容哈希备份且不触碰你的其他 hook；用 `python -B -X utf8 scripts/hook_install.py --status` 检查、`--uninstall` 还原。已启用 hook 后仍需在**新开的会话**里实测交棒；其他宿主（Codex/DSH/豆包/通义/Kimi）不读此配置，协议改由 `relay.py` 返回的 `handoff_delivery.prompt` 与 `quality.py` 机器硬门约束。详见 [thinking-playbook](references/thinking-playbook.md) 与 [many-hands-off](references/many-hands-off.md)。

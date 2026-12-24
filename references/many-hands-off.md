@@ -56,3 +56,31 @@
 5. 审核通过 → `publish --review` 送用户终验；退回按原任务修订后复验再送。
 
 > 正常路径为初审与一轮综合复审。第 2 轮仍未通过时，先集中定位并消除同批根因，再进行第 3 轮。
+
+## MH5 下次送审准入标准与隐藏问题狩猎（v4.1.0-rc.2 运行时硬门，Rule-53–55）
+
+### 生产端：self-check 不是勾选，是送审前最后一道攻击演练
+- `self-check` 请求除全量 `checks` 与修复回执 `repairs` 外，顶层必须带：
+  - `thinking`：先运行 `python scripts/thinking_router.py --stage self_check --task "<目标与改动>"` 获取必需方法（实现类含对抗式审查、预尸检、边界等价类与 Ponytail），逐条写 `id/trigger/finding/decision_change`；缺必需 ID、写「已思考」「符合预期」或复制同一句话会被拒。
+  - `hidden_audit`：自审完还要主动找「自己没想到的隐藏问题」：
+    - `probes` 至少 4 个不同攻击面类别（`boundary`、`failure_recovery`、`state_concurrency`、`compat_caller`、`security_scope`、`integration_flow`、`regression_side_effect`；方案类文档用 `ambiguity` 等文档类别）。
+    - 推荐 `probe_run` 模式：先 `python scripts/probe_runner.py run --workspace <工作区> --spec <spec.json>` 真实执行探针命令，再把 `probe_run_id` 和每项 `id + hypothesis` 写进 `hidden_audit`。机器核验：探针 ok=true、日志哈希未变、探针时的成品 SHA-256 与当前磁盘完全一致（自审后又改文件，旧探针作废）。
+    - 也可用 `manual_files` 模式：每项写具体 `hypothesis`（≥12字且互不重复）、`method`、`evidence`（真实文件或 `file#L行号`，不可全部指向同一内容）、`observed`、`outcome`（clean/fixed）。
+    - `adversarial_objections` ≥2 条最强对抗异议，`disposition` 只能是 `refuted` 或 `fixed`（不能用「不重要」放过疑点），附 `reason` 与 `evidence`。
+    - `no_unresolved_defects: true`：有已知未修缺陷禁止送审。
+- `publish --to` 会在发布时重算 `thinking` 与 `hidden_audit` 证据/探针成品哈希，任何改动都拒绝；`self-check` 通过后到 `publish` 之间不要改工作区文件。
+
+### 审核端：把「达到什么详细标准才能下次送审」写死到机器判据
+- `review` 请求顶层必须带 `thinking`（stage=review，用 `thinking_router.py --stage review` 查询）。
+- 每条 `fail`/`unverifiable` 除原有字段外必须带 `pass_test`：
+  - `verify_by`（≥10字）：用什么命令/脚本/入口复验；
+  - `positive`（≥10字）：正例看到什么算过（具体数值、字段、退出码）；
+  - `negative`（≥10字）：反例出现什么必须拒；`positive` 不能等于 `negative`，三者都不接受「符合预期」「修好即可」。
+- 有阻断退回时还必须给 `scope_freeze_ack: true` 与 `resubmit_conditions`（至少 1 条 ≥10 字的整体准入条件字符串）。机器自动合并生成 `REPAIR_CONTRACT.md` 的「下次送审准入标准」。
+- `scope_freeze_ack` 是硬承诺：生产端满足全部准入条件且未引入新回归即应判 pass；审核端不得在无新证据时追加未冻结主观偏好。复审（第 2 轮起）新出现的阻断必须附 `escape_note`（`kind_reason` ∈ `repair_regression`/`prior_untestable_now_verified`/`frozen_criterion_missed_initially` 与 `why_missed`），不阻止真实缺陷上报，但把漏检原因摊开记录。
+- 非字段类（`semantic`）阻断的 `repairs` 回执若引用与审核冻结失败证据完全相同的文件与内容，会被判「未重新实测」拒绝。
+
+### 交棒提示词：从「规则提醒」升级为多层拦截
+- `publish`（OFFERED）与退回返回 JSON 均带 `handoff_delivery.prompt`（与 `prompt`、工作台 `handoff_block` 完全一致），并按接收角色内嵌 `thinking_router`、自审/准出判据命令说明。
+- 人工接力最终回复末尾必须原样附该 prompt 完整代码块；发送前可运行 `python scripts/task_guard.py --root <工作区> --check-handoff-reply <终答草稿.txt>`（`delivered=true` 退出码 0，否则 1）。
+- WorkBuddy 用户级 Stop 门禁：运行 `python scripts/hook_install.py --install` 合并进 `~/.codebuddy/settings.json`（只管理含 `--erp-hook` 的项、自动按内容哈希备份、可 `--uninstall` 还原）。Stop 事件从 `transcript_path`（JSONL）提取最后一条 assistant 正文（不再依赖宿主不提供的 `last_assistant_message`），没有 `TASK_FLOW.json` 的普通任务窗与无 `workbench.json` 的工作区也能拦截漏贴提示词与「口头让转交但不给代码块」；同一文本在 `stop_hook_active` 续跑链中不无限重拦。Codex/DSH 等无该 hook 的端由 `relay.py` 返回的 `handoff_delivery` 与协议正文约束。

@@ -148,6 +148,11 @@ def handle(event, host='ide'):
                 forwarded['tool_input'] = inputs
                 return _forward_guard(folder, forwarded, host)
     folder = nearest_project(cwd_root)
+    if name == 'Stop':
+        # Always forward Stop (including subdirectory cwd or non-project workspace cwd) so
+        # task_guard's stop_handoff_precheck can catch relay-outgoing / generic handoff gaps.
+        target_root = folder if folder is not None else cwd_root
+        return _forward_guard(target_root, event, host)
     if folder is not None and folder == cwd_root:
         return _forward_guard(folder, event, host)
     print(json.dumps({'continue': True}))
@@ -158,6 +163,7 @@ def main(argv=None):
     cli.add_argument('--cli', action='store_true', help='print hooks JSON block to paste into project .codebuddy/settings.json')
     cli.add_argument('--hook-host', choices=('cli', 'ide'), default='ide')
     cli.add_argument('--hook', action='store_true', help='run as a host hook reading one event from stdin')
+    cli.add_argument('--erp-hook', action='store_true', help='标记由严谨研发协议全局安装的 hook 项（仅作安装器识别标识）')
     cli.add_argument('--print-wb-hook', action='store_true')
     args = cli.parse_args(argv)
     if args.print_wb_hook or args.cli:

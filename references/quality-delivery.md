@@ -73,3 +73,9 @@
 - 必须拒绝：原失败原样重报、只重打包/改名/日志/改其他字段、同一成品只修一条而其余子问题仍在、引用同一旧失败证据或伪造证据、缺少某子问题回执。
 - 全部子问题在原入口复验通过，且带当前候选的新证据时才可送审。已用尽三轮的批次沿同一任务收敛并取得独立结案证据，常规往返保持关闭。语义判据由独立审核人依据原件及实测裁定。
 - 动态角色冲突（`role_routing` 与合同岗位/receiver 不一致）、待澄清未收齐时 `prepare` 不得冻结或建合同；澄清按待答 ID 分次累计，ACK/拒绝不算答复。
+
+## 附：v4.1.0-rc.2 请求字段速查（与机器门一一对应）
+
+- 专业思维与自审：细则与 23 法操作卡见 [thinking-playbook](thinking-playbook.md)。`self-check` 必填 `thinking` 与 `hidden_audit`，空骨架可从 `python scripts/gate_kit.py --stage self_check` 获取（骨架留空未填时故意校验不过，防止模型照抄模板假装自审）。
+- 审核准出：`review` 非通过项必填 `pass_test`（`verify_by`/`positive`/`negative`），退回必填 `scope_freeze_ack: true` 与 `resubmit_conditions`；复审新阻断附 `escape_note`。
+- 非合同跨端 `publish --to` 草稿带 `handoff_check`（`verified` 证据、`criteria_for_receiver`、`thinking`）；发送端 OFFERED 返回的 `handoff_delivery.prompt` 必须原样进入最终回复代码块。详细规则见 [many-hands-off](many-hands-off.md) MH5。

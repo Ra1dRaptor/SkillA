@@ -34,6 +34,8 @@ def relay(archive, task, action, work, agent, session, req=None, ticket=None, re
         if return_to:
             args += ['--return-to', return_to]
     if req is not None:
+        import test_gate_fixtures
+        req = test_gate_fixtures.augment_cli_req(action, req, work, archive=archive, project='demo', task=task)
         cfg = Path(work) / ('req-' + action + '.json')
         cfg.write_text(json.dumps(req, ensure_ascii=False), encoding='utf-8')
         args += ['--request', cfg]

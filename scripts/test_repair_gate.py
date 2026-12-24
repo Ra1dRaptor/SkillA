@@ -27,6 +27,7 @@ os.environ.setdefault('CODEBUDDY_SAFE_DELETE_ENABLED', '0')
 
 import relay  # noqa: E402
 import task_guard  # noqa: E402
+import test_gate_fixtures  # noqa: E402
 import workbench  # noqa: E402
 from protocol_lib import quality, role_routing, state  # noqa: E402
 
@@ -38,7 +39,12 @@ def _expect(cond, msg):
 
 def _act(base, archive, project, task, name, work, agent, session, req=None, ticket=None, receiver=None):
     try:
-        return 0, relay.quality_action(base, archive, name, Path(work), agent, session, ticket, req or {})
+        req = req or {}
+        if name == 'self-check':
+            req = test_gate_fixtures.augment_self_check(req, work=work, base=base)
+        elif name == 'review':
+            req = test_gate_fixtures.augment_review(req, work=work, base=base)
+        return 0, relay.quality_action(base, archive, name, Path(work), agent, session, ticket, req)
     except ValueError as exc:
         return 1, {'reason': str(exc), 'state': 'REJECT'}
 
@@ -82,6 +88,7 @@ def _publish_offer(base, archive, project, task, work, agent, session, ticket, g
 
 
 def run_repair_case(home: Path, checks: list):
+    test_gate_fixtures.patch_publish()
     archive = home / 'archive'
     for d in (archive / 'projects' / 'demo', home / 'alpha', home / 'beta', home / 'rev'):
         d.mkdir(parents=True, exist_ok=True)

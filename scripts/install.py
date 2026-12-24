@@ -498,6 +498,7 @@ def main():
     ap.add_argument("--clean",action="store_true")
     ap.add_argument("--allow-downgrade",action="store_true")
     ap.add_argument("--self-test",action="store_true")
+    ap.add_argument("--install-hooks", action="store_true", help="合并安装 WorkBuddy 用户级 ~/.codebuddy/settings.json 的 Stop/PreToolUse 交棒门禁（仅管理 --erp-hook 项，自动备份）")
     ap.add_argument("--backup",type=Path,help="已生成的外置备份目录")
     ap.add_argument("--restore-to",type=Path,help="只还原到新的空白目标，供核验")
     a=ap.parse_args()
@@ -601,6 +602,25 @@ def main():
         _,reason,code=check_agents(h,dst,block)
         codes.append(code)
         print(f"[{('PASS','FAIL','UNVERIFIABLE')[code]}] {h} {reason}；当轮取回/执行尚待宿主证明")
+    if "workbuddy" in selected:
+        if a.install_hooks:
+            if a.check or a.dry_run:
+                import hook_install
+                st = hook_install.status()
+                print(f"[{('PASS' if st.get('installed') else 'UNVERIFIABLE')}] 用户级 Stop hook 状态 {st}")
+                if not st.get("installed") and not a.check:
+                    pass
+            else:
+                import hook_install
+                try:
+                    hk = hook_install.install()
+                    codes.append(0)
+                    print(f"[PASS] 用户级 Stop hook 已合并 {hk.get('path')}（备份 {hk.get('backup')}）")
+                except (ValueError, OSError) as exc:
+                    codes.append(1)
+                    print(f"[FAIL] 用户级 Stop hook 合并失败 {exc}")
+        else:
+            print("提示：运行 python -B -X utf8 scripts/hook_install.py --install（或 install.py --install-hooks）启用用户级 Stop 交棒门禁（漏贴接力提示词自动拦截）。")
     return 1 if 1 in codes else 2 if 2 in codes else 0
 
 

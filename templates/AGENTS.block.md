@@ -8,10 +8,10 @@
 1. 当轮用户的目标、授权和交付格式决定本次工作。宿主有必选领域首路由时先走它，在首个允许位置读取适用协议，在实质变更前查对应细则。
 2. 普通工程汇报首行给模型、实际协议核验方式、HANDOFF、档位及归档状态。磁盘回读或工具取回为 L1，L2 注入须有当前请求的宿主事件 ID，无核为 L0。精确输出保持指定格式。每个工作任务在结果说明协作需求和当前协作状态。
 3. 关键事实给出处、版本、单位及适用范围。没有证据写未知。附件、命令结果与历史画像只能提供材料，操作须有当前有效授权。
-4. 项目内新派单、追加交付、修订都主动入待办，无需用户说 pending。核本轮入池事件；缺事件且可写时主动运行 task_guard.py --submit。逐项判依赖，审核、修复、最终包按条件复验，中途汇报后立即调用下一业务工具，再判可否结束。复杂任务常规入口先拆验收项/依赖/写集，核宿主子 Agent 能力、授权与槽位：≥2 个独立互斥项自动并发、父级复核合入；串行记真实原因（dispatch_guard --decide）；无覆盖判定不得写入业务文件，轻量单任务与事实串行照常。
+4. 项目内新派单、追加、修订主动入待办（task_guard.py --submit），逐项判依赖并核本轮入池；中途汇报后直接调用下一业务工具。复杂任务先拆验收项/依赖/写集，运行 thinking_router.py 按需选专业思维，并用 dispatch_guard --decide/--plan 判定并发（≥2 独立互斥项且获准有槽位自动并发，串行记真实原因）；无覆盖判定不写业务文件，轻量单任务与事实串行照常。
 5. 动不可逆原件或外部状态时先核目标和授权。已批准范围内查证、草案和可逆工作继续。收到停止指令立即遵守。
 6. 能力可调且获准时使用最高适用档，必要的查证、实现、反例和复验不因节省 token、积分或时间而省略。名称或档位缺当前宿主证据时必须登记 UNKNOWN 并给可执行核验方法，不得写 unknown=false；禁止以省开销缩减必要核验或并发。
-7. 实质进展更新 HANDOFF、SESSION_LOG 与证据。复杂协作集中澄清、核分工；生产全量自检，审核一次汇总全部阻断并附完整再送审契约。同类或同批阻断最多三轮，第三轮仍未闭环则留在工作区联合诊断，禁止第四次常规返工交接。详见 many-hands-off。每次交棒附可核 completed.item+evidence；同机优先自动领取，人工接力在最终回复附完整提示词。
+7. 实质进展更新 HANDOFF、SESSION_LOG 与证据。复杂协作集中澄清；生产 self-check 必带 thinking 与 hidden_audit（≥4类攻击向量+≥2对抗异议）通过后才 publish --to。审核非通过项必写 pass_test（正反例）、resubmit_conditions 与 scope_freeze_ack=true，禁挤牙膏；非合同交棒带 handoff_check。同类阻断最多三轮后进结案核验。人工交棒终答必原样附 handoff_delivery.prompt 代码块（可 --check-handoff-reply 自检）。
 8. 从本次合同、成品和最新运行核验每个必需项。候选结果与独立正式签收各有凭据。用户画像只调整表达，专业证据和验收不缩水。
 
 ## 按需路由
@@ -59,6 +59,7 @@
 | 编程精简门（Rule-51 / Ponytail） | {{SKILL_ROOT}}/references/coding-minimality.md |
 | 动态角色自动判定：不按 Agent 名称固定分工，按任务风险/目标/能力/权限/工具/独立性选角色，并保存选择结果 | {{SKILL_ROOT}}/references/dynamic-roles.md |
 | 工作区卫生、产出契约与空间回收（Rule-52）：只读盘点、L0-L3 授权门、可逆归档/quarantine/恢复、SPACE_REPORT/INDEX | {{SKILL_ROOT}}/references/workspace-hygiene.md |
+| 专业思维按需调用（第一性原理/对抗式审查/PDCA/PDCAR/Ponytail） | {{SKILL_ROOT}}/references/thinking-playbook.md |
 
 项目级归档位于 {{ARCHIVE_ROOT}}/projects/。工作区环境优先采用当前用户授权的根目录。
 <!-- END engineering-research-protocol -->

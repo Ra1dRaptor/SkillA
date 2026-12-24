@@ -32,6 +32,9 @@ def quality_child(data, work, snapshot):
     commands = data['commands']
 
     def run(command, filename, request):
+        import test_gate_fixtures
+        base_dir = Path(data['local_snapshot']).parent.parent
+        request = test_gate_fixtures.augment_cli_req(command.split()[0], request, work, base=base_dir)
         state.atomic_file(work/filename, state.canonical(request))
         result = subprocess.run(commands[command], cwd=work, capture_output=True, timeout=15)
         if result.returncode:
@@ -106,12 +109,16 @@ def child(action):
         agent = data['owner']
         other = 'workbuddy' if agent == 'codex' else 'codex'
         draft = {**DRAFT, 'stage':'Published by isolated child', 'files':['original.bin','effects.log']}
+        import test_gate_fixtures
+        draft = test_gate_fixtures.augment_plain_publish(draft, work=work)
         base = relay.location(archive, project, task)
         relay.publish(base, archive, project, task, work, agent, data['session'], other, draft, ticket)
     return 0
 
 
 def self_test():
+    import test_gate_fixtures
+    test_gate_fixtures.patch_publish()
     count = 0
 
     def check(value, label):

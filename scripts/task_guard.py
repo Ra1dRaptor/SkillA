@@ -391,6 +391,10 @@ def hook(root,event,max_retries,host="cli",pin=None):
     if not isinstance(event,dict):
         return {"continue":True}
     name=event.get("hook_event_name")
+    if name=="Stop":
+        pre=stop_handoff_precheck(root,event)
+        if pre is not None:
+            return pre
     if name not in ("Stop","UserPromptSubmit","PreToolUse") or not (root/"TASK_FLOW.json").is_file():
         return {"continue":True}
     plan=state.read_json(root/"TASK_FLOW.json")
@@ -570,7 +574,231 @@ def _field_value(text, marker):
     return m[1] if m else None
 
 
-def handoff_state(root, relay_state, event):
+def _assistant_text_from_obj(obj):
+    """Extract assistant text blocks from one parsed transcript JSON object."""
+    if not isinstance(obj, dict):
+        return None
+    content = None
+    if obj.get('type') == 'assistant' and isinstance(obj.get('message'), dict):
+        content = obj['message'].get('content')
+    elif obj.get('role') == 'assistant':
+        content = obj.get('content')
+    if isinstance(content, str):
+        return content if content.strip() else None
+    if isinstance(content, list):
+        parts = [blk['text'] for blk in content
+                 if isinstance(blk, dict) and blk.get('type') in ('text', 'output_text')
+                 and isinstance(blk.get('text'), str)]
+        text = '\n'.join(parts)
+        return text if text.strip() else None
+    payload = obj.get('payload')
+    if isinstance(payload, dict) and payload is not obj:
+        return _assistant_text_from_obj(payload)
+    return None
+
+
+def extract_assistant_text(event):
+    """Best-effort extraction of the last assistant reply text for a Stop event.
+
+    WorkBuddy Stop payloads omit last_assistant_message, so fall back to reading the tail of
+    the JSONL transcript (up to 5000 lines from the end). Returns None when unavailable.
+    """
+    if not isinstance(event, dict):
+        return None
+    for key in ('last_assistant_message', 'assistant_message'):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    tp = event.get('transcript_path')
+    if not isinstance(tp, str) or not tp.strip():
+        return None
+    path = Path(tp).expanduser()
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_text(encoding='utf-8-sig', errors='replace')
+    except OSError:
+        return None
+    lines = raw.splitlines()[-5000:]
+    parsed_any = False
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            parsed_any = True
+            text = _assistant_text_from_obj(obj)
+            if text:
+                return text
+    # Plain-text transcript fallback (e.g. exported .txt or non-JSONL log).
+    if not parsed_any or path.suffix.lower() == '.txt':
+        import re as _re
+        matches = list(_re.finditer(r'(?:^|\n)\s*(?:role\s*[:=]\s*["\']?assistant|assistant\s*[:：])\s*', raw, _re.I))
+        if matches:
+            tail = raw[matches[-1].end():].strip()
+            return tail[-4000:] if tail else None
+        paragraphs = [p.strip() for p in raw.split('\n\n') if p.strip()]
+        if paragraphs:
+            return paragraphs[-1][-4000:]
+    return None
+
+
+def _handoff_base_from_dir(folder):
+    """Resolve relay base_path from workbench.json or relay-outgoing.json in folder."""
+    folder = Path(folder)
+    anchor = folder / '.protocol-state' / 'workbench.json'
+    if anchor.is_file():
+        try:
+            info = state.read_json(anchor)
+            if info.get('base'):
+                return Path(info['base'])
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    outgoing = folder / '.protocol-state' / 'relay-outgoing.json'
+    if outgoing.is_file():
+        try:
+            link = state.read_json(outgoing)
+            return Path(link['archive']) / 'projects' / link['project'] / 'handoffs' / link['task']
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return None
+
+
+_GENERIC_HANDOFF_RE = None
+_GENERIC_BLOCK_RE = None
+
+
+def generic_handoff_check(root, event):
+    """Lightweight guard for plain chats that ask the user to forward a handoff prompt.
+
+    Only fires on explicit handoff phrasing (>120 chars) without a complete copyable code
+    block. Each distinct offending text is blocked at most once (anti-loop via receipt file).
+    """
+    import re as _re
+    global _GENERIC_HANDOFF_RE, _GENERIC_BLOCK_RE
+    if _GENERIC_HANDOFF_RE is None:
+        _GENERIC_HANDOFF_RE = _re.compile(
+            r'(复制给|转交给|请转交|转发给|发给审核|交给审核|给下一个(模型|agent|端)|粘贴给|交给下一端)', _re.I)
+        _GENERIC_BLOCK_RE = _re.compile(r'```[^\n`]*\n([\s\S]*?)```')
+    text = extract_assistant_text(event)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if 'relay.py' in text and all(f in text for f in _HANDOFF_FIELDS) and 'claim' in text:
+        return None
+    if len(text) <= 120 or not _GENERIC_HANDOFF_RE.search(text):
+        return None
+    for body in _GENERIC_BLOCK_RE.findall(text):
+        if len(body.strip()) >= 300 and _re.search(r'判据|目标|任务|验收|task|criterion', body, _re.I):
+            return None
+    text_sha = state.sha(text.encode('utf-8'))
+    folder = Path(root) / '.protocol-state'
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ('generic-handoff-' + text_sha[:16] + '.json')
+    if path.is_file():
+        return {"continue": True, "systemMessage":
+                "上次已提示补齐交接提示词；请勿重复同一段文本，请补齐共享锚点、冻结判据和完整代码块后附上。"}
+    state.atomic_file(path, state.canonical({'at': state.stamp(), 'text_sha256': text_sha,
+                                             'session_id': event.get('session_id')}))
+    msg = ("终答要求用户转交内容给另一个 agent/审核端，但未提供完整可一键复制的交接提示词代码块。"
+           "请补齐：1) 共享锚点（票据或归档目录/项目/任务）；2) 冻结判据与准出标准；"
+           "3) 已完成事项与证据文件路径；4) 放在 ``` 代码块中的完整提示词（不少于 300 字符，"
+           "含任务目标与验收判据），再结束本轮。")
+    return {"continue": False, "reason": msg, "stopReason": msg}
+
+
+def stop_handoff_precheck(root, event):
+    """Pre-TASK_FLOW Stop check driven by relay-outgoing.json (or generic handoff text).
+
+    Only handles markers belonging to event['session_id'] (or recent marker when session_id
+    is absent) so one session is never blocked by another session's handoff.
+    """
+    if not isinstance(event, dict) or event.get('hook_event_name') != 'Stop':
+        return None
+    if event.get('stop_reason') in ('user_cancel', 'user_pause', 'cancelled', 'aborted'):
+        return None
+    root = Path(root).resolve()
+    seeds = [root]
+    cwd = event.get('cwd')
+    if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_absolute():
+        try:
+            cpath = Path(cwd).resolve()
+            if cpath not in seeds:
+                seeds.append(cpath)
+        except OSError:
+            pass
+    dirs = []
+    for seed in seeds:
+        if not seed.exists():
+            continue
+        for cand in [seed, *list(seed.parents)[:5]]:
+            if cand not in dirs and cand.is_dir():
+                dirs.append(cand)
+    markers = []
+    for d in dirs:
+        m = d / '.protocol-state' / 'relay-outgoing.json'
+        if m.is_file():
+            try:
+                key = m.resolve()
+                if all(key != old[0] for old in markers):
+                    markers.append((key, d, m.stat().st_mtime))
+            except OSError:
+                continue
+    markers.sort(key=lambda row: row[2], reverse=True)
+    sid = event.get('session_id')
+    sid = sid if isinstance(sid, str) and sid.strip() else None
+    matched = []
+    for _, d, _mtime in markers:
+        try:
+            link = state.read_json(d / '.protocol-state' / 'relay-outgoing.json')
+        except (OSError, ValueError):
+            continue
+        if not isinstance(link, dict):
+            continue
+        if sid is not None:
+            if link.get('session') == sid:
+                matched.append((d, link))
+        elif link.get('session'):
+            matched.append((d, link))
+            break
+    from relay import handoff_block
+    for d, link in matched:
+        try:
+            base_path = Path(link['archive']) / 'projects' / link['project'] / 'handoffs' / link['task']
+            link_ticket = link['ticket']
+        except (KeyError, TypeError):
+            continue
+        if not (base_path / 'CURRENT.json').is_file():
+            continue
+        head_ticket = link_ticket
+        revision = link.get('revision')
+        block = handoff_block(base_path, link_ticket)
+        if not block:
+            try:
+                head = state.read_json(base_path / 'CURRENT.json')
+            except (OSError, ValueError):
+                continue
+            if (head.get('state') == 'OFFERED'
+                    and (link.get('session') == sid or head.get('session') == sid or sid is None)):
+                block = handoff_block(base_path)
+                if block:
+                    head_ticket = head['ticket']
+                    revision = head.get('revision', revision)
+        if not block:
+            continue
+        relay_state = {'ticket': head_ticket, 'revision': revision}
+        result = handoff_state(d, relay_state, event, _base_path=base_path)
+        if result is not None:
+            return result
+        # Delivered (or nothing left to hand off): let normal hook logic run.
+        return None
+    return generic_handoff_check(root, event)
+
+
+def handoff_state(root, relay_state, event, _base_path=None):
     """Manual handoff: the final reply for this ticket must carry the COMPLETE copyable
     instruction block generated for the CURRENT ticket (all required fields).
 
@@ -579,40 +807,66 @@ def handoff_state(root, relay_state, event):
     delivered; a short phrase or stale ticket is never recorded as delivered.
     """
     from relay import handoff_block
-    ticket=relay_state['ticket']
-    text=event.get('last_assistant_message')
-    anchor=root/'.protocol-state'/'workbench.json'
-    if not anchor.is_file():
+    root = Path(root)
+    ticket = relay_state['ticket']
+    base_path = Path(_base_path) if _base_path is not None else _handoff_base_from_dir(root)
+    if base_path is None:
         return None
-    try:
-        info=state.read_json(anchor)
-        base_path=Path(info['base'])
-    except (OSError,ValueError,TypeError,KeyError):
-        return None
-    block=handoff_block(base_path,ticket)
+    block = handoff_block(base_path, ticket)
     if not block:
         return None
-    delivered=handoff_text_complete(text,block,ticket)
-    path=base_path/'handoff-receipts'/(state.sha(ticket.encode())+'.json')
-    record={'ticket':ticket,'revision':relay_state.get('revision'),'at':state.stamp(),
-            'observed':isinstance(text,str),'delivered':delivered,
-            'assistant_text_sha256':state.sha(text.encode('utf-8')) if isinstance(text,str) else None,
-            'expected_sha256':state.sha(block.encode('utf-8'))}
-    before=state.read_json(path) if path.is_file() else None
+    text = extract_assistant_text(event)
+    delivered = handoff_text_complete(text, block, ticket) if isinstance(text, str) else False
+    path = base_path / 'handoff-receipts' / (state.sha(ticket.encode()) + '.json')
+    try:
+        before = state.read_json(path) if path.is_file() else None
+    except (OSError, ValueError):
+        before = None
+    if not isinstance(before, dict):
+        before = None
+    record = {'ticket': ticket, 'revision': relay_state.get('revision'), 'at': state.stamp(),
+              'observed': isinstance(text, str) and bool(text.strip()), 'delivered': delivered,
+              'assistant_text_sha256': state.sha(text.encode('utf-8')) if isinstance(text, str) else None,
+              'expected_sha256': state.sha(block.encode('utf-8')),
+              'blocked_attempts': (before or {}).get('blocked_attempts', 0)}
+    for keep in ('first_delivered_at', 'last_blocked_text_sha', 'unread_stop_count'):
+        if before and keep in before:
+            record[keep] = before[keep]
     if delivered:
         if before is None or not before.get('delivered'):
-            state.atomic_file(path,state.canonical({**record,'first_delivered_at':state.stamp()}))
+            record['first_delivered_at'] = state.stamp()
+            record['note'] = '终答已附当前票据完整接力提示词'
+            state.atomic_file(path, state.canonical(record))
         return None
-    if not isinstance(text,str):
-        if before is None:
-            state.atomic_file(path,state.canonical({**record,'note':'宿主未提供终答文本；请从工作台或 relay.py prompt 复制本票据指令'}))
-        return None
-    attempts=(before.get('blocked_attempts',0) if before else 0)+1
-    state.atomic_file(path,state.canonical({**record,'blocked_attempts':attempts,
-                                            'note':'终答缺少绑定本次票据的完整接力指令，宿主已拦截'}))
-    if attempts>2:
-        return {"continue":False,"reason":"终答仍缺少本次票据的完整接力指令（archive-root/project/task/agent/session/workspace/ticket 任一缺失都算未交付）。请从工作台复制，或运行 relay.py prompt 取得当前修订指令。"}
-    return {"continue":False,"reason":"终答尚未附上绑定本次票据的完整接力指令，请把下面这段原样放在终答中再结束：\n\n"+block}
+    if not isinstance(text, str) or not text.strip():
+        unread = (before or {}).get('unread_stop_count', 0)
+        if event.get('stop_hook_active') and unread >= 1:
+            record['note'] = '宿主未提供可读终答文本；已提示一次后放行防死循环，请确认终答已附完整接力提示词'
+            state.atomic_file(path, state.canonical(record))
+            return None
+        record['unread_stop_count'] = unread + 1
+        record['note'] = '宿主未提供可读终答文本，已要求模型在终答中附上完整接力提示词'
+        state.atomic_file(path, state.canonical(record))
+        msg = ('宿主未提供可读的终答文本，无法核验是否附上本票据完整接力提示词。'
+               '请把下面这段原样放在你的终答文本中再结束：\n\n' + block)
+        return {"continue": False, "reason": msg, "stopReason": msg}
+    text_sha = state.sha(text.encode('utf-8'))
+    reentrant = bool(event.get('stop_hook_active'))
+    attempts = (before.get('blocked_attempts', 0) if before else 0) + 1
+    if reentrant and before and (before.get('last_blocked_text_sha') == text_sha or attempts > 3):
+        record['note'] = '终答仍未附当前票据完整接力提示词（stop_hook_active 续跑重复文本或超阈值）；防死循环放行并提示'
+        state.atomic_file(path, state.canonical(record))
+        return {"continue": True,
+                "systemMessage": "终答仍未附当前票据完整接力提示词；请勿重复同一段文本，直接运行 relay.py prompt 获取后原样附上。"}
+    record['blocked_attempts'] = attempts
+    record['last_blocked_text_sha'] = text_sha
+    record['note'] = '终答缺少绑定本次票据的完整接力指令，宿主已拦截'
+    state.atomic_file(path, state.canonical(record))
+    # Compatibility: test_round4.py resubmits incomplete variants (including identical text
+    # after stripping flags on one shared command line) WITHOUT stop_hook_active and expects
+    # every one blocked. Anti-loop therefore applies to re-entrant stop_hook_active chains.
+    msg = f"终答尚未附上绑定本次票据的完整接力指令（第 {attempts} 次提示）。把下面这段原样放在终答中再结束：\n\n" + block
+    return {"continue": False, "reason": msg, "stopReason": msg}
 
 
 def hook_failure(root,event,max_retries,error):
@@ -725,6 +979,7 @@ def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root",default=".")
     cli.add_argument("--hook",action="store_true")
+    cli.add_argument("--check-handoff-reply",type=Path,help="自检终答文本文件是否已包含当前 OFFERED 票据完整接力提示词")
     cli.add_argument("--hook-host",choices=("cli","ide"),default="cli",help="CLI 本地设置或 IDE 项目设置与停止反馈协议")
     cli.add_argument("--project-pin",help=argparse.SUPPRESS)
     cli.add_argument("--max-retries",type=int,default=2,help="同一无进展签名达到阈值后改为诊断并续跑；客观状态错误有限重试")
@@ -756,6 +1011,43 @@ def main():
     if not 1<=args.max_retries<=10:
         cli.error("--max-retries 应为 1 至 10")
     root=Path(args.root).resolve()
+    if args.check_handoff_reply is not None:
+        from relay import handoff_block
+        try:
+            reply_text=args.check_handoff_reply.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            print(json.dumps({"delivered":False,"ticket":None,"expected_block":None,"hint":str(exc)},ensure_ascii=False))
+            return 1
+        base_path=None
+        link=None
+        for cand in [root,*list(root.parents)[:5]]:
+            marker=cand/'.protocol-state'/'relay-outgoing.json'
+            if marker.is_file():
+                try:
+                    link=state.read_json(marker)
+                    base_path=Path(link['archive'])/'projects'/link['project']/'handoffs'/link['task']
+                    break
+                except (OSError,ValueError,TypeError,KeyError):
+                    continue
+        if base_path is None:
+            for cand in [root,*list(root.parents)[:5]]:
+                cand_base=_handoff_base_from_dir(cand)
+                if cand_base is not None:
+                    base_path=cand_base
+                    break
+        block=handoff_block(base_path) if base_path is not None else None
+        ticket=None
+        if base_path is not None and block:
+            try:
+                ticket=state.read_json(base_path/'CURRENT.json')['ticket']
+            except (OSError,ValueError,TypeError,KeyError):
+                ticket=None
+        ok=bool(ticket and block and handoff_text_complete(reply_text,block,ticket))
+        hint=("终答已含当前票据完整接力提示词" if ok else
+              "终答缺少当前票据完整接力提示词，请把 expected_block 原样附在终答末尾" if block else
+              "未找到当前 OFFERED 接力票据（relay-outgoing.json 不存在或该修订已被领取）")
+        print(json.dumps({"delivered":ok,"ticket":ticket,"expected_block":block,"hint":hint},ensure_ascii=False))
+        return 0 if ok else 1
     if args.inspect:
         rows=parse_items((root/"PENDING.md").read_text("utf-8-sig"))
         print(json.dumps({"total":len(rows),"open":[r["id"] for r in rows if not r["done"]]},ensure_ascii=False))
@@ -833,8 +1125,8 @@ def main():
             print(str(exc),file=sys.stderr)
     if (args.hook and args.hook_host=="ide" and isinstance(event,dict)
             and event.get("hook_event_name")=="Stop" and result.get("continue") is False):
-        reason=result["reason"]
-        print(json.dumps({"continue":False,"stopReason":reason},ensure_ascii=False))
+        reason=result.get("reason") or result.get("stopReason") or "终答缺少完整接力提示词"
+        print(json.dumps({"continue":False,"stopReason":reason,"reason":reason},ensure_ascii=False))
         print(reason,file=sys.stderr)
         return 2
     print(json.dumps(result,ensure_ascii=False))

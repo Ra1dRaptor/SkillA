@@ -1,5 +1,13 @@
 # 变更记录
 
+## v4.1.0-rc.2（公共测试候选 · 协作防来回、自审实证与专业思维按需硬门）
+
+- **规则不生效根因修复（交棒提示词）**：原 Stop hook 读取宿主不传的 `last_assistant_message` 导致恒 `None` 放行，且依赖 `TASK_FLOW.json`/`workbench.json`/项目根 cwd 才触发；本机 `~/.codebuddy/settings.json` 未安装。现改为从 `transcript_path` JSONL 提取末条 assistant 正文，支持 `relay-outgoing.json` 定位、`hooks.py` 全 Stop 转发、无 `TASK_FLOW` 拦截与口头转交无代码块拦截；新增 `hook_install.py`（合并进 `~/.codebuddy/settings.json`，仅管理 `--erp-hook` 项、内容哈希备份、`--install/--status/--check/--uninstall`）与 `task_guard.py --check-handoff-reply`；`relay.py` 的 `prompt` 按审核/返工/首送/普通交棒注入精确操作指令并统一返回 `handoff_delivery.prompt`（`required_in_final_reply`）。
+- **准出判据硬门（Rule-55）**：`review` 非通过项强制 `pass_test`（`verify_by`/`positive`/`negative` 各≥10字非套话、正反例不同）与非套话 `expected`；退回强制 `scope_freeze_ack=true` 与 `resubmit_conditions` 并写入 `REPAIR_CONTRACT.md`；复审新阻断须附 `escape_note`；语义类阻断 `repairs` 复用冻结失败证据拒绝；非质量合同跨端 `publish --to` 强制 `handoff_check`。
+- **自审实证与隐藏问题狩猎（Rule-54）**：`self-check` 强制 `hidden_audit`（≥4 攻击面类别、独立证据、≥2 对抗异议 refuted/fixed、`no_unresolved_defects=true`）+ `thinking`；新增 `probe_runner.py` 真实执行探针并绑定成品 SHA-256 与日志哈希（探针后改成品禁止送审）；提供 `gate_kit.py` 防照抄空骨架。
+- **专业思维按需调用（Rule-53）**：新增 `thinking_router.py`（23 法目录 + 阶段基线 + 关键词触发、单次 2–5 法上限）与 `references/thinking-playbook.md` 作战手册，覆盖第一性原理、对抗式审查、PDCA/PDCAR、Ponytail（纳入实现类 self-check 基线）、预尸检、5Whys、MECE、二阶思维、假设证伪、FMEA 等；`prepare` 可带 `thinking`，`self-check`/`review` 强制 `thinking` 机器校验。
+- **测试与规则台账**：规则台账 52 → 55 条（Rule-53/54/55）；新增 `test_r34_gates.py`（真实子进程 CLI 46 项硬门正/负断言）、`test_r34_handoff_hooks.py`（25 项 Stop/transcript/安装器断言）、`hook_install.py --self-test` 及单元自测接入 `prepack_check --release`；规则锁与 MANIFEST 重生成。
+
 ## v4.1.0-rc.1（公共测试候选 · r33 收敛修复）
 
 - **V-03#360f52ca 正常入口贯通**：`task_guard --submit` 生成的 `IN-*` 原始编号保留并贯通 `--decide/--plan/--report/--review accept` 与工作台；小写别名不可覆盖真实待办；父工作区钩子按有效 `TASK_FLOW` 项目状态识别（目录名可不同于 `task_id`、含续接工作副本），绝对/相对目标转发同一完整 `task_guard --hook`。

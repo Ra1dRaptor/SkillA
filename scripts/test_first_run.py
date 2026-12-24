@@ -156,6 +156,8 @@ def main_self_test():
                 "decisions": [], "attempts": [], "open": [],
                 "completed": [{"item": "F-01", "evidence": "note.txt"}],
             }
+            import test_gate_fixtures
+            request = test_gate_fixtures.augment_plain_publish(request, work=work)
             req = work / "publish-request.json"
             req.write_text(json.dumps(request, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             published = run("relay.py", "--archive-root", archive, "--project", "demo", "--task", "first-task",

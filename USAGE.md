@@ -14,4 +14,4 @@ python -B -X utf8 $guard --root . --init daily-project --daily --setup-wb-hooks 
 
 桌面 IDE 试验时将 `--hook-host cli` 选为 `--hook-host ide`，按本机实际触发回验。复杂工作用已登记全量清单、实体证据关闭和有权端合入；共同归档接力命令见 references/handoff.md。
 
-多端安装（v4.1.0-rc.1）：`python -B -X utf8 scripts/install.py --list-targets` 查看 WorkBuddy、Codex、DSH、豆包工作、通义千问、Kimi 六端的入口与状态；按需用 `--targets` 安装、`--check` 回读。豆包工作须用 `--doubao-skills-dir` 或 `DOUBAO_WORK_SKILLS_DIR` 显式给出其用户 Skills 目录，未给出时返回 `UNVERIFIABLE`。具体见 QUICKSTART.md。
+多端安装（v4.1.0-rc.2）：`python -B -X utf8 scripts/install.py --list-targets` 查看 WorkBuddy、Codex、DSH、豆包工作、通义千问、Kimi 六端的入口与状态；按需用 `--targets` 安装、`--check` 回读。豆包工作须用 `--doubao-skills-dir` 或 `DOUBAO_WORK_SKILLS_DIR` 显式给出其用户 Skills 目录，未给出时返回 `UNVERIFIABLE`。具体见 QUICKSTART.md。

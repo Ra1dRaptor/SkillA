@@ -52,6 +52,8 @@ def relay_call(archive, project, task, action, work, agent, session, req=None, t
     if action == "publish":
         args += ["--to", receiver] if receiver else (["--review"] if review else [])
     if req is not None:
+        import test_gate_fixtures
+        req = test_gate_fixtures.augment_cli_req(action, req, Path(work), archive=archive, project=project, task=task)
         cfg = work / ("request-" + action + ".json")
         cfg.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
         args += ["--request", cfg]
@@ -370,6 +372,8 @@ def _g_relay(archive, project, task, action, work, agent, session, req=None, tic
     if action == "publish":
         args += ["--to", receiver] if receiver else ["--review"]
     if req is not None:
+        import test_gate_fixtures
+        req = test_gate_fixtures.augment_cli_req(action, req, Path(work), archive=archive, project=project, task=task)
         cfg = work / ("gate-request-" + action + ".json")
         cfg.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
         args += ["--request", cfg]

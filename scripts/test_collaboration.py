@@ -9,6 +9,8 @@ from protocol_lib import state
 
 
 def self_test():
+    import test_gate_fixtures
+    test_gate_fixtures.patch_publish()
     count = 0
 
     def check(value, label):

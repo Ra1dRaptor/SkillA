@@ -945,6 +945,104 @@
           "how": "宿主路径与磁盘实测；无法确认标 UNVERIFIABLE"
         }
       ]
+    },
+    {
+      "id": "Rule-53",
+      "legacy_line": "Rule-53（v4.1.0-rc.2 新增）：专业思维按需路由与 thinking 记录机器硬门",
+      "purpose": "第一性原理、对抗式审查、PDCA/PDCAR、Ponytail 等思维写在文档里但模型不主动用或走形式",
+      "action": "scripts/thinking_router.py 按阶段基线（intake/design/implement/self_check/review/repair/handoff）加任务关键词触发返回 2–5 个必需方法（含第一性原理/对抗审查/PDCAR/Ponytail 等 23 法）；self-check 与 review 请求顶层 thinking 必须经 validate_thinking 校验（必需 ID 齐全、trigger≥4字、finding≥14字、decision_change≥10字、无套话/重复），prepare 可选校验、跨端 handoff_check 必带 stage=handoff thinking；配套 references/thinking-playbook.md 作战手册",
+      "oracle": "references/thinking-playbook.md 覆盖全部 23 个方法 ID 并被 SKILL.md 与 AGENTS.block.md 引用；thinking_router.py --self-test 与 test_r34_gates.py 全过",
+      "verification": "运行 scripts/thinking_router.py --self-test 与 scripts/test_r34_gates.py（缺 thinking、缺必需 ID、套话「已思考」均被 CLI 拒绝）；机器核结构/字段长度/必需ID/非重复，思考的深度与合理性由 human 审核判断",
+      "mode": "machine",
+      "script": "thinking_router.py",
+      "machine_gate": "thinking_router.py --self-test + test_r34_gates.py（thinking 缺失/缺ID/套话负例）",
+      "applies_when": "复杂工程/文档任务进入 self-check 或 review，或跨端交棒填写 thinking 时；轻问答与纯闲聊不强行走 thinking_record",
+      "stage": "自检与审核",
+      "evidence": "QUALITY.json self_check.thinking / review.thinking、thinking_router CLI 输出、test_r34_gates 运行回执",
+      "positive": "self-check 按 thinking_router 查询的必需 ID 全部填写具体 finding 与 decision_change 并通过校验；模型可按需补充目录内其他方法（≤8 个）",
+      "negative": "缺 thinking 字段；缺必需方法 ID；写「已思考」「符合预期」等套话；两条 decision_change 完全相同；finding 与 decision_change 相同；未知方法 ID",
+      "field_cards": [
+        "W32"
+      ],
+      "verification_parts": [
+        {
+          "part": "阶段基线/关键词触发/必需ID与套话与重复校验",
+          "gate": "machine",
+          "how": "thinking_router.py --self-test 与 test_r34_gates.py"
+        },
+        {
+          "part": "thinking 内容是否真反映业务洞察而非换词敷衍",
+          "gate": "human",
+          "how": "独立审核端核对 decision_change 是否真落到实现与测试"
+        }
+      ]
+    },
+    {
+      "id": "Rule-54",
+      "legacy_line": "Rule-54（v4.1.0-rc.2 新增）：送审前隐藏问题狩猎 hidden_audit 与探针哈希绑定",
+      "purpose": "送审端自审流于形式、自审后不再思考隐藏问题就 publish，导致审核一轮轮找出本可自检发现的问题",
+      "action": "quality.self_check 强制 hidden_audit（≥4 不同攻击面类别、互不重复的具体 hypothesis、可核证据；probe_run 模式经 scripts/probe_runner.py run 真实执行命令并绑定成品 SHA-256 与独立日志哈希；manual_files 模式证据非单一内容）；≥2 条 adversarial_objections（disposition 限 refuted/fixed 且附证据）；no_unresolved_defects=true；quality.candidate/publish 重算校验证据与探针成品未变，self-check 后改文件即拒",
+      "oracle": "scripts/probe_runner.py --self-test 与 scripts/test_r34_gates.py 全过；探针证据纳入 evidence_paths 与快照文件清单",
+      "verification": "运行 probe_runner.py --self-test 与 test_r34_gates.py：负例覆盖无 hidden_audit、类别<4、共用同一证据、disposition 非 refuted/fixed、声明未无未决缺陷、self-check 后改动成品被拒；探针运行真实性由宿主环境承载",
+      "mode": "machine",
+      "script": "test_r34_gates.py",
+      "machine_gate": "test_r34_gates.py 46+ 项 CLI 端到端断言 + probe_runner.py --self-test",
+      "applies_when": "所有走独立审核的 prepare 质量合同的 self-check 与 publish --to",
+      "stage": "自检与送审",
+      "evidence": "QUALITY.json self_check.hidden_audit、reports/probes/<run_id>/run.json 与各探针 .log、快照 checkpoint.json files",
+      "positive": "用 probe_runner 对当前成品跑出 ≥4 类攻击向量全过日志，写入 run_id 与逐条具体 hypothesis 后 self-check 通过；发布后探针日志进入快照",
+      "negative": "不做 hidden_audit 直接送审；只测 happy path；全部探针引用同一文件同一行；写 disposition=ignore 放过对抗异议；self-check 通过后再改成品文件送审",
+      "field_cards": [
+        "W32"
+      ],
+      "verification_parts": [
+        {
+          "part": "攻击面类别数/证据独立性/探针成品哈希与日志哈希核验",
+          "gate": "machine",
+          "how": "test_r34_gates.py 与 probe_runner.py --self-test"
+        },
+        {
+          "part": "探针假设是否覆盖该业务真实风险面",
+          "gate": "human",
+          "how": "审核端审阅 hypothesis 与 adversarial_objections 是否切中要害"
+        }
+      ]
+    },
+    {
+      "id": "Rule-55",
+      "legacy_line": "Rule-55（v4.1.0-rc.2 新增）：审核准出判据 pass_test 与交棒提示词交付多层硬门",
+      "purpose": "审核端退回只说「不符合预期」不给下次送审准出标准导致多轮来回；交棒端漏贴给下一端的完整提示词",
+      "action": "review 非 pass 项强制 pass_test（verify_by/positive/negative 各≥10字非套话、正反例不同）与具体 expected；有阻断强制 scope_freeze_ack=true 与 resubmit_conditions 写入 REPAIR_CONTRACT.md「下次送审准入标准」；复审新阻断须附 escape_note；语义类修复不得复用冻结失败证据。非合同跨端 publish --to 强制 handoff_check。OFFERED 返回 handoff_delivery.prompt（与 handoff_block 一致并内嵌角色化指令）；hook_install.py 合并安装 ~/.codebuddy/settings.json 用户级 Stop hook（从 transcript_path JSONL 取 assistant 文本、无 TASK_FLOW 也拦截、stop_hook_active 防死循环、generic 口头转交无代码块拦截），并提供 task_guard.py --check-handoff-reply 自检",
+      "oracle": "scripts/test_r34_gates.py 与 scripts/test_r34_handoff_hooks.py --self-test 及 hook_install.py --self-test 全过；既有 test_round4 / test_r31_hooks / test_r33_entry 全绿",
+      "verification": "运行 test_r34_gates.py、test_r34_handoff_hooks.py、hook_install.py --self-test；machine 核判据字段/提示词完整性/transcript 解析/退出码2，审核标准本身是否合理由 human 判断，宿主是否执行 Stop hook 由 host 实测",
+      "mode": "machine",
+      "script": "test_r34_gates.py",
+      "machine_gate": "test_r34_gates.py（review 准出/语义证据/handoff_check）+ test_r34_handoff_hooks.py（Stop/transcript/安装器）",
+      "applies_when": "独立审核 review 退回或复审、非合同跨端 publish --to、人工交棒给出最终回复、WorkBuddy 用户级 hook 安装",
+      "stage": "审核与交接",
+      "evidence": "review.repair_contract.resubmit_conditions、REPAIR_CONTRACT.md、handoff_delivery.prompt、handoff-receipts/*.json、~/.codebuddy/settings.json 合并回执",
+      "positive": "审核给出含命令入口与量化正例反例的 pass_test 与 resubmit_conditions，退回提示词含完整 claim 与判据；安装用户级 hook 后漏贴提示词在 Stop 被退出码 2 拦回并给出可原样粘贴的 block",
+      "negative": "pass_test 写「符合预期」；positive==negative；scope_freeze_ack=false 却退回；漏贴提示词只写「已移交审核端」；口头让转交但无 ≥300 字判据代码块；通用交棒无 handoff_check",
+      "field_cards": [
+        "W32"
+      ],
+      "verification_parts": [
+        {
+          "part": "pass_test/resubmit_conditions/escape_note/handoff_check 与提示词一致性",
+          "gate": "machine",
+          "how": "test_r34_gates.py"
+        },
+        {
+          "part": "transcript 提取、Stop 拦截/防死循环与用户级配置合并备份",
+          "gate": "machine",
+          "how": "test_r34_handoff_hooks.py 与 hook_install.py --self-test"
+        },
+        {
+          "part": "WorkBuddy 桌面新会话是否真实触发用户级 Stop hook",
+          "gate": "host",
+          "how": "安装后在新任务窗实测交棒；无宿主事件标 UNVERIFIABLE"
+        }
+      ]
     }
   ]
 }

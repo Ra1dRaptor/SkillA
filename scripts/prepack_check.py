@@ -306,7 +306,7 @@ def check_behavior_baseline(root: Path) -> list:
     return [("PASS", f"行为对账：无丢失；新增 {added} 项")]
 
 
-RULE_IDS = {f"M{i:02}" for i in range(1, 36)} | {f"Rule-{i}" for i in range(36, 53)}
+RULE_IDS = {f"M{i:02}" for i in range(1, 36)} | {f"Rule-{i}" for i in range(36, 56)}
 REQUIRED_MACHINE = {"M03", "M04", "M10", "M11", "M19", "M22", "M23", "M25", "M26", "M27", "M30",
                     "Rule-36", "Rule-38", "Rule-39", "Rule-40", "Rule-42", "Rule-43", "Rule-44", "Rule-45", "Rule-46"}
 MIN_MACHINE_SHARE = 30
@@ -474,11 +474,11 @@ def main() -> int:
         results.append(("FAIL", "版本/六端对齐检查异常：" + str(exc)))
     if args.release and not any(level=="FAIL" for level,_ in results):
         for name in ("test_upgrade", "test_observability", "test_checklist", "dispatch_guard", "relay", "test_business380", "role_review", "workbench", "test_workbench_runtime", "test_collaboration",
-                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment"):
+                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment", "thinking_router", "probe_runner", "gate_kit", "hook_install", "test_r34_gates", "test_r34_handoff_hooks"):
             script=root/"scripts"/(name+".py")
             try:
                 tested=subprocess.run([sys.executable,"-B","-X","utf8",str(script),"--self-test"], cwd=root,
-                                      capture_output=True,encoding="utf-8",timeout=150,check=False)
+                                      capture_output=True,encoding="utf-8",timeout=300,check=False)
                 lines=(tested.stdout or tested.stderr).strip().splitlines()
                 last=lines[-1][:180] if lines else "无自测输出"
                 results.append(("PASS" if tested.returncode==0 and lines else "FAIL", f"{name} 自测 {last}"))

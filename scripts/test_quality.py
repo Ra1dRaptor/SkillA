@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 import relay
 import task_guard
+import test_gate_fixtures
 import workbench
 from protocol_lib import checklist, role_fit, state
 
@@ -61,6 +62,10 @@ def self_test():
                    'files':['input.txt'],'changes':[],'decisions':[],'attempts':[],'open':[],'completed':[]}
 
         def action(name, work, agent, session, request, ticket=None, attach_configuration=True):
+            if name == 'self-check':
+                request = test_gate_fixtures.augment_self_check(request, work=work, base=base)
+            elif name == 'review':
+                request = test_gate_fixtures.augment_review(request, work=work, base=base)
             if name in ('self-check','review') and attach_configuration:
                 mode_file=f'actual-model-{session}.txt'
                 (work/mode_file).write_text(f'Actual host mode for {agent} in {session}. Ticket {ticket} recommends same local tools.','utf-8')

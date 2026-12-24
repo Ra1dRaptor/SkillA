@@ -1,18 +1,18 @@
 ---
 name: engineering-research-protocol
-description: 严谨研发协议 v4.1.0-rc.1：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
+description: 严谨研发协议 v4.1.0-rc.2：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
 license: MIT
 compatibility: WorkBuddy / Codex / DSH / 豆包工作 / 通义千问 / Kimi
 metadata:
   display_name: 严谨研发协议
   display_name_en: Engineering Research Protocol
-  description_zh: 严谨研发协议 v4.1.0-rc.1：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
-  description_en: Engineering Research Protocol v4.1.0-rc.1 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
-  version: "4.1.0-rc.1"
+  description_zh: 严谨研发协议 v4.1.0-rc.2：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
+  description_en: Engineering Research Protocol v4.1.0-rc.2 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
+  version: "4.1.0-rc.2"
   author: RaidRaptor
 ---
 
-# 严谨研发协议 v4.1.0-rc.1
+# 严谨研发协议 v4.1.0-rc.2
 
 ## 0. 三层结构
 
@@ -153,7 +153,11 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 动态角色由任务风险、成品、能力、权限与独立性自动判定并保存（producer/reviewer/coordinator/specialists/receiver/owner + selection_mode/selection_reason/role_evidence）；任一 Agent 可担任任一角色，不按名称固定分工；终验属于用户；待澄清时按待答 ID 分次累计收齐答复后才冻结，泛化确认不算答复；用户无需复制角色提示词。
 - 工作区整理/归档/空间回收按 [workspace-hygiene](references/workspace-hygiene.md)：L0 只读、L1 可逆归档+备份、L2 隔离、L3 逐项授权释放；保护 active/交付物/证据/嵌套Git/引用/保留/敏感/硬链接；不按年龄判断；输出索引与空间报告。
 - 门禁退回原生产端，覆盖全部返工及依赖项。重复问题定位根因并换验证思路。审核通过才提交 `publish --review`，用户终验本次成品。退回复用原任务。
-- 优先使用已获授权的本机接收器。人工接力直接附可复制提示。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。
+- 优先使用已获授权的本机接收器。人工接力必须在最终回复附上完整可复制提示词代码块。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。
+- Rule-53 思维按需调用硬门：非闲聊任务先运行 scripts/thinking_router.py（--stage intake/design/implement/self_check/review/repair/handoff）按需取 2–5 个方法，细则见 [专业思维作战手册](references/thinking-playbook.md)；self-check 与 review 请求顶层 thinking 必填并经 thinking_router.validate_thinking 机器校验（缺必需 ID、套话或复制粘贴拒绝）。
+- Rule-54 送审前隐藏问题狩猎硬门：生产 self-check 除全量判据 checks 与修复回执外必须带 hidden_audit——≥4 类攻击向量实测 probes（推荐 scripts/probe_runner.py run 绑定成品哈希并留独立日志）、≥2 条 adversarial_objections（disposition 为 refuted/fixed 且附证据）、no_unresolved_defects=true。publish --to 复核探针成品与证据未变。
+- Rule-55 审核准出判据硬门：review 非 pass 项必须写具体 expected 与 pass_test（verify_by/positive/negative 各≥10字非套话、正反例不同）；有阻断须给 scope_freeze_ack=true 与 resubmit_conditions（整体下次送审准入标准，写入 REPAIR_CONTRACT.md）。满足全部条件且无新回归即应通过，禁止追加未冻结主观要求或分轮挤牙膏；复审新阻断须附 escape_note。
+- 非质量合同内的跨端 publish --to 也必须先自审并带 handoff_check（verified 已完成证据、criteria_for_receiver 接手判据、stage=handoff thinking），否则机器拒绝。OFFERED 返回统一带 handoff_delivery.prompt（与 handoff_block 一致，内嵌角色化操作指令）；人工接力最终回复必须原样附该 prompt 代码块，发送前可用 task_guard.py --check-handoff-reply <终答草稿> 自检。
 - 协作默认计划两轮。同一失败类型或同批关联阻断从首次正式阻断起最多三轮。第二轮仍未通过时先联合定位根因，第三轮集中修全并独立复核。第三轮仍阻断则进入收敛诊断，禁止第四次常规退回或送审，原授权内继续可做项。预算不是用户审批门，不得因为预算上限要求用户重新批准。无实质业务变化禁止重送；终验须有独立通过证据。见 [少来回](references/many-hands-off.md)。
 - 方案/计划书类交付（`deliverable: plan` + `non_goals`）以文档覆盖判据即定稿；**当前冻结判据 fail/unverifiable 永不被 defer 覆盖**。属于实施阶段的发现只能作为独立 `deferred_findings`（写明 phase + 对应 non_goals 之一 + 关联判据）登记，进 `deferred` 而不进 `blockers`。
 
@@ -165,6 +169,7 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 文档产出（报告/方案/纪要/邮件/口播）的契约、证据、结构与自检见 [文档产出](references/document-production.md)。
 - 归档整理：复杂项目文件的盘点、分类、命名、归档与可逆执行见 [归档整理](references/file-organization.md)。
 - 编程精简门（Rule-51 / Ponytail：复用 helper 与标准库、根因修复、避免无据抽象与依赖）见 [编程精简门](references/coding-minimality.md)。
+- 专业思维按需调用（第一性原理、对抗式审查、PDCA/PDCAR、Ponytail、预尸检等 23 法）与触发路由见 [专业思维作战手册](references/thinking-playbook.md)。
 - 动态角色自动判定（不按 Agent 名称固定分工；SINGLE_AGENT / producer / reviewer / coordinator / specialists / receiver / owner）见 [动态角色](references/dynamic-roles.md)。
 - 工作区卫生与空间回收（Rule-52：inventory/plan/apply/restore/verify/space-report；L0 只读/L1 可逆/L2 quarantine/L3 授权；保护 active/交付物/证据/Git tracked）见 [工作区卫生](references/workspace-hygiene.md)。
 - 研究、调研与证据见 [细则](references/research-line.md)。
@@ -207,6 +212,7 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 主类按 [全任务诊断与专业路线](references/task-router.md) TR2 选择并叠加所需细则：工程、研究、设计、办公、项目、写作、数据分析、学习讲解。
 写作任务执行 [写作与表达线](references/writing-line.md) W1–W5；数据与指标任务执行 [数据分析线](references/analysis-line.md) A1–A5。
 混合任务取一个主类负责验收，再挂次类细则；新事实改变主类时说明并改路由，保留仍有效的工作。
+专业思维按 [thinking-playbook](references/thinking-playbook.md) 与 scripts/thinking_router.py 按需触发（第一性原理、对抗式审查、PDCA/PDCAR、Ponytail、预尸检、逆向思维、5Whys、MECE、二阶思维、假设证伪、FMEA 等 23 法），不以省 token/时间省略本阶段必需项。
 
 ## 24. 公开发行与 GitHub 分发（PR）
 

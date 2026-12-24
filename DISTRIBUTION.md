@@ -1,4 +1,4 @@
-# v4.1.0-rc.1 发行、升级与恢复
+# v4.1.0-rc.2 发行、升级与恢复
 
 从解压包用 `python scripts/install.py --targets workbuddy --dry-run` 预览，再按目标运行；可同时指定六个端（逗号分隔，支持别名），查看六端探测状态用 `--list-targets`。完成后用 `--check` 回读。用 `python scripts/prepack_check.py --root . --release` 核发行清单、规则锁及台账，用 `python scripts/check_public.py --root .` 核公开发行脱敏。
 
@@ -32,14 +32,14 @@
 
 ```bash
 python scripts/build_import.py --out dist
-python -B -X utf8 -c "import zipfile; zipfile.ZipFile('dist/engineering-research-protocol_v4.1.0-rc.1.zip').extractall('/tmp/unpack')"
+python -B -X utf8 -c "import zipfile; zipfile.ZipFile('dist/engineering-research-protocol_v4.1.0-rc.2.zip').extractall('/tmp/unpack')"
 python -B -X utf8 /tmp/unpack/engineering-research-protocol/scripts/prepack_check.py --root /tmp/unpack/engineering-research-protocol --release
 python -B -X utf8 /tmp/unpack/engineering-research-protocol/scripts/check_public.py --root /tmp/unpack/engineering-research-protocol
 # 分发组合：源树 + 安装 ZIP + 试用 ZIP（外层/内嵌） + 公开说明 + Git 仓库 一起核
-python -B -X utf8 scripts/check_bundle.py --root . --install-zip dist/engineering-research-protocol_v4.1.0-rc.1.zip \
-  --trial-zip dist/engineering-research-protocol_trial_v4.1.0-rc.1.zip --notes <公开说明.md> --git-repo <干净Git仓库> --version 4.1.0-rc.1
+python -B -X utf8 scripts/check_bundle.py --root . --install-zip dist/engineering-research-protocol_v4.1.0-rc.2.zip \
+  --trial-zip dist/engineering-research-protocol_trial_v4.1.0-rc.2.zip --notes <公开说明.md> --git-repo <干净Git仓库> --version 4.1.0-rc.2
 ```
 
-**公开说明与内部交接分开**：给测试者/Release 的 Markdown（`交付物/发布说明_v4.1.0-rc.1.md`）只含通用安装入口、支持范围与三级状态、已知限制、反馈办法、版本与两个 ZIP 的 SHA-256；本机会话 ID、绝对路径、任务编号与证据索引留在本地 `reports/` 内部交接，不进入安装 ZIP、试用包外层、Git 仓库或 Release 文案。`check_bundle.py` 会逐项扫描外层文档与公开说明，并核对 Git tracked 与安装 ZIP 逐字节一致、公开说明摘要与实际产物一致。
+**公开说明与内部交接分开**：给测试者/Release 的 Markdown（`交付物/发布说明_v4.1.0-rc.2.md`）只含通用安装入口、支持范围与三级状态、已知限制、反馈办法、版本与两个 ZIP 的 SHA-256；本机会话 ID、绝对路径、任务编号与证据索引留在本地 `reports/` 内部交接，不进入安装 ZIP、试用包外层、Git 仓库或 Release 文案。`check_bundle.py` 会逐项扫描外层文档与公开说明，并核对 Git tracked 与安装 ZIP 逐字节一致、公开说明摘要与实际产物一致。
 
 新用户首次使用共同归档前，先运行 `python -B -X utf8 scripts/workbench.py --archive-root "<本机可写目录>" init --project <项目名>`；`init` 只建目录，不覆盖已有文件。上传 GitHub、推送公开仓库、发布 Release 或对外发链接前，按 `references/public-release.md` 取得仓库、账号与可见性的明确批准。候选与正式批准的边界沿用 `references/acceptance.md`。

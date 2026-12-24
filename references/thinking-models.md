@@ -260,3 +260,9 @@
 | MECE | E1 需求澄清的完备性判据 |
 | 增量交付 | §20 批次推进的交付设计 |
 | 信息成本 | §4.0-3「改文件前先读当前配置」的成本论证 |
+
+## 十二、升级入口：按需思维路由器与作战手册（v4.1.0-rc.2）
+
+本文件的 9 个模型继续有效。全套 23 个专业思维方法（含**第一性原理 `first_principles`**、**对抗式审查 `adversarial_review`**、**PDCA/PDCAR `pdca`**、**Ponytail `ponytail`**、预尸检 `premortem`、逆向思维 `inversion`、5Whys `five_whys`、FMEA、契约边界、状态不变量等）已统一到 [thinking-playbook](thinking-playbook.md)。
+
+为什么从「凭印象挑 1–2 个」改为「按需触发 + 机器校验」：实测模型只看文档目录不会主动用思维模型。现在由 `scripts/thinking_router.py` 按阶段基线 + 任务关键词给出 2–5 个必用方法，`quality.py` 在 `self-check` 和 `review` 强制校验 `thinking` 记录；没有思维记录或只写套话的送审/审核会被机器直接拒绝。完整入口与阶段规则见主文件 §23 与 `references/thinking-playbook.md`。
