@@ -1,18 +1,18 @@
 ---
 name: engineering-research-protocol
-description: 严谨研发协议 v4.1.0-rc.2：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
+description: 严谨研发协议 v4.1.0-rc.3：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
 license: MIT
 compatibility: WorkBuddy / Codex / DSH / 豆包工作 / 通义千问 / Kimi
 metadata:
   display_name: 严谨研发协议
   display_name_en: Engineering Research Protocol
-  description_zh: 严谨研发协议 v4.1.0-rc.2：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
-  description_en: Engineering Research Protocol v4.1.0-rc.2 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
-  version: "4.1.0-rc.2"
+  description_zh: 严谨研发协议 v4.1.0-rc.3：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
+  description_en: Engineering Research Protocol v4.1.0-rc.3 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
+  version: "4.1.0-rc.3"
   author: RaidRaptor
 ---
 
-# 严谨研发协议 v4.1.0-rc.2
+# 严谨研发协议 v4.1.0-rc.3
 
 ## 0. 三层结构
 
@@ -158,6 +158,7 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - Rule-54 送审前隐藏问题狩猎硬门：生产 self-check 除全量判据 checks 与修复回执外必须带 hidden_audit——≥4 类攻击向量实测 probes（推荐 scripts/probe_runner.py run 绑定成品哈希并留独立日志）、≥2 条 adversarial_objections（disposition 为 refuted/fixed 且附证据）、no_unresolved_defects=true。publish --to 复核探针成品与证据未变。
 - Rule-55 审核准出判据硬门：review 非 pass 项必须写具体 expected 与 pass_test（verify_by/positive/negative 各≥10字非套话、正反例不同）；有阻断须给 scope_freeze_ack=true 与 resubmit_conditions（整体下次送审准入标准，写入 REPAIR_CONTRACT.md）。满足全部条件且无新回归即应通过，禁止追加未冻结主观要求或分轮挤牙膏；复审新阻断须附 escape_note。
 - 非质量合同内的跨端 publish --to 也必须先自审并带 handoff_check（verified 已完成证据、criteria_for_receiver 接手判据、stage=handoff thinking），否则机器拒绝。OFFERED 返回统一带 handoff_delivery.prompt（与 handoff_block 一致，内嵌角色化操作指令）；人工接力最终回复必须原样附该 prompt 代码块，发送前可用 task_guard.py --check-handoff-reply <终答草稿> 自检。
+- 用户级交棒 Stop 门禁：运行 scripts/hook_install.py --install 默认同时合并 ~/.workbuddy/settings.json（WorkBuddy 桌面版用户配置）与 ~/.codebuddy/settings.json（CodeBuddy CLI），保留其他配置/钩子并按哈希备份；generic 口头转交拦截忽略引号引用段与否定句，防重标记写 ~/.workbuddy/protocol-state/ 不污染项目目录。
 - 协作默认计划两轮。同一失败类型或同批关联阻断从首次正式阻断起最多三轮。第二轮仍未通过时先联合定位根因，第三轮集中修全并独立复核。第三轮仍阻断则进入收敛诊断，禁止第四次常规退回或送审，原授权内继续可做项。预算不是用户审批门，不得因为预算上限要求用户重新批准。无实质业务变化禁止重送；终验须有独立通过证据。见 [少来回](references/many-hands-off.md)。
 - 方案/计划书类交付（`deliverable: plan` + `non_goals`）以文档覆盖判据即定稿；**当前冻结判据 fail/unverifiable 永不被 defer 覆盖**。属于实施阶段的发现只能作为独立 `deferred_findings`（写明 phase + 对应 non_goals 之一 + 关联判据）登记，进 `deferred` 而不进 `blockers`。
 

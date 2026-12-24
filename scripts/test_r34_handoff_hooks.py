@@ -113,6 +113,7 @@ def self_test() -> int:
     CHECKS.clear()
     with tempfile.TemporaryDirectory(prefix='r34-handoff-') as td:
         base = Path(td).resolve()
+        os.environ['ERP_HOOK_STATE_DIR'] = str(base / 'hook-state-isolated')
         iso_root = base / 'iso'
         iso_scripts = iso_root / 'scripts'
         shutil.copytree(src_scripts, iso_scripts,
@@ -283,6 +284,49 @@ def self_test() -> int:
         check('generic-handoff-normal-and-codeblock-not-blocked',
               normal_ok and good_generic is None and len(code_block_body) >= 300,
               f'normal={normal_ok} good={good_generic}')
+
+        # 4b. Quoted / negated / code-block-only mentions must NOT trigger; real handoff still must.
+        os.environ['ERP_HOOK_STATE_DIR'] = str(base / 'hook-state-isolated')
+        user_report_text = (
+            '把“请把下面的内容复制给审核端 Codex”后面的接力内容发给 Codex 前，建议按以下要点检查：'
+            '第一，核对信息完整性，确认里面写清了本次审核对象与版本或修订哈希、相关文件的绝对路径、已冻结的验收判据、'
+            '生产端实际执行的验证命令与关键输出，以及自审和隐藏问题排查的结论，不能只有一句“请审核”或笼统的完成声明。'
+            '第二，检查可复制性，确认整段提示词连续完整、没有被对话截断、没有残留待填占位符。'
+            '第三，核对边界与权限，明确告知 Codex 只读审核、不修改业务原件、产出写入指定新目录。'
+        )
+        quoted_cases = [
+            user_report_text,
+            '建议提示词里写清楚："请把下面的内容复制给审核端 Codex 并要求它只读审核"，然后检查长度是否足够。' + '这里只是讨论措辞规范，并不是真的要现在交棒出去。' * 5,
+            '把「把提示词转交给审核端」这句话改成「把完整交接块贴给审核端」会更清楚，避免产生歧义。' + '以上是对术语的讨论。' * 8,
+            '```bash\necho "复制给审核端"\n```\n上面是代码块里的示例字样，正文虽然超过一百二十个字但也不构成真的转交请求。' * 3,
+        ]
+        quote_ok = all(
+            tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'session_id': 'quote-s', 'last_assistant_message': qt}) is None
+            for qt in quoted_cases
+        )
+        check('generic-quoted-and-codeblock-mentions-not-blocked', quote_ok, f'quote_ok={quote_ok}')
+
+        neg_text = (
+            '日常协作中大家请注意：千万不要把未自审的草稿内容复制给审核端，'
+            '同时避免把没有证据支撑的结论转交给审核；也禁止把口头的一句话直接粘贴给审核端就算交棒。'
+            '正确的做法是先把验收判据和证据路径整理好。' + '以上是团队规范宣导内容。' * 6
+        )
+        neg_res = tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'session_id': 'neg-s', 'last_assistant_message': neg_text})
+        check('generic-negated-mentions-not-blocked', neg_res is None, str(neg_res))
+
+        mixed_text = (
+            '平时请不要把不完整的草稿复制给审核端，那样只会浪费来回次数。'
+            '但这次已经按规则完成自审，请把下面的内容复制给审核端 Codex 直接开始审核：' + '本轮改动涉及三个核心模块与配套测试。' * 6
+        )
+        mix_res = tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'session_id': 'mix-s', 'last_assistant_message': mixed_text})
+        check('generic-negation-plus-real-handoff-still-blocks',
+              mix_res is not None and mix_res.get('continue') is False, str(mix_res))
+
+        clean_dir_ok = not (gdir / '.protocol-state').exists()
+        defaults_ok = (hi.default_settings_path() == Path.home() / '.workbuddy' / 'settings.json'
+                       and set(hi.default_settings_paths()) == {Path.home() / '.workbuddy' / 'settings.json', Path.home() / '.codebuddy' / 'settings.json'})
+        check('generic-no-dotdir-pollution-and-wb-default-path', clean_dir_ok and defaults_ok,
+              f'clean={clean_dir_ok} defaults={defaults_ok}')
 
         # 6. hook_install merge into temp settings and run the generated command for real
         settings_path = base / 'fake-home' / '.codebuddy' / 'settings.json'

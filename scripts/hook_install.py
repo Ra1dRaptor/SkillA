@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Safely merge or remove protocol global hooks in a WorkBuddy settings.json file.
+"""Safely merge or remove protocol global hooks in WorkBuddy / CodeBuddy user settings files.
 
 Only hook entries whose command contains both ``--erp-hook`` and ``hooks.py`` are managed by
 this installer. All other hooks, matchers, events and top-level settings are left untouched.
-Pure standard library; never touches settings files outside the explicit settings_path.
+Pure standard library. When ``settings_path`` is omitted, targets WorkBuddy desktop's user
+settings (~/.workbuddy/settings.json) and CodeBuddy CLI's (~/.codebuddy/settings.json);
+passing an explicit ``settings_path`` touches only that file.
 """
 from __future__ import annotations
 
@@ -23,7 +25,18 @@ EVENTS = ('Stop', 'PreToolUse')
 
 
 def default_settings_path() -> Path:
-    return Path.home() / '.codebuddy' / 'settings.json'
+    """Primary user settings file for WorkBuddy desktop (5.x sets CODEBUDDY_CONFIG_DIR=~/.workbuddy)."""
+    return Path.home() / '.workbuddy' / 'settings.json'
+
+
+def default_settings_paths() -> list[Path]:
+    """All user-level settings files used by WorkBuddy desktop and CodeBuddy CLI."""
+    candidates = [Path.home() / '.workbuddy' / 'settings.json', Path.home() / '.codebuddy' / 'settings.json']
+    out = []
+    for p in candidates:
+        if p not in out:
+            out.append(p)
+    return out
 
 
 def _hook_command(scripts_dir: Path) -> str:
@@ -121,7 +134,66 @@ def _strip_ours(hooks: dict, drop_empty_events: bool) -> dict:
 
 
 def install(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
-    path = Path(settings_path) if settings_path is not None else default_settings_path()
+    if settings_path is not None:
+        return _install_one(Path(settings_path), scripts_dir, dry_run)
+    results = [_install_one(p, scripts_dir, dry_run) for p in default_settings_paths()]
+    return _aggregate(results, default_settings_path(), mode='install')
+
+
+def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
+    if settings_path is not None:
+        return _uninstall_one(Path(settings_path), scripts_dir, dry_run)
+    results = [_uninstall_one(p, scripts_dir, dry_run) for p in default_settings_paths()]
+    return _aggregate(results, default_settings_path(), mode='uninstall')
+
+
+def status(settings_path=None, scripts_dir=None) -> dict:
+    if settings_path is not None:
+        return _status_one(Path(settings_path), scripts_dir)
+    results = [_status_one(p, scripts_dir) for p in default_settings_paths()]
+    present = []
+    for ev in EVENTS:
+        if all(ev in r.get('events', []) for r in results):
+            present.append(ev)
+    return {
+        'installed': bool(results) and all(r['installed'] for r in results),
+        'events': present,
+        'path': results[0]['path'] if results else str(default_settings_path()),
+        'paths': {r['path']: r for r in results},
+    }
+
+
+def _aggregate(results: list[dict], primary: Path, mode: str) -> dict:
+    changed = any(r.get('changed') for r in results)
+    any_changed_non_dry = any(r['state'] in ('installed', 'uninstalled') for r in results)
+    any_dry = any(r['state'] == 'dry-run' for r in results)
+    if mode == 'install':
+        if any_changed_non_dry:
+            state = 'installed'
+        elif changed and any_dry:
+            state = 'dry-run'
+        else:
+            state = 'unchanged'
+        events = list(EVENTS)
+    else:
+        if any_changed_non_dry:
+            state = 'uninstalled'
+        elif changed and any_dry:
+            state = 'dry-run'
+        elif all(r['state'] == 'absent' for r in results):
+            state = 'absent'
+        else:
+            state = 'unchanged'
+        events = []
+    backup = next((r.get('backup') for r in results if r.get('backup')), None)
+    return {
+        'state': state, 'changed': changed, 'path': str(primary),
+        'paths': [r['path'] for r in results], 'events': events,
+        'backup': backup, 'results': results,
+    }
+
+
+def _install_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
     sdir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
     data, raw = _load(path)
     import copy
@@ -145,8 +217,7 @@ def install(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
             'events': list(EVENTS), 'backup': backup_path}
 
 
-def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
-    path = Path(settings_path) if settings_path is not None else default_settings_path()
+def _uninstall_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
     if not path.exists():
         return {'state': 'absent', 'changed': False, 'path': str(path), 'events': []}
     data, raw = _load(path)
@@ -158,8 +229,10 @@ def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
                    for h in (grp.get('hooks') or []) if isinstance(grp.get('hooks'), list))
     new_hooks = _strip_ours(old_hooks, drop_empty_events=True)
     new_data = dict(base)
-    if new_hooks or 'hooks' in new_data:
+    if new_hooks:
         new_data['hooks'] = new_hooks
+    else:
+        new_data.pop('hooks', None)
     changed = new_data != data
     backup_path = None
     state = 'unchanged'
@@ -175,8 +248,7 @@ def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
     return {'state': state, 'changed': changed, 'path': str(path), 'backup': backup_path}
 
 
-def status(settings_path=None, scripts_dir=None) -> dict:
-    path = Path(settings_path) if settings_path is not None else default_settings_path()
+def _status_one(path: Path, scripts_dir=None) -> dict:
     sdir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
     present = []
     exact = True
@@ -302,7 +374,42 @@ def _self_test() -> int:
         uninstall(dry_only, scripts_a, dry_run=True)
         assert dry_only.read_bytes() == before_raw
 
-    print('[PASS] hook_install 全新安装、幂等、自定义保留、路径替换、卸载还原、坏JSON保护、dry_run 自检通过')
+        # 6. default multi-target mode writes ~/.workbuddy and ~/.codebuddy, keeps other keys, cleans on uninstall
+        wb_cfg = base / 'wb-home' / '.workbuddy' / 'settings.json'
+        cb_cfg = base / 'wb-home' / '.codebuddy' / 'settings.json'
+        wb_cfg.parent.mkdir(parents=True)
+        cb_cfg.parent.mkdir(parents=True)
+        wb_cfg.write_text(json.dumps({'sandbox': {'enabled': True}, 'enabledPlugins': {'a': True}}, ensure_ascii=False), encoding='utf-8')
+        cb_cfg.write_text(json.dumps({'theme': 'dark'}, ensure_ascii=False), encoding='utf-8')
+        orig_defaults = default_settings_paths
+        globals()['default_settings_paths'] = lambda: [wb_cfg, cb_cfg]
+        try:
+            dr_m = install(scripts_dir=scripts_a, dry_run=True)
+            assert dr_m['state'] == 'dry-run' and dr_m['changed'] is True
+            assert '--erp-hook' not in wb_cfg.read_text('utf-8')
+
+            r_m1 = install(scripts_dir=scripts_a)
+            assert r_m1['state'] == 'installed' and len(r_m1['paths']) == 2, r_m1
+            st_m = status(scripts_dir=scripts_a)
+            assert st_m['installed'] is True and st_m['path'] == str(wb_cfg), st_m
+            for cfg_p, must_have in ((wb_cfg, ('sandbox', 'enabledPlugins')), (cb_cfg, ('theme',))):
+                d = json.loads(cfg_p.read_text('utf-8'))
+                for k in must_have:
+                    assert k in d
+                for name in EVENTS:
+                    cmds = [h['command'] for g in d['hooks'][name] for h in g['hooks'] if _is_ours(h)]
+                    assert len(cmds) == 1, cmds
+
+            r_m2 = install(scripts_dir=scripts_a)
+            assert r_m2['state'] == 'unchanged' and r_m2['changed'] is False
+            u_m = uninstall(scripts_dir=scripts_a)
+            assert u_m['state'] == 'uninstalled' and u_m['changed'] is True, u_m
+            assert json.loads(wb_cfg.read_text('utf-8')) == {'sandbox': {'enabled': True}, 'enabledPlugins': {'a': True}}
+            assert json.loads(cb_cfg.read_text('utf-8')) == {'theme': 'dark'}
+        finally:
+            globals()['default_settings_paths'] = orig_defaults
+
+    print('[PASS] hook_install 全新安装、幂等、自定义保留、路径替换、卸载还原、坏JSON保护、dry_run、双用户目录默认自检通过')
     return 0
 
 
@@ -312,7 +419,7 @@ def main(argv=None) -> int:
     cli.add_argument('--uninstall', action='store_true', help='移除协议管理的 hook 项')
     cli.add_argument('--status', action='store_true', help='查看安装状态')
     cli.add_argument('--check', action='store_true', help='检查当前 scripts_dir 是否已安装，未安装退出码 1')
-    cli.add_argument('--settings', type=Path, help='自定义 settings.json 路径（默认 ~/.codebuddy/settings.json）')
+    cli.add_argument('--settings', type=Path, help='自定义 settings.json 路径（默认同时处理 ~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json）')
     cli.add_argument('--scripts-dir', type=Path, help='hooks.py 所在目录（默认本脚本目录）')
     cli.add_argument('--dry-run', action='store_true', help='只计算结果，不落盘、不备份')
     cli.add_argument('--self-test', action='store_true', help='运行安装器自检')

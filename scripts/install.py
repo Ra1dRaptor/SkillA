@@ -498,7 +498,7 @@ def main():
     ap.add_argument("--clean",action="store_true")
     ap.add_argument("--allow-downgrade",action="store_true")
     ap.add_argument("--self-test",action="store_true")
-    ap.add_argument("--install-hooks", action="store_true", help="合并安装 WorkBuddy 用户级 ~/.codebuddy/settings.json 的 Stop/PreToolUse 交棒门禁（仅管理 --erp-hook 项，自动备份）")
+    ap.add_argument("--install-hooks", action="store_true", help="合并安装 WorkBuddy 用户级 ~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json 的 Stop/PreToolUse 交棒门禁（仅管理 --erp-hook 项，自动备份）")
     ap.add_argument("--backup",type=Path,help="已生成的外置备份目录")
     ap.add_argument("--restore-to",type=Path,help="只还原到新的空白目标，供核验")
     a=ap.parse_args()

@@ -689,25 +689,61 @@ def generic_handoff_check(root, event):
         return None
     if 'relay.py' in text and all(f in text for f in _HANDOFF_FIELDS) and 'claim' in text:
         return None
-    if len(text) <= 120 or not _GENERIC_HANDOFF_RE.search(text):
+    # Strip fenced code blocks and quoted spans first so meta-discussions or quotes such as
+    # `把“请把下面的内容复制给审核端”后面的内容…` are never mistaken for an unquoted request.
+    probe = _strip_quoted_spans(text)
+    if len(text) <= 120 or not _has_unnegated_handoff(probe, _GENERIC_HANDOFF_RE, _re):
         return None
     for body in _GENERIC_BLOCK_RE.findall(text):
         if len(body.strip()) >= 300 and _re.search(r'判据|目标|任务|验收|task|criterion', body, _re.I):
             return None
-    text_sha = state.sha(text.encode('utf-8'))
-    folder = Path(root) / '.protocol-state'
-    folder.mkdir(parents=True, exist_ok=True)
+    session_part = str(event.get('session_id') or '')
+    text_sha = state.sha((session_part + '\n' + text).encode('utf-8'))
+    folder = _generic_handoff_state_dir()
     path = folder / ('generic-handoff-' + text_sha[:16] + '.json')
-    if path.is_file():
-        return {"continue": True, "systemMessage":
-                "上次已提示补齐交接提示词；请勿重复同一段文本，请补齐共享锚点、冻结判据和完整代码块后附上。"}
-    state.atomic_file(path, state.canonical({'at': state.stamp(), 'text_sha256': text_sha,
-                                             'session_id': event.get('session_id')}))
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            return {"continue": True, "systemMessage":
+                    "上次已提示补齐交接提示词；请勿重复同一段文本，请补齐共享锚点、冻结判据和完整代码块后附上。"}
+        state.atomic_file(path, state.canonical({'at': state.stamp(), 'text_sha256': text_sha,
+                                                 'session_id': event.get('session_id')}))
+    except OSError:
+        # State store unavailable: still block once rather than crashing the host hook.
+        pass
     msg = ("终答要求用户转交内容给另一个 agent/审核端，但未提供完整可一键复制的交接提示词代码块。"
            "请补齐：1) 共享锚点（票据或归档目录/项目/任务）；2) 冻结判据与准出标准；"
            "3) 已完成事项与证据文件路径；4) 放在 ``` 代码块中的完整提示词（不少于 300 字符，"
            "含任务目标与验收判据），再结束本轮。")
     return {"continue": False, "reason": msg, "stopReason": msg}
+
+
+def _generic_handoff_state_dir():
+    import os as _os
+    custom = _os.environ.get('ERP_HOOK_STATE_DIR')
+    if isinstance(custom, str) and custom.strip():
+        return Path(custom).resolve() / 'generic-handoff'
+    return Path.home() / '.workbuddy' / 'protocol-state' / 'generic-handoff'
+
+
+def _strip_quoted_spans(text: str) -> str:
+    import re as _re
+    s = _re.sub(r'```[\s\S]*?```', ' ', text)
+    s = _re.sub(r'`[^`]*`', ' ', s)
+    for pat in (r'“[^”]*”', r'‘[^’]*’', r'「[^」]*」', r'『[^』]*』', r'"[^"\n]*"', r"'[^'\n]*'"):
+        s = _re.sub(pat, ' ', s)
+    return s
+
+
+def _has_unnegated_handoff(probe: str, pattern, _re) -> bool:
+    negations = ('不要', '别', '勿', '禁止', '无需', '不用', '避免', '不可', '不得', '不准', '切忌')
+    for m in pattern.finditer(probe):
+        clause = _re.split(r'[，。；：！？,.\;:!\?]', probe[:m.start()])[-1]
+        tail = clause[-12:]
+        if any(neg in tail for neg in negations):
+            continue
+        return True
+    return False
 
 
 def stop_handoff_precheck(root, event):

@@ -1012,7 +1012,7 @@
       "id": "Rule-55",
       "legacy_line": "Rule-55（v4.1.0-rc.2 新增）：审核准出判据 pass_test 与交棒提示词交付多层硬门",
       "purpose": "审核端退回只说「不符合预期」不给下次送审准出标准导致多轮来回；交棒端漏贴给下一端的完整提示词",
-      "action": "review 非 pass 项强制 pass_test（verify_by/positive/negative 各≥10字非套话、正反例不同）与具体 expected；有阻断强制 scope_freeze_ack=true 与 resubmit_conditions 写入 REPAIR_CONTRACT.md「下次送审准入标准」；复审新阻断须附 escape_note；语义类修复不得复用冻结失败证据。非合同跨端 publish --to 强制 handoff_check。OFFERED 返回 handoff_delivery.prompt（与 handoff_block 一致并内嵌角色化指令）；hook_install.py 合并安装 ~/.codebuddy/settings.json 用户级 Stop hook（从 transcript_path JSONL 取 assistant 文本、无 TASK_FLOW 也拦截、stop_hook_active 防死循环、generic 口头转交无代码块拦截），并提供 task_guard.py --check-handoff-reply 自检",
+      "action": "review 非 pass 项强制 pass_test（verify_by/positive/negative 各≥10字非套话、正反例不同）与具体 expected；有阻断强制 scope_freeze_ack=true 与 resubmit_conditions；复审新阻断须附 escape_note；语义修复不得复用原失败证据。非合同跨端 publish --to 强制 handoff_check。OFFERED 返回 handoff_delivery.prompt；hook_install.py 默认合并 ~/.workbuddy/settings.json（WorkBuddy 桌面版用户配置）与 ~/.codebuddy/settings.json（CLI），仅管理 --erp-hook 项并哈希备份；generic 口头转交拦截忽略引号引用与否定句，防重回执写 ~/.workbuddy/protocol-state/",
       "oracle": "scripts/test_r34_gates.py 与 scripts/test_r34_handoff_hooks.py --self-test 及 hook_install.py --self-test 全过；既有 test_round4 / test_r31_hooks / test_r33_entry 全绿",
       "verification": "运行 test_r34_gates.py、test_r34_handoff_hooks.py、hook_install.py --self-test；machine 核判据字段/提示词完整性/transcript 解析/退出码2，审核标准本身是否合理由 human 判断，宿主是否执行 Stop hook 由 host 实测",
       "mode": "machine",
@@ -1020,7 +1020,7 @@
       "machine_gate": "test_r34_gates.py（review 准出/语义证据/handoff_check）+ test_r34_handoff_hooks.py（Stop/transcript/安装器）",
       "applies_when": "独立审核 review 退回或复审、非合同跨端 publish --to、人工交棒给出最终回复、WorkBuddy 用户级 hook 安装",
       "stage": "审核与交接",
-      "evidence": "review.repair_contract.resubmit_conditions、REPAIR_CONTRACT.md、handoff_delivery.prompt、handoff-receipts/*.json、~/.codebuddy/settings.json 合并回执",
+      "evidence": "review.repair_contract.resubmit_conditions、REPAIR_CONTRACT.md、handoff_delivery.prompt、handoff-receipts/*.json、~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json 合并回执、test_r34_handoff_hooks.py",
       "positive": "审核给出含命令入口与量化正例反例的 pass_test 与 resubmit_conditions，退回提示词含完整 claim 与判据；安装用户级 hook 后漏贴提示词在 Stop 被退出码 2 拦回并给出可原样粘贴的 block",
       "negative": "pass_test 写「符合预期」；positive==negative；scope_freeze_ack=false 却退回；漏贴提示词只写「已移交审核端」；口头让转交但无 ≥300 字判据代码块；通用交棒无 handoff_check",
       "field_cards": [

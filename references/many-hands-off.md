@@ -83,4 +83,6 @@
 ### 交棒提示词：从「规则提醒」升级为多层拦截
 - `publish`（OFFERED）与退回返回 JSON 均带 `handoff_delivery.prompt`（与 `prompt`、工作台 `handoff_block` 完全一致），并按接收角色内嵌 `thinking_router`、自审/准出判据命令说明。
 - 人工接力最终回复末尾必须原样附该 prompt 完整代码块；发送前可运行 `python scripts/task_guard.py --root <工作区> --check-handoff-reply <终答草稿.txt>`（`delivered=true` 退出码 0，否则 1）。
-- WorkBuddy 用户级 Stop 门禁：运行 `python scripts/hook_install.py --install` 合并进 `~/.codebuddy/settings.json`（只管理含 `--erp-hook` 的项、自动按内容哈希备份、可 `--uninstall` 还原）。Stop 事件从 `transcript_path`（JSONL）提取最后一条 assistant 正文（不再依赖宿主不提供的 `last_assistant_message`），没有 `TASK_FLOW.json` 的普通任务窗与无 `workbench.json` 的工作区也能拦截漏贴提示词与「口头让转交但不给代码块」；同一文本在 `stop_hook_active` 续跑链中不无限重拦。Codex/DSH 等无该 hook 的端由 `relay.py` 返回的 `handoff_delivery` 与协议正文约束。
+- WorkBuddy 用户级 Stop 门禁：运行 `python scripts/hook_install.py --install` 默认同时合并进 `~/.workbuddy/settings.json`（WorkBuddy 桌面版 5.x 实际读取的用户级配置）与 `~/.codebuddy/settings.json`（CodeBuddy CLI），也可 `--settings <路径>` 指定单一文件（只管理含 `--erp-hook` 的项、自动按内容哈希备份、可 `--uninstall` 还原）。Stop 事件从 `transcript_path`（JSONL）提取最后一条 assistant 正文（不再依赖宿主不提供的 `last_assistant_message`），没有 `TASK_FLOW.json` 的普通任务窗与无 `workbench.json` 的工作区也能拦截漏贴提示词与「口头让转交但不给代码块」；同一文本在 `stop_hook_active` 续跑链中不无限重拦。Codex/DSH 等无该 hook 的端由 `relay.py` 返回的 `handoff_delivery` 与协议正文约束。
+
+补充（v4.1.0-rc.3）：无质量票据的纯文本「口头让转交但不给代码块」拦截，会先剔除围栏代码块与引号内引用段（如 `“…复制给…”`），并跳过同分句内带「不要/禁止/避免/无需」等否定前缀的匹配，避免讨论措辞规范时误伤；防重复回执写到 `~/.workbuddy/protocol-state/generic-handoff/`（可用 `ERP_HOOK_STATE_DIR` 覆盖），不再往当前工作目录新建 `.protocol-state`。

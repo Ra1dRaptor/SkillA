@@ -1,4 +1,9 @@
 # 变更记录
+## v4.1.0-rc.3（本地自检候选 · WorkBuddy 用户级 Hook 路径与防误伤修正）
+
+- **修正用户级 Hook 默认写入路径**：WorkBuddy 桌面版 5.x 主进程将 `CODEBUDDY_CONFIG_DIR` 设为 `~/.workbuddy`，引擎按 `getHomeDir()/settings.json` 读取用户配置；原默认只写 `~/.codebuddy/settings.json` 导致桌面版不触发钩子。`hook_install.py` 默认改为同时合并 `~/.workbuddy/settings.json` 与 `~/.codebuddy/settings.json`（`default_settings_path()` 返回 `~/.workbuddy/settings.json`），显式传 `settings_path` 时行为不变；卸载后若无剩余 hook 则移除空 `hooks` 键以还原原文件结构。
+- **generic 口头转交拦截防误伤与目录卫生**：匹配前先剔除围栏代码块与引号引用段，跳过同分句内含否定词（不要/禁止/避免等）的匹配；防重复拦截回执统一写到 `~/.workbuddy/protocol-state/generic-handoff/`（按会话+文本哈希、支持 `ERP_HOOK_STATE_DIR` 覆盖），不再在用户工作目录创建 `.protocol-state`。
+- **测试**：`test_r34_handoff_hooks.py` 扩充至 29 项（含本次用户实测漏拦原文阴性对照、否定句、混排真实转交、无目录污染与双默认路径断言）；`hook_install.py --self-test` 新增默认双目录安装/幂等/卸载还原用例。
 
 ## v4.1.0-rc.2（公共测试候选 · 协作防来回、自审实证与专业思维按需硬门）
 
