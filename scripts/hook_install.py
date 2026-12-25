@@ -2,18 +2,28 @@
 # -*- coding: utf-8 -*-
 """Safely merge or remove protocol global hooks in WorkBuddy / CodeBuddy user settings files.
 
-Only hook entries whose command contains both ``--erp-hook`` and ``hooks.py`` are managed by
-this installer. All other hooks, matchers, events and top-level settings are left untouched.
-Pure standard library. When ``settings_path`` is omitted, targets WorkBuddy desktop's user
-settings (~/.workbuddy/settings.json) and CodeBuddy CLI's (~/.codebuddy/settings.json);
-passing an explicit ``settings_path`` touches only that file.
+Managed entries are identified by command argv shape (python executable + hooks.py script
++ explicit ``--hook`` and ``--erp-hook`` flags), never by loose substring mention. All other
+hooks, matchers, events (including user ``[]`` empty events) and top-level settings are kept.
+When ``settings_path`` is omitted, targets WorkBuddy desktop's user settings
+(~/.workbuddy/settings.json) and CodeBuddy CLI's (~/.codebuddy/settings.json); passing an
+explicit ``settings_path`` touches only that file.
+
+Multi-target transactions plan both files fully in memory first (JSON, shapes, merge result),
+then write settings, backups and small state sidecars with rollback on any failure. If a file
+was not edited by the user after install, uninstall restores the exact original bytes (BOM,
+line endings, key order, original ``hooks`` null/absent/empty shape); if the user edited the
+settings afterwards, uninstall only reverses the managed ERP entries and preserves user edits.
+Pure standard library.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -22,6 +32,7 @@ from pathlib import Path
 
 PRETOOL_MATCHER = '^(Write|Edit|MultiEdit|NotebookEdit|NotebookWrite|Task|Agent|write_to_file|replace_in_file|task)$'
 EVENTS = ('Stop', 'PreToolUse')
+_PYTHON_EXE_RE = re.compile(r'^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$', re.IGNORECASE)
 
 
 def default_settings_path() -> Path:
@@ -46,9 +57,61 @@ def _hook_command(scripts_dir: Path) -> str:
     return subprocess.list2cmdline(cmd) if os.name == 'nt' else shlex.join(cmd)
 
 
+def _split_command(command: str) -> list[str]:
+    if not isinstance(command, str) or not command.strip():
+        return []
+    try:
+        raw_tokens = shlex.split(command, posix=False)
+    except ValueError:
+        return []
+    tokens = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok.startswith('"') and tok.endswith('"'):
+            tok = tok[1:-1]
+        tokens.append(tok)
+    return tokens
+
+
+def _command_script_info(command: str):
+    """Return (script_index, script_token, tail_flags) for a python hooks.py invocation, else None."""
+    tokens = _split_command(command)
+    if not tokens:
+        return None
+    exe_name = tokens[0].replace('\\', '/').rsplit('/', 1)[-1]
+    if not _PYTHON_EXE_RE.match(exe_name):
+        return None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ('-X', '-W'):
+            i += 2
+            continue
+        if tok.startswith('-'):
+            i += 1
+            continue
+        script_name = tok.replace('\\', '/').rsplit('/', 1)[-1]
+        if script_name.lower() != 'hooks.py':
+            return None
+        tail = tokens[i + 1:]
+        return i, tok, tail
+    return None
+
+
 def _is_ours(hook) -> bool:
-    return (isinstance(hook, dict) and isinstance(hook.get('command'), str)
-            and '--erp-hook' in hook['command'] and 'hooks.py' in hook['command'])
+    if not isinstance(hook, dict) or not isinstance(hook.get('command'), str):
+        return False
+    info = _command_script_info(hook['command'])
+    if info is None:
+        return False
+    _idx, _script, tail = info
+    return '--erp-hook' in tail and '--hook' in tail
+
+
+def _script_path_from_command(command: str) -> Path | None:
+    info = _command_script_info(command)
+    if info is None:
+        return None
+    return Path(info[1])
 
 
 def _target_groups(scripts_dir: Path) -> dict:
@@ -62,6 +125,7 @@ def _target_groups(scripts_dir: Path) -> dict:
 
 def _load(path: Path):
     """Return (data_or_None, raw_bytes_or_None). Raise ValueError on invalid existing file."""
+    path = Path(path)
     if not path.exists():
         return None, None
     raw = path.read_bytes()
@@ -77,7 +141,9 @@ def _load(path: Path):
     return data, raw
 
 
-def _write_atomic(path: Path, raw: bytes) -> None:
+def _atomic_replace(path: Path, raw: bytes) -> None:
+    """Low-level atomic byte replacement; also used by rollback (not patched via _write_atomic)."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix='.settings-', suffix='.tmp')
     tmp = Path(tmp_name)
@@ -95,6 +161,10 @@ def _write_atomic(path: Path, raw: bytes) -> None:
                 pass
 
 
+def _write_atomic(path: Path, raw: bytes) -> None:
+    _atomic_replace(Path(path), raw)
+
+
 def _backup(path: Path, raw: bytes) -> Path:
     digest = hashlib.sha256(raw).hexdigest()[:16]
     backup = path.parent / f'settings-backup-{digest}.json'
@@ -103,8 +173,52 @@ def _backup(path: Path, raw: bytes) -> Path:
     return backup
 
 
-def _strip_ours(hooks: dict, drop_empty_events: bool) -> dict:
-    import copy
+def _sha256_hex(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _sidecar_path(path: Path) -> Path:
+    path = Path(path)
+    return path.parent / f'.erp-hook-state-{path.stem}.json'
+
+
+def _load_sidecar(sidecar: Path):
+    sidecar = Path(sidecar)
+    if not sidecar.is_file():
+        return None, None
+    raw = sidecar.read_bytes()
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeDecodeError, ValueError):
+        return None, raw
+    return (data if isinstance(data, dict) else None), raw
+
+
+def _hooks_shape(data: dict) -> str:
+    if 'hooks' not in data:
+        return 'absent'
+    if data['hooks'] is None:
+        return 'null'
+    if isinstance(data['hooks'], dict) and not data['hooks']:
+        return 'empty_dict'
+    return 'object'
+
+
+def _format_json(data: dict, reference_raw: bytes | None) -> bytes:
+    bom = bool(reference_raw and reference_raw.startswith(b'\xef\xbb\xbf'))
+    newline = '\r\n' if (reference_raw and b'\r\n' in reference_raw) else '\n'
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if newline != '\n':
+        text = text.replace('\n', newline)
+    out = text.encode('utf-8')
+    return (b'\xef\xbb\xbf' + out) if bom else out
+
+
+def _strip_ours(hooks: dict, drop_empty_events: bool = False) -> dict:
+    if hooks is None:
+        return {}
+    if not isinstance(hooks, dict):
+        raise ValueError('hooks 必须是对象，拒绝修改')
     result = copy.deepcopy(hooks)
     for name in list(result.keys()):
         groups = result[name]
@@ -121,55 +235,321 @@ def _strip_ours(hooks: dict, drop_empty_events: bool) -> dict:
                 continue
             had_ours = any(_is_ours(h) for h in items)
             filtered = [h for h in items if not _is_ours(h)]
+            # Only drop a group that became empty solely because our managed hooks were removed.
+            # Pre-existing empty groups and empty user events are never removed unless asked.
             if filtered or not had_ours:
                 g = dict(group)
                 if 'hooks' in g or filtered:
                     g['hooks'] = filtered
                 kept_groups.append(g)
-        if kept_groups or not drop_empty_events:
-            result[name] = kept_groups
-        else:
+        if drop_empty_events and not kept_groups:
             result.pop(name, None)
+        else:
+            result[name] = kept_groups
     return result
 
 
 def _preflight_paths(paths: list[Path]) -> None:
-    """Validate every target settings file before writing any of them (avoid partial installs)."""
+    """Validate every target settings file and event-array shape before any disk writes."""
     for p in paths:
-        _load(p)
+        data, _ = _load(Path(p))
+        if data is not None:
+            _strip_ours(data.get('hooks') or {}, drop_empty_events=False)
+
+
+def _empty_plan(path: Path, state: str) -> dict:
+    return {
+        'path': Path(path), 'preflight_raw': None, 'sidecar_old_raw': None,
+        'settings_write': False, 'settings_payload': None,
+        'backup_path': None, 'backup_payload': None,
+        'sidecar_path': _sidecar_path(path), 'sidecar_write': False, 'sidecar_payload': None,
+        'sidecar_delete': False,
+        'result': {'state': state, 'changed': False, 'path': str(path),
+                   'events': [], 'backup': None},
+    }
+
+
+def _plan_install(path: Path, scripts_dir=None, dry_run=False) -> dict:
+    path = Path(path)
+    sdir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
+    data, raw = _load(path)
+    base = copy.deepcopy(data) if data is not None else {}
+    hooks = _strip_ours(base.get('hooks') or {}, drop_empty_events=False)
+    targets = _target_groups(sdir)
+    for name in EVENTS:
+        groups = hooks.get(name, [])
+        if not isinstance(groups, list):
+            raise ValueError(f'hooks.{name} 必须是数组，拒绝修改')
+        hooks[name] = [*groups, *targets[name]]
+    new_data = dict(base)
+    new_data['hooks'] = hooks
+    changed = new_data != data
+
+    sidecar_path = _sidecar_path(path)
+    sidecar_old, sidecar_old_raw = _load_sidecar(sidecar_path)
+    plan = {
+        'path': path, 'preflight_raw': raw, 'sidecar_old_raw': sidecar_old_raw,
+        'settings_write': False, 'settings_payload': None,
+        'backup_path': None, 'backup_payload': None,
+        'sidecar_path': sidecar_path, 'sidecar_write': False, 'sidecar_payload': None,
+        'sidecar_delete': False,
+        'result': {'state': 'dry-run' if dry_run and changed else ('unchanged' if not changed else 'installed'),
+                   'changed': changed, 'path': str(path), 'events': list(EVENTS), 'backup': None},
+    }
+    if not changed:
+        return plan
+
+    payload = _format_json(new_data, raw)
+    result_backup = None
+    if not dry_run:
+        backup_path = None
+        if raw is not None:
+            backup_path = path.parent / f'settings-backup-{_sha256_hex(raw)[:16]}.json'
+            plan['backup_path'] = backup_path
+            plan['backup_payload'] = raw
+            result_backup = str(backup_path)
+
+        orig_backup_str = None
+        orig_shape = _hooks_shape(data or {})
+        # Carry over the pristine baseline only while this file is still the exact output of our
+        # previous install; otherwise treat the current content as the user's new baseline.
+        if (sidecar_old and raw is not None
+                and sidecar_old.get('last_written_sha256') == _sha256_hex(raw)):
+            orig_backup_str = (str(sidecar_old['original_backup'])
+                               if sidecar_old.get('original_backup') else None)
+            orig_shape = str(sidecar_old.get('original_hooks_shape') or orig_shape)
+
+        meta = {
+            'version': 1,
+            'original_backup': orig_backup_str or (str(backup_path) if backup_path else None),
+            'original_hooks_shape': orig_shape,
+            'last_written_sha256': _sha256_hex(payload),
+        }
+        plan['settings_write'] = True
+        plan['settings_payload'] = payload
+        plan['sidecar_write'] = True
+        plan['sidecar_payload'] = (json.dumps(meta, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    plan['result']['backup'] = result_backup
+    return plan
+
+
+def _plan_uninstall(path: Path, dry_run=False) -> dict:
+    path = Path(path)
+    if not path.exists():
+        return _empty_plan(path, 'absent')
+    data, raw = _load(path)
+    base = copy.deepcopy(data)
+    old_hooks_raw = base.get('hooks')
+    old_hooks = old_hooks_raw if isinstance(old_hooks_raw, dict) else {}
+    # Always validate all event shapes (e.g. Notification must be an array) before any writes.
+    stripped = _strip_ours(old_hooks, drop_empty_events=False)
+    had_ours = stripped != old_hooks
+
+    sidecar_path = _sidecar_path(path)
+    sidecar, sidecar_old_raw = _load_sidecar(sidecar_path)
+    plan = {
+        'path': path, 'preflight_raw': raw, 'sidecar_old_raw': sidecar_old_raw,
+        'settings_write': False, 'settings_payload': None,
+        'backup_path': None, 'backup_payload': None,
+        'sidecar_path': sidecar_path, 'sidecar_write': False, 'sidecar_payload': None,
+        'sidecar_delete': False,
+        'result': {'state': 'unchanged', 'changed': False, 'path': str(path), 'events': [],
+                   'backup': (sidecar or {}).get('original_backup') if isinstance(sidecar, dict) else None},
+    }
+    if not had_ours and sidecar is None:
+        return plan
+
+    target_raw = None
+    exact_restore = False
+    if sidecar and sidecar.get('last_written_sha256') == _sha256_hex(raw) and sidecar.get('original_backup'):
+        backup_file = Path(str(sidecar['original_backup']))
+        if backup_file.is_file():
+            cand = backup_file.read_bytes()
+            try:
+                parsed = json.loads(cand.decode('utf-8-sig'))
+                exact_restore = isinstance(parsed, dict)
+                if exact_restore:
+                    target_raw = cand
+            except (UnicodeDecodeError, ValueError):
+                exact_restore = False
+
+    if not exact_restore:
+        new_data = dict(base)
+        new_hooks = stripped
+        shape = sidecar.get('original_hooks_shape') if isinstance(sidecar, dict) else None
+        if new_hooks:
+            new_data['hooks'] = new_hooks
+        elif shape == 'null':
+            new_data['hooks'] = None
+        elif shape in ('empty_dict', 'object'):
+            new_data['hooks'] = new_hooks
+        else:
+            # Original had no 'hooks' key (or no sidecar metadata): omit empty hooks container.
+            new_data.pop('hooks', None)
+        target_raw = raw if new_data == data else _format_json(new_data, raw)
+
+    plan['settings_write'] = target_raw != raw
+    plan['settings_payload'] = target_raw
+    plan['sidecar_delete'] = True
+    plan['result']['state'] = 'dry-run' if dry_run else 'uninstalled'
+    plan['result']['changed'] = True
+    if dry_run:
+        plan['settings_write'] = False
+        plan['sidecar_delete'] = False
+        plan['result']['backup'] = None
+    return plan
+
+
+def _commit_plans(plans: list[dict]) -> None:
+    """Write settings -> backups -> sidecars atomically per file with full transaction rollback."""
+    active = [p for p in plans if (p['settings_write'] or p['backup_path'] is not None
+                                   or p['sidecar_write'] or p['sidecar_delete'])]
+    if not active:
+        return
+
+    touched = set()
+    for p in active:
+        if p['settings_write']:
+            touched.add(Path(p['path']))
+        if p['backup_path'] is not None and p['backup_payload'] is not None:
+            touched.add(Path(p['backup_path']))
+        if p['sidecar_write'] or p['sidecar_delete']:
+            touched.add(Path(p['sidecar_path']))
+    ordered = sorted(touched, key=lambda x: str(x))
+    saved = {tp: (tp.read_bytes() if tp.exists() else None) for tp in ordered}
+
+    # Optimistic concurrency guard: refuse to overwrite edits saved after preflight planning.
+    for p in active:
+        target = Path(p['path'])
+        cur = target.read_bytes() if target.exists() else None
+        if cur != p['preflight_raw']:
+            raise ValueError(f'settings.json 在预检后被外部修改，拒绝覆盖：{target}')
+        sc = Path(p['sidecar_path'])
+        cur_sc = sc.read_bytes() if sc.exists() else None
+        if cur_sc != p['sidecar_old_raw']:
+            raise ValueError(f'hook 安装状态文件在预检后被外部修改，拒绝覆盖：{sc}')
+
+    try:
+        # 1) settings first (patched _write_atomic failure on a later target lands here and rolls back)
+        for p in active:
+            if p['settings_write']:
+                _write_atomic(Path(p['path']), p['settings_payload'])
+        # 2) immutable content-hash backups (create only; never overwrite different existing bytes)
+        for p in active:
+            bp = p['backup_path']
+            if bp is not None and p['backup_payload'] is not None:
+                bp = Path(bp)
+                if not bp.exists():
+                    _write_atomic(bp, p['backup_payload'])
+                elif bp.read_bytes() != p['backup_payload']:
+                    raise ValueError(f'备份文件内容与哈希不一致：{bp}')
+        # 3) state sidecars (create/update or delete on uninstall)
+        for p in active:
+            sc = Path(p['sidecar_path'])
+            if p['sidecar_delete']:
+                if sc.exists():
+                    sc.unlink()
+            elif p['sidecar_write'] and p['sidecar_payload'] is not None:
+                if not sc.exists() or sc.read_bytes() != p['sidecar_payload']:
+                    _write_atomic(sc, p['sidecar_payload'])
+    except Exception as exc:
+        rollback_errors = []
+        partial = []
+        for tp in reversed(ordered):
+            orig = saved[tp]
+            try:
+                cur = tp.read_bytes() if tp.exists() else None
+                if cur == orig:
+                    continue
+                if orig is None:
+                    if tp.exists():
+                        tp.unlink()
+                else:
+                    _atomic_replace(tp, orig)
+            except Exception as rb_exc:
+                rollback_errors.append(f'{tp}: {rb_exc}')
+        for tp in ordered:
+            orig = saved[tp]
+            cur = tp.read_bytes() if tp.exists() else None
+            if cur != orig:
+                partial.append(str(tp))
+        if rollback_errors or partial:
+            rec_dir = Path(tempfile.mkdtemp(prefix='erp-hook-recovery-'))
+            originals_dir = rec_dir / 'originals'
+            originals_dir.mkdir(parents=True, exist_ok=True)
+            original_records = []
+            for tp in ordered:
+                orig = saved[tp]
+                saved_copy = None
+                if orig is not None:
+                    dst = originals_dir / f'{hashlib.sha256(str(tp).encode("utf-8")).hexdigest()[:16]}-{tp.name}'
+                    dst.write_bytes(orig)
+                    saved_copy = str(dst)
+                original_records.append({'path': str(tp), 'existed_before': orig is not None,
+                                         'sha256_before': _sha256_hex(orig) if orig is not None else None,
+                                         'saved_original_copy': saved_copy})
+            rec_file = rec_dir / 'recovery.json'
+            rec_file.write_text(json.dumps({
+                'cause': f'{type(exc).__name__}: {exc}',
+                'partial_files': partial, 'rollback_errors': rollback_errors,
+                'originals': original_records,
+            }, ensure_ascii=False, indent=2), encoding='utf-8', newline='\n')
+            raise RuntimeError(
+                f'配置事务部分落盘且回滚未完全恢复；部分落盘文件清单={partial}；'
+                f'回滚错误={rollback_errors}；恢复记录路径={rec_file}'
+            ) from exc
+        raise
+
+
+def _install_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
+    plan = _plan_install(Path(path), scripts_dir, dry_run)
+    if not dry_run:
+        _commit_plans([plan])
+    return plan['result']
+
+
+def _uninstall_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
+    plan = _plan_uninstall(Path(path), dry_run)
+    if not dry_run:
+        _commit_plans([plan])
+    return plan['result']
 
 
 def install(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
     if settings_path is not None:
         return _install_one(Path(settings_path), scripts_dir, dry_run)
-    paths = default_settings_paths()
-    _preflight_paths(paths)
-    results = [_install_one(p, scripts_dir, dry_run) for p in paths]
-    return _aggregate(results, default_settings_path(), mode='install')
+    paths = [Path(p) for p in default_settings_paths()]
+    # Full in-memory plans for every target before any write (R1-02).
+    plans = [_plan_install(p, scripts_dir, dry_run) for p in paths]
+    if not dry_run:
+        _commit_plans(plans)
+    return _aggregate([p['result'] for p in plans], Path(default_settings_path()), mode='install')
 
 
 def uninstall(settings_path=None, scripts_dir=None, dry_run=False) -> dict:
     if settings_path is not None:
         return _uninstall_one(Path(settings_path), scripts_dir, dry_run)
-    paths = default_settings_paths()
-    _preflight_paths(paths)
-    results = [_uninstall_one(p, scripts_dir, dry_run) for p in paths]
-    return _aggregate(results, default_settings_path(), mode='uninstall')
+    paths = [Path(p) for p in default_settings_paths()]
+    plans = [_plan_uninstall(p, dry_run) for p in paths]
+    if not dry_run:
+        _commit_plans(plans)
+    return _aggregate([p['result'] for p in plans], Path(default_settings_path()), mode='uninstall')
 
 
-def status(settings_path=None, scripts_dir=None) -> dict:
+def status(settings_path=None, scripts_dir=None, require_script_exists=False) -> dict:
     if settings_path is not None:
-        return _status_one(Path(settings_path), scripts_dir)
-    results = [_status_one(p, scripts_dir) for p in default_settings_paths()]
+        return _status_one(Path(settings_path), scripts_dir, require_script_exists)
+    results = [_status_one(p, scripts_dir, require_script_exists) for p in default_settings_paths()]
     present = []
     for ev in EVENTS:
-        if all(ev in r.get('events', []) for r in results):
+        if results and all(ev in r.get('events', []) for r in results):
             present.append(ev)
     return {
         'installed': bool(results) and all(r['installed'] for r in results),
         'events': present,
         'path': results[0]['path'] if results else str(default_settings_path()),
         'paths': {r['path']: r for r in results},
+        'issues': [issue for r in results for issue in r.get('issues', [])],
     }
 
 
@@ -203,85 +583,59 @@ def _aggregate(results: list[dict], primary: Path, mode: str) -> dict:
     }
 
 
-def _install_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
-    sdir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
-    data, raw = _load(path)
-    import copy
-    base = copy.deepcopy(data) if data is not None else {}
-    hooks = _strip_ours(base.get('hooks') or {}, drop_empty_events=True)
-    targets = _target_groups(sdir)
-    for name in EVENTS:
-        groups = hooks.get(name, [])
-        hooks[name] = [*groups, *targets[name]]
-    new_data = dict(base)
-    new_data['hooks'] = hooks
-    changed = new_data != data
-    state = 'unchanged' if not changed else ('dry-run' if dry_run else 'installed')
-    backup_path = None
-    if changed and not dry_run:
-        if raw is not None:
-            backup_path = str(_backup(path, raw))
-        payload = (json.dumps(new_data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-        _write_atomic(path, payload)
-    return {'state': state, 'changed': changed, 'path': str(path),
-            'events': list(EVENTS), 'backup': backup_path}
-
-
-def _uninstall_one(path: Path, scripts_dir=None, dry_run=False) -> dict:
-    if not path.exists():
-        return {'state': 'absent', 'changed': False, 'path': str(path), 'events': []}
-    data, raw = _load(path)
-    import copy
-    base = copy.deepcopy(data) if data is not None else {}
-    old_hooks = base.get('hooks') or {}
-    had_ours = any(_is_ours(h) for g in old_hooks.values() if isinstance(g, list)
-                   for grp in g if isinstance(grp, dict)
-                   for h in (grp.get('hooks') or []) if isinstance(grp.get('hooks'), list))
-    new_hooks = _strip_ours(old_hooks, drop_empty_events=True)
-    new_data = dict(base)
-    if new_hooks:
-        new_data['hooks'] = new_hooks
-    else:
-        new_data.pop('hooks', None)
-    changed = new_data != data
-    backup_path = None
-    state = 'unchanged'
-    if had_ours and changed:
-        if dry_run:
-            state = 'dry-run'
-        else:
-            if raw is not None:
-                backup_path = str(_backup(path, raw))
-            payload = (json.dumps(new_data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-            _write_atomic(path, payload)
-            state = 'uninstalled'
-    return {'state': state, 'changed': changed, 'path': str(path), 'backup': backup_path}
-
-
-def _status_one(path: Path, scripts_dir=None) -> dict:
-    sdir = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
+def _status_one(path: Path, scripts_dir=None, require_script_exists=False) -> dict:
+    path = Path(path)
+    sdir = Path(scripts_dir).resolve() if scripts_dir is not None else Path(__file__).resolve().parent
     present = []
-    exact = True
+    issues = []
+    data = None
     try:
         data, _ = _load(path)
-    except ValueError:
+    except (ValueError, OSError):
         data = None
     if data is None:
-        exact = False
-    hooks = (data or {}).get('hooks') or {}
+        issues.append('settings 文件缺失或格式非法')
+    hooks = (data or {}).get('hooks')
+    if hooks is None:
+        hooks = {}
+    elif not isinstance(hooks, dict):
+        issues.append('hooks 字段不是对象')
+        hooks = {}
     targets = _target_groups(sdir)
+    expected = _hook_command(sdir)
+
     for name in EVENTS:
-        groups = hooks.get(name) if isinstance(hooks, dict) else None
-        cmds = [h.get('command') for g in (groups if isinstance(groups, list) else [])
-                if isinstance(g, dict) and isinstance(g.get('hooks'), list)
-                for h in g['hooks'] if _is_ours(h)]
-        if cmds:
+        groups = hooks.get(name)
+        if not isinstance(groups, list):
+            issues.append(f'{name}: 事件缺失或不是数组')
+            continue
+        managed = [(grp, h) for grp in groups if isinstance(grp, dict)
+                   for h in (grp.get('hooks') if isinstance(grp.get('hooks'), list) else [])
+                   if _is_ours(h)]
+        if managed:
             present.append(name)
-        expected = targets[name][0]['hooks'][0]['command']
-        if expected not in cmds:
-            exact = False
-    return {'installed': bool(exact and len(present) == len(EVENTS)),
-            'events': present, 'path': str(path)}
+        if len(managed) == 0:
+            issues.append(f'{name}: 缺少受管 hook 项')
+            continue
+        if len(managed) != 1:
+            issues.append(f'{name}: 受管 hook 项数量为 {len(managed)}（应为唯一 1 项）')
+        for grp, item in managed:
+            if item.get('command') != expected:
+                issues.append(f'{name}: 受管命令未指向期望的持久脚本 {targets[name][0]["hooks"][0]["command"]}')
+            if item.get('type', 'command') != 'command':
+                issues.append(f'{name}: 受管 hook type 不是 command')
+            if name == 'PreToolUse' and grp.get('matcher') != PRETOOL_MATCHER:
+                issues.append(f'{name}: PreToolUse matcher 应为 {PRETOOL_MATCHER}，实际为 {grp.get("matcher")!r}')
+            if require_script_exists:
+                cmd_script = _script_path_from_command(item.get('command'))
+                if cmd_script is None or not cmd_script.is_file():
+                    issues.append(f'{name}: 受管命令指向的 hooks.py 脚本不存在（{cmd_script}）')
+
+    if require_script_exists and not (sdir / 'hooks.py').is_file():
+        issues.append(f'目标 scripts_dir 下 hooks.py 不存在：{sdir / "hooks.py"}')
+
+    return {'installed': bool(not issues and len(present) == len(EVENTS)),
+            'events': present, 'path': str(path), 'issues': issues}
 
 
 def _self_test() -> int:
@@ -292,20 +646,23 @@ def _self_test() -> int:
         scripts_b = base / 'scripts-b'
         scripts_a.mkdir()
         scripts_b.mkdir()
+        (scripts_a / 'hooks.py').write_text('# a\n', encoding='utf-8', newline='\n')
+        (scripts_b / 'hooks.py').write_text('# b\n', encoding='utf-8', newline='\n')
 
         # 1. fresh install into non-existent directory
         r1 = install(settings, scripts_a)
         assert r1['state'] == 'installed' and settings.is_file()
         first_bytes = settings.read_bytes()
-        st1 = status(settings, scripts_a)
+        st1 = status(settings, scripts_a, require_script_exists=True)
         assert st1['installed'] is True and st1['events'] == ['Stop', 'PreToolUse'], st1
         backups_after_first = sorted(p.name for p in settings.parent.glob('settings-backup-*.json'))
         assert backups_after_first == [], backups_after_first
 
-        # 2. idempotent repeat install
+        # 2. idempotent repeat install (byte and directory inventory identical)
+        inv1 = {p.name: p.read_bytes() for p in settings.parent.iterdir() if p.is_file()}
         r2 = install(settings, scripts_a)
-        assert r2['state'] == 'unchanged' and settings.read_bytes() == first_bytes
-        assert sorted(p.name for p in settings.parent.glob('settings-backup-*.json')) == []
+        inv2 = {p.name: p.read_bytes() for p in settings.parent.iterdir() if p.is_file()}
+        assert r2['state'] == 'unchanged' and settings.read_bytes() == first_bytes and inv1 == inv2
 
         # 3. preserve existing user hooks and custom keys; uninstall restores them
         user_cfg = {
@@ -330,6 +687,7 @@ def _self_test() -> int:
         # path change reinstall replaces old erp entries instead of accumulating
         scripts_c = base / 'scripts-c'
         scripts_c.mkdir()
+        (scripts_c / 'hooks.py').write_text('# c\n', encoding='utf-8', newline='\n')
         install(settings, scripts_c)
         after_move = json.loads(settings.read_text('utf-8'))
         erp_cmds = [h['command'] for g in after_move['hooks']['Stop'] for h in g['hooks'] if _is_ours(h)]
@@ -343,6 +701,43 @@ def _self_test() -> int:
         u2 = uninstall(settings, scripts_c)
         assert u2['state'] == 'unchanged' and settings.read_bytes() != b''
         assert not _is_ours({'command': 'x'}) and not _is_ours({})
+
+        # 3b. exact ownership: both words in prose/custom script names must never be treated as ours
+        for cmd in ('python custom.py --erp-hook', 'python hooks.py --my-settings',
+                    'echo Documentation mentions --erp-hook and hooks.py'):
+            assert not _is_ours({'type': 'command', 'command': cmd}), cmd
+        assert _is_ours({'command': _hook_command(scripts_a)})
+
+        # 3c. R1-03 shapes, BOM/CRLF byte fidelity, and user post-install edits preserved on uninstall
+        for label, cfg in (('no-hooks', {'a': 1}),
+                           ('empty-hooks', {'hooks': {}, 'a': 2}),
+                           ('null-hooks', {'hooks': None, 'a': 3}),
+                           ('empty-event', {'hooks': {'Notification': []}, 'a': 4})):
+            p = base / label / 'settings.json'
+            p.parent.mkdir(parents=True, exist_ok=True)
+            for raw in ((json.dumps(cfg, ensure_ascii=False, indent=2) + '\n').encode('utf-8'),
+                        b'\xef\xbb\xbf' + (json.dumps(cfg, ensure_ascii=False, separators=(',', ':')) + '\r\n').encode('utf-8')):
+                p.write_bytes(raw)
+                install(p, scripts_a)
+                uninstall(p)
+                assert p.read_bytes() == raw, label
+
+        edited = base / 'edited' / 'settings.json'
+        edited.parent.mkdir(parents=True, exist_ok=True)
+        edited.write_bytes(b'{"hooks":{"Notification":[]},"theme":"light"}\n')
+        install(edited, scripts_a)
+        edited_data = json.loads(edited.read_text('utf-8'))
+        edited_data['theme'] = 'solarized'
+        edited_data['hooks']['PostToolUse'] = []
+        edited_data['hooks']['Stop'][0]['hooks'].append({'type': 'command', 'command': 'echo hooks.py --erp-hook'})
+        edited.write_text(json.dumps(edited_data, ensure_ascii=False) + '\n', encoding='utf-8')
+        uninstall(edited)
+        after_edit_un = json.loads(edited.read_text('utf-8'))
+        assert after_edit_un['theme'] == 'solarized'
+        assert after_edit_un['hooks']['Notification'] == []
+        assert after_edit_un['hooks']['PostToolUse'] == []
+        assert any(h.get('command') == 'echo hooks.py --erp-hook' for g in after_edit_un['hooks']['Stop'] for h in g['hooks'])
+        assert not any(_is_ours(h) for g in after_edit_un['hooks']['Stop'] for h in g['hooks'])
 
         # 4. bad JSON and non-dict root must never be overwritten
         bad = base / 'bad' / 'settings.json'
@@ -367,7 +762,7 @@ def _self_test() -> int:
         # 5. dry_run never writes file or backups
         dry_target = base / 'dry' / 'settings.json'
         dr = install(dry_target, scripts_a, dry_run=True)
-        assert dr['state'] == 'dry-run'
+        assert dr['state'] == 'dry-run' and dr['backup'] is None
         assert not dry_target.exists()
         dry_target.parent.mkdir()
         dry_target.write_bytes(user_bytes)
@@ -392,7 +787,9 @@ def _self_test() -> int:
         wb_cfg.write_text(json.dumps({'sandbox': {'enabled': True}, 'enabledPlugins': {'a': True}}, ensure_ascii=False), encoding='utf-8')
         cb_cfg.write_text(json.dumps({'theme': 'dark'}, ensure_ascii=False), encoding='utf-8')
         orig_defaults = default_settings_paths
+        orig_primary = default_settings_path
         globals()['default_settings_paths'] = lambda: [wb_cfg, cb_cfg]
+        globals()['default_settings_path'] = lambda: wb_cfg
         try:
             dr_m = install(scripts_dir=scripts_a, dry_run=True)
             assert dr_m['state'] == 'dry-run' and dr_m['changed'] is True
@@ -400,7 +797,7 @@ def _self_test() -> int:
 
             r_m1 = install(scripts_dir=scripts_a)
             assert r_m1['state'] == 'installed' and len(r_m1['paths']) == 2, r_m1
-            st_m = status(scripts_dir=scripts_a)
+            st_m = status(scripts_dir=scripts_a, require_script_exists=True)
             assert st_m['installed'] is True and st_m['path'] == str(wb_cfg), st_m
             for cfg_p, must_have in ((wb_cfg, ('sandbox', 'enabledPlugins')), (cb_cfg, ('theme',))):
                 d = json.loads(cfg_p.read_text('utf-8'))
@@ -417,6 +814,49 @@ def _self_test() -> int:
             assert json.loads(wb_cfg.read_text('utf-8')) == {'sandbox': {'enabled': True}, 'enabledPlugins': {'a': True}}
             assert json.loads(cb_cfg.read_text('utf-8')) == {'theme': 'dark'}
 
+            # R1-02: event non-array on 2nd target blocks BOTH install and uninstall with zero inventory change
+            bad_evt_dir = base / 'dual-shape'
+            a2 = bad_evt_dir / 'desktop' / 'settings.json'
+            b2 = bad_evt_dir / 'cli' / 'settings.json'
+            a2.parent.mkdir(parents=True)
+            b2.parent.mkdir(parents=True)
+            a2.write_text('{"hooks":{"Stop":[]}}\n', encoding='utf-8', newline='\n')
+            b2.write_text('{"hooks":{"Notification":{}}}\n', encoding='utf-8', newline='\n')
+            for mode in ('install', 'uninstall'):
+                inv_before = {str(p.relative_to(bad_evt_dir)): p.read_bytes() for p in bad_evt_dir.rglob('*') if p.is_file()}
+                globals()['default_settings_paths'] = lambda: [a2, b2]
+                try:
+                    globals()[mode](scripts_dir=scripts_a)
+                    raise AssertionError('event non-array should raise ValueError')
+                except ValueError:
+                    pass
+                inv_after = {str(p.relative_to(bad_evt_dir)): p.read_bytes() for p in bad_evt_dir.rglob('*') if p.is_file()}
+                assert inv_before == inv_after, mode
+            globals()['default_settings_paths'] = lambda: [wb_cfg, cb_cfg]
+
+            # R1-02: second settings _write_atomic PermissionError rolls back first settings exactly
+            real_write = _write_atomic
+            orig_a = wb_cfg.read_bytes()
+            orig_b = cb_cfg.read_bytes()
+            inv_dir_before = {str(p.relative_to(base)): p.read_bytes() for p in base.rglob('*') if p.is_file()}
+
+            def fail_on_cb(path, payload):
+                if Path(path) == cb_cfg:
+                    raise PermissionError('simulated second write failure')
+                real_write(path, payload)
+
+            globals()['_write_atomic'] = fail_on_cb
+            try:
+                install(scripts_dir=scripts_a)
+                raise AssertionError('expected PermissionError')
+            except PermissionError:
+                pass
+            finally:
+                globals()['_write_atomic'] = real_write
+            inv_dir_after = {str(p.relative_to(base)): p.read_bytes() for p in base.rglob('*') if p.is_file()}
+            assert wb_cfg.read_bytes() == orig_a and cb_cfg.read_bytes() == orig_b
+            assert inv_dir_before == inv_dir_after
+
             # Preflight atomicity: one corrupted target must block ALL writes (no partial install/uninstall)
             cb_cfg.write_bytes(b'{"hooks": broken')
             wb_before_bad = wb_cfg.read_bytes()
@@ -428,13 +868,25 @@ def _self_test() -> int:
                 except ValueError:
                     pass
             assert wb_cfg.read_bytes() == wb_before_bad and cb_cfg.read_bytes() == cb_before_bad
-            # status() on corrupted target reports installed=False without raising
             st_bad = status(scripts_dir=scripts_a)
             assert st_bad['installed'] is False
+
+            # R1-01: status detects wrong matcher and duplicate managed item
+            cb_cfg.write_text('{"theme":"dark"}\n', encoding='utf-8', newline='\n')
+            install(wb_cfg, scripts_a)
+            d = json.loads(wb_cfg.read_text('utf-8'))
+            d['hooks']['PreToolUse'][0]['matcher'] = '^Read$'
+            wb_cfg.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')
+            assert status(wb_cfg, scripts_a)['installed'] is False
+            d['hooks']['PreToolUse'][0]['matcher'] = PRETOOL_MATCHER
+            d['hooks']['Stop'].append(copy.deepcopy(d['hooks']['Stop'][-1]))
+            wb_cfg.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')
+            assert status(wb_cfg, scripts_a)['installed'] is False
         finally:
             globals()['default_settings_paths'] = orig_defaults
+            globals()['default_settings_path'] = orig_primary
 
-    print('[PASS] hook_install 全新安装、幂等、自定义保留、路径替换、卸载还原、坏JSON保护、dry_run、双用户目录默认自检通过')
+    print('[PASS] hook_install 全新安装、幂等、自定义保留、路径替换、卸载逐字节还原、用户装后编辑保护、精确归属、双目标预检与写入回滚自检通过')
     return 0
 
 
@@ -443,9 +895,9 @@ def main(argv=None) -> int:
     cli.add_argument('--install', action='store_true', help='合并安装协议全局 hook')
     cli.add_argument('--uninstall', action='store_true', help='移除协议管理的 hook 项')
     cli.add_argument('--status', action='store_true', help='查看安装状态')
-    cli.add_argument('--check', action='store_true', help='检查当前 scripts_dir 是否已安装，未安装退出码 1')
+    cli.add_argument('--check', action='store_true', help='检查当前 scripts_dir 是否已安装且指向持久脚本，未安装退出码 1')
     cli.add_argument('--settings', type=Path, help='自定义 settings.json 路径（默认同时处理 ~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json）')
-    cli.add_argument('--scripts-dir', type=Path, help='hooks.py 所在目录（默认本脚本目录）')
+    cli.add_argument('--scripts-dir', type=Path, help='hooks.py 所在目录（默认本脚本目录；从解包源调用安装时请传持久技能目录 scripts）')
     cli.add_argument('--dry-run', action='store_true', help='只计算结果，不落盘、不备份')
     cli.add_argument('--self-test', action='store_true', help='运行安装器自检')
     args = cli.parse_args(argv)
@@ -459,13 +911,13 @@ def main(argv=None) -> int:
             print(json.dumps(uninstall(args.settings, args.scripts_dir, args.dry_run), ensure_ascii=False, indent=2))
             return 0
         if args.check:
-            st = status(args.settings, args.scripts_dir)
+            st = status(args.settings, args.scripts_dir, require_script_exists=True)
             print(json.dumps(st, ensure_ascii=False, indent=2))
             return 0 if st['installed'] else 1
         st = status(args.settings, args.scripts_dir)
         print(json.dumps(st, ensure_ascii=False, indent=2))
         return 0
-    except ValueError as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

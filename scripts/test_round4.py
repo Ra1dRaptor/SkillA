@@ -204,7 +204,7 @@ def case_manual_offer(base: Path):
     out = json.loads(proc.stdout)
     expect(out.get("continue") is False and ticket in out.get("reason", ""), f"漏指令终答未被拦截：{out}")
     # with the block present the Stop is allowed and receipt records delivery
-    with_block = {"last_assistant_message": "已完成。\n\n" + offer["prompt"]}
+    with_block = {"last_assistant_message": "已完成。\n\n```text\n" + offer["prompt"].rstrip() + "\n```\n"}
     out2 = json.loads(cli("task_guard.py", "--root", origin, "--hook", "--hook-host", "cli", stdin=json.dumps({**stop, **with_block})).stdout)
     expect(out2.get("continue") is True, f"带指令终答被误拦：{out2}")
 
@@ -231,7 +231,7 @@ def case_manual_offer(base: Path):
     _not_delivered(stale, "旧票据的提示词")
     # a complete prompt restores delivery
     proc3 = cli("task_guard.py", "--root", origin, "--hook", "--hook-host", "cli",
-                stdin=json.dumps({**stop, "last_assistant_message": "已完成。\n\n" + offer["prompt"]}))
+                stdin=json.dumps({**stop, "last_assistant_message": "已完成。\n\n```text\n" + offer["prompt"].rstrip() + "\n```\n"}))
     expect(json.loads(proc3.stdout).get("continue") is True, "完整提示词应放行")
     r3 = json.loads((base_path2 / "handoff-receipts" / (state.sha(ticket.encode()) + ".json")).read_text("utf-8"))
     expect(r3.get("delivered") is True, f"完整提示词应记 delivered：{r3}")

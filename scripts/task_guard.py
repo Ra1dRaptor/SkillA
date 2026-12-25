@@ -535,36 +535,41 @@ def handoff_block_required_fields(block):
     return [f for f in _HANDOFF_FIELDS if f in block]
 
 
+_FENCED_BLOCK_RE = None
+
+
+def _norm_handoff_block(value):
+    """Canonical comparison form: normalise CRLF/CR, drop blank edges and trailing spaces."""
+    value = value.replace('\r\n', '\n').replace('\r', '\n').strip()
+    return '\n'.join(line.rstrip() for line in value.split('\n'))
+
+
+def _fenced_bodies(text):
+    global _FENCED_BLOCK_RE
+    import re as _re
+    if _FENCED_BLOCK_RE is None:
+        _FENCED_BLOCK_RE = _re.compile(r'```[^\n`]*\n([\s\S]*?)```')
+    return _FENCED_BLOCK_RE.findall(text)
+
+
 def handoff_text_complete(text, block, ticket):
-    """True only when the final reply carries the COMPLETE handoff for THIS ticket:
-    every required CLI field (archive-root/project/task/agent/session/workspace/ticket) is
-    present in the reply, the reply carries the exact current ticket, the current project and
-    task names, and the relay entry command (claim/review/publish). A short phrase such as
-    'python relay.py --task x claim --ticket <t>' is NOT a delivery."""
-    if not isinstance(text, str) or not isinstance(block, str) or not block:
+    """R2-02: True ONLY when one fenced code block in the final reply equals the COMPLETE
+    handoff block generated for THIS ticket (only line-ending / trailing-space normalisation).
+
+    Plain unfenced prompt text, a bare claim shell command line, scattered flags, an older or
+    wrong ticket, partial excerpts, or an unrelated code block never count as delivery.
+    Used identically by Stop precheck, handoff_state and --check-handoff-reply."""
+    if not isinstance(text, str) or not isinstance(block, str) or not block.strip():
         return False
-    flat = ' '.join(text.split())
-    if not all(f in flat for f in _HANDOFF_FIELDS):
+    if not isinstance(ticket, str) or not ticket or ticket not in block:
         return False
-    if ticket not in text:
+    expected = _norm_handoff_block(block)
+    if not expected or ticket not in expected:
         return False
-    # project/task names appear verbatim only in the real command line
-    if '--project' not in text or '--task' not in text:
-        return False
-    if not ('relay.py' in text):
-        return False
-    if not any(k in text for k in ('claim', 'review', 'publish')):
-        return False
-    # the prompt's own values for each field (taken from the real current block) must match
-    # what the reply actually shows — a wrong project / agent / archive-root must be refused
-    for marker in ('--archive-root', '--project', '--task', '--agent', '--workspace', '--ticket'):
-        expected = _field_value(block, marker)
-        if not expected:
-            continue
-        got = _field_value(text, marker)
-        if got is not None and got != expected:
-            return False
-    return True
+    for body in _fenced_bodies(text):
+        if _norm_handoff_block(body) == expected:
+            return True
+    return False
 
 
 def _field_value(text, marker):
@@ -597,11 +602,56 @@ def _assistant_text_from_obj(obj):
     return None
 
 
-def extract_assistant_text(event):
-    """Best-effort extraction of the last assistant reply text for a Stop event.
+def _row_session_id(obj):
+    if not isinstance(obj, dict):
+        return None
+    for key in ('sessionId', 'session_id'):
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
-    WorkBuddy Stop payloads omit last_assistant_message, so fall back to reading the tail of
-    the JSONL transcript (up to 5000 lines from the end). Returns None when unavailable.
+
+def _user_content_text(obj):
+    content = obj.get('content')
+    if content is None and isinstance(obj.get('message'), dict):
+        content = obj['message'].get('content')
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return ' '.join(blk.get('text', '') for blk in content
+                        if isinstance(blk, dict) and isinstance(blk.get('text'), str)).strip()
+    return ''
+
+
+def _is_user_boundary_row(obj):
+    """A real user turn boundary (not hook-injected meta / Stop feedback reminders)."""
+    if not isinstance(obj, dict):
+        return False
+    nested = obj.get('message') if isinstance(obj.get('message'), dict) else {}
+    is_user = (obj.get('role') == 'user' or obj.get('type') == 'user'
+               or nested.get('role') == 'user')
+    if not is_user:
+        payload = obj.get('payload')
+        if isinstance(payload, dict):
+            return _is_user_boundary_row(payload)
+        return False
+    pdata = obj.get('providerData') if isinstance(obj.get('providerData'), dict) else {}
+    if obj.get('isMeta') is True or nested.get('isMeta') is True or pdata.get('isMeta') is True:
+        return False
+    if _user_content_text(obj).startswith('Stop hook feedback:'):
+        return False
+    return True
+
+
+def extract_assistant_text(event):
+    """Extract THIS turn's assistant reply text for a Stop event (R2-03).
+
+    1. Prefer host-supplied last_assistant_message / assistant_message.
+    2. Otherwise read JSONL transcript rows in order: only assistant messages AFTER the last
+       real user message belong to the current turn. If a user message is the latest turn
+       marker and no assistant text follows it, return None (never reuse previous turn's reply).
+       Transcripts with no user rows at all fall back to assistant messages in the file.
     """
     if not isinstance(event, dict):
         return None
@@ -620,8 +670,8 @@ def extract_assistant_text(event):
     except OSError:
         return None
     lines = raw.splitlines()[-5000:]
-    parsed_any = False
-    for line in reversed(lines):
+    objs = []
+    for line in lines:
         line = line.strip()
         if not line:
             continue
@@ -630,12 +680,24 @@ def extract_assistant_text(event):
         except ValueError:
             continue
         if isinstance(obj, dict):
-            parsed_any = True
-            text = _assistant_text_from_obj(obj)
-            if text:
-                return text
+            objs.append(obj)
+    sid = event.get('session_id')
+    if isinstance(sid, str) and sid.strip() and objs:
+        objs = [o for o in objs if _row_session_id(o) in (None, sid)]
+    if objs:
+        last_user_idx = -1
+        for idx, obj in enumerate(objs):
+            if _is_user_boundary_row(obj):
+                last_user_idx = idx
+        scope = objs[last_user_idx + 1:] if last_user_idx >= 0 else objs
+        parts = [t for t in (_assistant_text_from_obj(o) for o in scope) if t]
+        if parts:
+            return '\n'.join(parts)
+        # No assistant text in the current turn: never fall back to pre-boundary assistant text.
+        if last_user_idx >= 0:
+            return None
     # Plain-text transcript fallback (e.g. exported .txt or non-JSONL log).
-    if not parsed_any or path.suffix.lower() == '.txt':
+    if not objs or path.suffix.lower() == '.txt':
         import re as _re
         matches = list(_re.finditer(r'(?:^|\n)\s*(?:role\s*[:=]\s*["\']?assistant|assistant\s*[:：])\s*', raw, _re.I))
         if matches:
@@ -669,52 +731,112 @@ def _handoff_base_from_dir(folder):
 
 
 _GENERIC_HANDOFF_RE = None
-_GENERIC_BLOCK_RE = None
+_GENERIC_HANDOFF_PATTERNS = None
+
+
+def _generic_patterns():
+    global _GENERIC_HANDOFF_RE, _GENERIC_HANDOFF_PATTERNS
+    import re as _re
+    if _GENERIC_HANDOFF_PATTERNS is None:
+        _GENERIC_HANDOFF_RE = (
+            r'(?:复制给|转交给|转发给|粘贴给|发给|交给|递给|传送给|转交至|发送至)\s*'
+            r'(?:审核端|审核(?:智能体|代理)?|Codex|reviewer|review\s+agent|'
+            r'下一个(?:模型|agent|端|代理|智能体)|下一端)'
+        )
+        _GENERIC_HANDOFF_PATTERNS = [
+            _re.compile(_GENERIC_HANDOFF_RE, _re.I),
+            _re.compile(
+                r'(?:把|将)\s*(?!〔QUOTE〕)[^。；！？\n]{1,80}?'
+                r'(?:复制|转交|转发|粘贴|发送|交付)\s*(?:给|到|至)?\s*'
+                r'(?:审核端|Codex|reviewer|review\s+agent|审核员)', _re.I),
+            _re.compile(
+                r'\b(?:copy|forward|send|pass\s+on|hand\s+over|paste|deliver)\b'
+                r'[^\n。；！？]{0,80}?\bto\s+'
+                r'(?:the\s+)?(?:review\s+agent\s+)?'
+                r'(?:Codex|reviewer|review\s+agent|next\s+(?:agent|model|reviewer))\b', _re.I),
+        ]
+    return _GENERIC_HANDOFF_PATTERNS
+
+
+def _is_complete_generic_block(body):
+    """A generic code block counts as a real handoff prompt ONLY with:
+    >=300 chars, an affirmative criterion label, a concrete file/artifact filename anchor,
+    and an executable verification action (not a mere layout filler mentioning '任务')."""
+    import re as _re
+    if len(body.strip()) < 300:
+        return False
+    label_ok = False
+    for line in body.splitlines():
+        m = _re.search(r'验收判据|判据\s*[:：]|验收标准|验收条件|acceptance\s+criteria', line, _re.I)
+        if m and not _re.search(r'不包含|不含|没有|缺少', line[:m.start()]):
+            label_ok = True
+            break
+    if not label_ok:
+        return False
+    if not _re.search(r'[\w\-./\\]+\.(?:txt|md|json|py|csv|log|zip|html|ya?ml)\b', body, _re.I):
+        return False
+    return bool(_re.search(r'复算|核对|验证|运行测试|退出码|一致|相加|比对|核验|verify|recompute', body, _re.I))
 
 
 def generic_handoff_check(root, event):
-    """Lightweight guard for plain chats that ask the user to forward a handoff prompt.
+    """Guard for plain chats asking the user to forward a handoff prompt without a real block.
 
-    Only fires on explicit handoff phrasing (>120 chars) without a complete copyable code
-    block. Each distinct offending text is blocked at most once (anti-loop via receipt file).
+    R2-01: CN split verb-object, CN->audience separated verbs, English & mixed phrasing;
+    quotes (incl. multiline/nested/unclosed CJK) replaced by a placeholder token; clause-scoped
+    negation (any object length, turn reset at 但) while 特别/分别/识别 are not negation.
+    R2-04: at most 1 block per identical text and at most 3 blocks per session for generic
+    handoff; state write failure falls back to tempdir state, then stop_hook_active guard.
     """
-    import re as _re
-    global _GENERIC_HANDOFF_RE, _GENERIC_BLOCK_RE
-    if _GENERIC_HANDOFF_RE is None:
-        _GENERIC_HANDOFF_RE = _re.compile(
-            r'(复制给|转交给|请转交|转发给|发给审核|交给审核|给下一个(模型|agent|端)|粘贴给|交给下一端)', _re.I)
-        _GENERIC_BLOCK_RE = _re.compile(r'```[^\n`]*\n([\s\S]*?)```')
     text = extract_assistant_text(event)
     if not isinstance(text, str) or not text.strip():
         return None
     if 'relay.py' in text and all(f in text for f in _HANDOFF_FIELDS) and 'claim' in text:
         return None
-    # Strip fenced code blocks and quoted spans first so meta-discussions or quotes such as
-    # `把“请把下面的内容复制给审核端”后面的内容…` are never mistaken for an unquoted request.
     probe = _strip_quoted_spans(text)
+    import re as _re
     if len(text) <= 120 or not _has_unnegated_handoff(probe, _GENERIC_HANDOFF_RE, _re):
         return None
-    for body in _GENERIC_BLOCK_RE.findall(text):
-        if len(body.strip()) >= 300 and _re.search(r'判据|目标|任务|验收|task|criterion', body, _re.I):
-            return None
-    session_part = str(event.get('session_id') or '')
-    text_sha = state.sha((session_part + '\n' + text).encode('utf-8'))
-    folder = _generic_handoff_state_dir()
-    path = folder / ('generic-handoff-' + text_sha[:16] + '.json')
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        if path.is_file():
-            return {"continue": True, "systemMessage":
-                    "上次已提示补齐交接提示词；请勿重复同一段文本，请补齐共享锚点、冻结判据和完整代码块后附上。"}
-        state.atomic_file(path, state.canonical({'at': state.stamp(), 'text_sha256': text_sha,
-                                                 'session_id': event.get('session_id')}))
-    except OSError:
-        # State store unavailable: still block once rather than crashing the host hook.
-        pass
+    if any(_is_complete_generic_block(body) for body in _fenced_bodies(text)):
+        return None
+
+    session_part = str(event.get('session_id') or 'default-session')
+    text_sha = state.sha(text.encode('utf-8'))
     msg = ("终答要求用户转交内容给另一个 agent/审核端，但未提供完整可一键复制的交接提示词代码块。"
            "请补齐：1) 共享锚点（票据或归档目录/项目/任务）；2) 冻结判据与准出标准；"
            "3) 已完成事项与证据文件路径；4) 放在 ``` 代码块中的完整提示词（不少于 300 字符，"
-           "含任务目标与验收判据），再结束本轮。")
+           "含任务目标、验收判据标签、证据文件名与验证动作），再结束本轮。")
+    folder = _writable_state_dir('generic-handoff')
+    if folder is None:
+        if event.get('stop_hook_active'):
+            return {"continue": True, "systemMessage":
+                    "交接提示词提醒因状态目录不可写已提示过一次；请补齐完整交接代码块（本次防循环放行，不代表已交付）。"}
+        return {"continue": False, "reason": msg, "stopReason": msg}
+
+    path = folder / ('generic-handoff-session-' + state.sha(session_part.encode('utf-8'))[:20] + '.json')
+    try:
+        rec = state.read_json(path) if path.is_file() else {}
+        if not isinstance(rec, dict):
+            rec = {}
+    except (OSError, ValueError):
+        rec = {}
+    shas = list(rec.get('blocked_text_shas') or [])[-32:]
+    count = int(rec.get('session_blocks') or 0)
+    if text_sha in shas or count >= 3:
+        return {"continue": True, "systemMessage":
+                f"交棒提示词问题此前已提示（本会话累计提示 {count} 次）；本次防重入放行且不计为已交付，"
+                "请尽快在原处补齐带证据文件名与验收判据的完整交接代码块。"}
+    new_rec = {'at': state.stamp(), 'session_id': session_part,
+               'session_blocks': count + 1, 'blocked_text_shas': shas + [text_sha],
+               'last_text_sha256': text_sha}
+    saved = False
+    try:
+        state.atomic_file(path, state.canonical(new_rec))
+        saved = True
+    except OSError:
+        saved = False
+    if not saved and event.get('stop_hook_active'):
+        return {"continue": True, "systemMessage":
+                "交接提示词状态未能持久化；防循环放行本次重入，请补齐完整交接代码块（不代表已交付）。"}
     return {"continue": False, "reason": msg, "stopReason": msg}
 
 
@@ -723,30 +845,91 @@ def _generic_handoff_state_dir():
     custom = _os.environ.get('ERP_HOOK_STATE_DIR')
     if isinstance(custom, str) and custom.strip():
         return Path(custom).resolve() / 'generic-handoff'
-    return Path.home() / '.workbuddy' / 'protocol-state' / 'generic-handoff'
+    return Path(tempfile.gettempdir()) / 'erp-hook-generic-state'
+
+
+def _writable_state_dir(subdir_name='generic-handoff'):
+    """Return a verified writable hook-state folder; fall back to tempfile.gettempdir()."""
+    import os as _os
+    custom = _os.environ.get('ERP_HOOK_STATE_DIR')
+    if isinstance(custom, str) and custom.strip():
+        try:
+            primary = Path(custom).resolve() / subdir_name
+        except OSError:
+            primary = Path(tempfile.gettempdir()) / 'erp-hook-primary' / subdir_name
+    else:
+        primary = Path(tempfile.gettempdir()) / 'erp-hook-generic-state' / subdir_name
+    fallback = (Path(tempfile.gettempdir()) / 'erp-hook-fallback-state'
+                / state.sha(str(primary).encode('utf-8'))[:16] / subdir_name)
+    for cand in (primary, fallback):
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ('.probe-' + uuid.uuid4().hex)
+            state.atomic_file(probe, b'ok')
+            try:
+                probe.unlink()
+            except OSError:
+                pass
+            return cand
+        except OSError:
+            continue
+    return None
 
 
 def _strip_quoted_spans(text: str) -> str:
+    """Replace fenced code, backtick spans, and quoted spans with a 〔QUOTE〕 placeholder token.
+
+    Supports nested 「…『…』…」 and Chinese curly quotes, ASCII '...' / "..." across newlines,
+    and unclosed CJK openers (“ 「 『) stripped to end of text. Keeping 〔QUOTE〕 preserves syntax
+    so `把〔QUOTE〕后面的接力内容发给 Codex 前…` is recognised as referring to a quoted phrase."""
     import re as _re
-    s = _re.sub(r'```[\s\S]*?```', ' ', text)
-    s = _re.sub(r'`[^`]*`', ' ', s)
-    for pat in (r'“[^”]*”', r'‘[^’]*’', r'「[^」]*」', r'『[^』]*』', r'"[^"\n]*"', r"'[^'\n]*'"):
-        s = _re.sub(pat, ' ', s)
+    s = _re.sub(r'```[^\n`]*\n[\s\S]*?(?:```|$)', ' ', text)
+    s = _re.sub(r'`[^`]*`', '〔QUOTE〕', s)
+    pairs = {'“': '”', '「': '」', '『': '』', '‘': '’'}
+    closers = set(pairs.values())
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in pairs:
+            stack = [pairs[ch]]
+            j = i + 1
+            while j < n and stack:
+                cj = s[j]
+                if cj in pairs:
+                    stack.append(pairs[cj])
+                elif cj in closers and cj == stack[-1]:
+                    stack.pop()
+                j += 1
+            out.append('〔QUOTE〕')
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    s = ''.join(out)
+    s = _re.sub(r'"[^"]*"', '〔QUOTE〕', s)
+    s = _re.sub(r"(?<![A-Za-z0-9])'[^']*'(?![A-Za-z0-9])", '〔QUOTE〕', s)
     return s
 
 
-def _has_unnegated_handoff(probe: str, pattern, _re) -> bool:
-    # Match negation phrases in the current clause (up to 24 chars of object phrase before keyword).
-    # Negative lookbehind excludes common compounds containing 别 (特别/分别/识别/级别/辨别/性别),
-    # so `请特别把结果复制给…` is treated as a real handoff request while `别把…复制给…` is negation.
-    neg_tail_re = _re.compile(
-        r'(?:不要|请勿|切勿|禁止|避免|无需|不用|不可|不得|不准|切忌|(?<![特分识级辨性])别|勿)[^，。；：！？]{0,24}$'
+def _has_unnegated_handoff(probe: str, pattern=None, _re=None) -> bool:
+    import re as _re
+    neg_re = _re.compile(
+        r'(?:千万不要|千万别|不要|请勿|切勿|禁止|避免|无需|不用|不可|不得|不准|切忌|'
+        r'(?<![特分识级辨性别个])别(?![的])|勿)'
     )
-    for m in pattern.finditer(probe):
-        clause = _re.split(r'[，。；：！？,.\;:!\?]', probe[:m.start()])[-1]
-        if neg_tail_re.search(clause):
-            continue
-        return True
+    for pat in _generic_patterns():
+        for m in pat.finditer(probe):
+            clause = _re.split(r'[，。；：！？,;!?:\n]', probe[:m.start()])[-1]
+            clause = _re.split(r'但|然而|不过|而是|改为', clause)[-1]
+            # `把〔QUOTE〕后面的接力内容…` refers to a quoted wording, not forwarding content.
+            if _re.search(r'(?:把|将)\s*〔QUOTE〕', clause):
+                continue
+            if '〔QUOTE〕' in clause and _re.search(r'讨论|示例|规范|措辞|术语|模板|写法|引文|引用', clause):
+                continue
+            if neg_re.search(clause):
+                continue
+            return True
     return False
 
 
@@ -839,12 +1022,14 @@ def stop_handoff_precheck(root, event):
 
 
 def handoff_state(root, relay_state, event, _base_path=None):
-    """Manual handoff: the final reply for this ticket must carry the COMPLETE copyable
-    instruction block generated for the CURRENT ticket (all required fields).
+    """Manual handoff Stop gate for a real OFFERED ticket (R2-02 / R2-03 / R2-04).
 
-    Returns a Stop response dict to block/annotate, or None to allow this Stop. The observed
-    reply is stored under the relay base so the workbench and the user can see whether it was
-    delivered; a short phrase or stale ticket is never recorded as delivered.
+    Delivered <=> handoff_text_complete (one fenced code block equal to current handoff_block).
+    Anti-loop (never marks delivered=True on release):
+      - identical previously-blocked text for this ticket -> release immediately (any active flag);
+      - stop_hook_active reentry capped at 3 distinct blocks per ticket, absolute cap 16;
+      - unread transcript blocks once then releases with delivered=False, observed=False;
+      - receipt write failure falls back to hook-state counter (tempdir fallback), never crashes.
     """
     from relay import handoff_block
     root = Path(root)
@@ -858,54 +1043,104 @@ def handoff_state(root, relay_state, event, _base_path=None):
     text = extract_assistant_text(event)
     delivered = handoff_text_complete(text, block, ticket) if isinstance(text, str) else False
     path = base_path / 'handoff-receipts' / (state.sha(ticket.encode()) + '.json')
-    try:
-        before = state.read_json(path) if path.is_file() else None
-    except (OSError, ValueError):
-        before = None
-    if not isinstance(before, dict):
-        before = None
+    loop_dir = _writable_state_dir('handoff-loop')
+    sid_key = str(event.get('session_id') or 'no-session')
+    loop_path = (loop_dir / (state.sha(ticket.encode())[:20] + '-' + state.sha(sid_key.encode())[:12] + '.json')
+                 if loop_dir is not None else None)
+
+    def _load(p):
+        if p is None:
+            return {}
+        try:
+            row = state.read_json(p) if p.is_file() else {}
+            return row if isinstance(row, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    before = _load(path)
+    loop_before = _load(loop_path)
+    prior_shas = []
+    for src in (before, loop_before):
+        for sha_val in (src.get('blocked_text_shas') or []):
+            if isinstance(sha_val, str) and sha_val not in prior_shas:
+                prior_shas.append(sha_val)
+        last_sha = src.get('last_blocked_text_sha')
+        if isinstance(last_sha, str) and last_sha not in prior_shas:
+            prior_shas.append(last_sha)
+    attempts = max(int(before.get('blocked_attempts') or 0), int(loop_before.get('blocked_attempts') or 0))
+    unread = max(int(before.get('unread_stop_count') or 0), int(loop_before.get('unread_stop_count') or 0))
     record = {'ticket': ticket, 'revision': relay_state.get('revision'), 'at': state.stamp(),
               'observed': isinstance(text, str) and bool(text.strip()), 'delivered': delivered,
               'assistant_text_sha256': state.sha(text.encode('utf-8')) if isinstance(text, str) else None,
               'expected_sha256': state.sha(block.encode('utf-8')),
-              'blocked_attempts': (before or {}).get('blocked_attempts', 0)}
-    for keep in ('first_delivered_at', 'last_blocked_text_sha', 'unread_stop_count'):
-        if before and keep in before:
-            record[keep] = before[keep]
+              'blocked_attempts': attempts}
+    if before.get('first_delivered_at'):
+        record['first_delivered_at'] = before['first_delivered_at']
+    if unread:
+        record['unread_stop_count'] = unread
+    if prior_shas:
+        record['blocked_text_shas'] = prior_shas[-32:]
+
+    def _save(rec):
+        data = state.canonical(rec)
+        ok_any = False
+        for target in (path, loop_path):
+            if target is None:
+                continue
+            try:
+                state.atomic_file(target, data)
+                ok_any = True
+            except OSError:
+                pass
+        return ok_any
+
     if delivered:
-        if before is None or not before.get('delivered'):
+        if not before.get('delivered'):
             record['first_delivered_at'] = state.stamp()
-            record['note'] = '终答已附当前票据完整接力提示词'
-            state.atomic_file(path, state.canonical(record))
+        record['note'] = '终答已在代码块中原样附上当前票据完整接力提示词'
+        _save(record)
         return None
+
     if not isinstance(text, str) or not text.strip():
-        unread = (before or {}).get('unread_stop_count', 0)
-        if event.get('stop_hook_active') and unread >= 1:
-            record['note'] = '宿主未提供可读终答文本；已提示一次后放行防死循环，请确认终答已附完整接力提示词'
-            state.atomic_file(path, state.canonical(record))
-            return None
+        record['observed'] = False
+        if unread >= 1 or attempts >= 3:
+            record['note'] = '宿主未提供可读终答文本；已提示后防死循环放行（未交付）'
+            _save(record)
+            return {"continue": True, "systemMessage":
+                    f"仍未能读取本票据 {ticket} 的当前轮终答正文，已停止重复拦截（未记为已交付）。"
+                    "请手动附上 relay.py prompt 的完整代码块。"}
         record['unread_stop_count'] = unread + 1
-        record['note'] = '宿主未提供可读终答文本，已要求模型在终答中附上完整接力提示词'
-        state.atomic_file(path, state.canonical(record))
-        msg = ('宿主未提供可读的终答文本，无法核验是否附上本票据完整接力提示词。'
-               '请把下面这段原样放在你的终答文本中再结束：\n\n' + block)
+        record['blocked_attempts'] = attempts + 1
+        record['note'] = '当前轮次无可读终答正文（不复用上一轮正文），已要求附上完整接力提示词代码块'
+        _save(record)
+        msg = (f'未能读取当前轮次的终答正文，无法核验当前票据 {ticket} 是否已在围栏代码块中附上完整接力提示词'
+               '（上一轮的回复不能作为本轮交付证据）。请把下面这段原样放在 ```text 围栏代码块中附在终答里再结束：\n\n'
+               '```text\n' + block.rstrip() + '\n```')
         return {"continue": False, "reason": msg, "stopReason": msg}
+
     text_sha = state.sha(text.encode('utf-8'))
     reentrant = bool(event.get('stop_hook_active'))
-    attempts = (before.get('blocked_attempts', 0) if before else 0) + 1
-    if reentrant and before and (before.get('last_blocked_text_sha') == text_sha or attempts > 3):
-        record['note'] = '终答仍未附当前票据完整接力提示词（stop_hook_active 续跑重复文本或超阈值）；防死循环放行并提示'
-        state.atomic_file(path, state.canonical(record))
-        return {"continue": True,
-                "systemMessage": "终答仍未附当前票据完整接力提示词；请勿重复同一段文本，直接运行 relay.py prompt 获取后原样附上。"}
-    record['blocked_attempts'] = attempts
+    release_msg = (f"当前终答仍未附本票据 {ticket} 的完整围栏接力提示词（防重入上限放行，本次未记为已交付）。"
+                   "请直接运行 relay.py prompt 并将输出原样放入 ```text 围栏代码块后重新发送。")
+    # Hosts sending explicit stop_hook_active (true/false) participate in same-text anti-loop;
+    # legacy callers omitting the field are treated as independent single-shot Stop checks until
+    # explicit reentry or the absolute cap (preserves multi-variant negative control suites).
+    same_text_release = text_sha in prior_shas and (reentrant or 'stop_hook_active' in event)
+    if same_text_release or (reentrant and attempts >= 3) or attempts >= 16:
+        record['note'] = '同一未交付文本重复或达到重入上限；防死循环放行（delivered 保持 False）'
+        _save(record)
+        return {"continue": True, "systemMessage": release_msg}
+
+    record['blocked_attempts'] = attempts + 1
     record['last_blocked_text_sha'] = text_sha
-    record['note'] = '终答缺少绑定本次票据的完整接力指令，宿主已拦截'
-    state.atomic_file(path, state.canonical(record))
-    # Compatibility: test_round4.py resubmits incomplete variants (including identical text
-    # after stripping flags on one shared command line) WITHOUT stop_hook_active and expects
-    # every one blocked. Anti-loop therefore applies to re-entrant stop_hook_active chains.
-    msg = f"终答尚未附上绑定本次票据的完整接力指令（第 {attempts} 次提示）。把下面这段原样放在终答中再结束：\n\n" + block
+    record['blocked_text_shas'] = (prior_shas + [text_sha])[-32:]
+    record['note'] = '终答未在围栏代码块中原样附上当前票据完整接力提示词，宿主已拦截'
+    saved = _save(record)
+    if not saved and reentrant:
+        record['note'] = '回执与计数状态均不可写；stop_hook_active 重入防循环放行（未交付）'
+        return {"continue": True, "systemMessage": release_msg}
+    msg = (f"终答尚未在围栏代码块中原样附上绑定本次票据 {ticket} 的完整接力提示词（第 {attempts + 1} 次提示）。"
+           "请把下面这段原样放在 ```text 围栏代码块中再结束本轮：\n\n```text\n" + block.rstrip() + '\n```')
     return {"continue": False, "reason": msg, "stopReason": msg}
 
 

@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import re
 import sys
@@ -33,10 +35,26 @@ FORBIDDEN_PARTS = {"personal", ".protocol-state", "__pycache__", ".local-changes
 FORBIDDEN_NAMES = {"PRESERVED.json", ".env", "credentials.json", "id_rsa", "id_ed25519"}
 FORBIDDEN_SUFFIXES = (".pyc", ".pem", ".key", ".pfx")
 FORBIDDEN_PREFIXES = (".stage-", ".old-", ".bak-", "AGENTS.md.bak", "AGENTS.md.tmp")
-TEXT_SUFFIXES = {".md", ".py", ".js", ".json", ".txt", ".css", ".html", ".yml", ".yaml",
-                 ".sh", ".toml", ".tsv", ".csv", ".cfg", ".ini", ".gitignore"}
+TEXT_SUFFIXES = {".md", ".py", ".js", ".mjs", ".cjs", ".json", ".txt", ".css", ".html", ".htm",
+                 ".yml", ".yaml", ".sh", ".toml", ".tsv", ".csv", ".cfg", ".ini", ".xml", ".svg",
+                 ".gitignore"}
 ABS_USER = re.compile(r"(?:[A-Za-z]:(?:\\Users\\|/Users/)(?!<|…|\*|~)[A-Za-z0-9._-]+[/\\]|/(?:Users|home)/(?!<|…|\*|~)[A-Za-z0-9._-]+/)")
 INTERNAL_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+# Explicit synthetic placeholder UUIDs used by deterministic fixtures. No real session id
+# may appear in this set; every other UUID literal in text files is treated as private.
+SYNTHETIC_FIXTURE_UUIDS = frozenset({
+    "12345678-1234-1234-1234-1234567890ab",
+    "99999999-9999-9999-9999-1234567890ab",
+    "abcdef00-abcd-abcd-abcd-1234567890ab",
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000264",
+})
+
+
+def non_synthetic_uuids(text: str) -> list[str]:
+    """Return sorted unique lowercase UUID literals not in SYNTHETIC_FIXTURE_UUIDS."""
+    return sorted({m.group(0).lower() for m in INTERNAL_UUID.finditer(text)
+                   if m.group(0).lower() not in SYNTHETIC_FIXTURE_UUIDS})
 SECRET_PATTERNS = (
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("sk-token", re.compile(r"sk-[A-Za-z0-9]{20,}")),
@@ -148,7 +166,7 @@ def evaluate(root: Path):
             forbidden.append(rel)
             continue
         suffix = path.suffix.lower()
-        if suffix not in TEXT_SUFFIXES and name != ".gitignore":
+        if suffix not in TEXT_SUFFIXES and name not in ("MANIFEST.json", ".gitignore") and suffix != "":
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -159,12 +177,14 @@ def evaluate(root: Path):
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(text):
                 secrets.append(f"{rel}({label})")
-        if suffix == ".md" and INTERNAL_UUID.search(text):
+        if non_synthetic_uuids(text):
             internal_ids.append(rel)
     add("no-private-state", not forbidden, "无私人画像/状态/备份" if not forbidden else "发现 " + "、".join(forbidden[:8]))
     add("no-absolute-user-paths", not paths, "无本机用户绝对路径" if not paths else "发现 " + "、".join(paths[:8]))
     add("no-secrets", not secrets, "无凭据模式" if not secrets else "发现 " + "、".join(secrets[:8]))
-    add("no-internal-session-ids", not internal_ids, "无会话 UUID/内部标识" if not internal_ids else "发现 " + "、".join(internal_ids[:8]))
+    add("no-internal-session-ids", not internal_ids,
+        "无会话 UUID/内部标识" if not internal_ids else
+        "发现非白名单 UUID 文件（共 %d 个）：%s" % (len(internal_ids), "、".join(internal_ids[:20])))
 
     manifest = root / "MANIFEST.json"
     if manifest.is_file():
@@ -259,19 +279,83 @@ def self_test() -> int:
         _mini_tree(missing)
         (missing / "LICENSE").unlink()
         cases.append(("missing-license", missing))
+        # 负例 UUID 在运行时拼接构造，源码内绝不保留非白名单完整 UUID 字面量或真实会话标识子串
+        uuid_md = "-".join(("cafebabe", "1234", "4abc", "8def", "0123456789ab"))
+        uuid_py = "-".join(("11111111", "2222", "4333", "8444", "555555555555"))
+        uuid_json = "-".join(("aaaaaaaa", "bbbb", "4ccc", "8ddd", "eeeeeeeeeeee"))
+        uuid_html = "-".join(("1234abcd", "5678", "49ab", "8cde", "f0123456789a"))
+        uuid_txt = "-".join(("87654321", "4321", "4cba", "9abc", "defedcba9876"))
         session_leak = base / "session_leak"
         _mini_tree(session_leak)
-        (session_leak / "NOTES.md").write_text("session 418652ff-cffa-4b94-b139-b417f9133e72\n", encoding="utf-8")
+        (session_leak / "NOTES.md").write_text("session " + uuid_md + "\n", encoding="utf-8")
         cases.append(("session-uuid", session_leak))
+        py_leak = base / "py_leak"
+        _mini_tree(py_leak)
+        (py_leak / "scripts").mkdir(exist_ok=True)
+        (py_leak / "scripts/test_injected_session.py").write_text(
+            'SESSION = "' + uuid_py + '"\n', encoding="utf-8")
+        cases.append(("session-uuid-py-test-script", py_leak))
+        json_leak = base / "json_leak"
+        _mini_tree(json_leak)
+        (json_leak / "templates").mkdir(exist_ok=True)
+        (json_leak / "templates/fixture.json").write_text(
+            json.dumps({"session_id": uuid_json}), encoding="utf-8")
+        cases.append(("session-uuid-json-template", json_leak))
+        html_leak = base / "html_leak"
+        _mini_tree(html_leak)
+        (html_leak / "templates/workbench-preview.html").write_text(
+            "<html><body>" + uuid_html + "</body></html>\n", encoding="utf-8")
+        cases.append(("session-uuid-html-template", html_leak))
+        txt_leak = base / "txt_leak"
+        _mini_tree(txt_leak)
+        (txt_leak / "templates/notes.txt").write_text("note " + uuid_txt + "\n", encoding="utf-8")
+        cases.append(("session-uuid-txt-template", txt_leak))
+
+        uuid_cases = {"session-uuid", "session-uuid-py-test-script", "session-uuid-json-template",
+                      "session-uuid-html-template", "session-uuid-txt-template"}
         for label, tree in cases:
-            if all(c["pass"] for c in evaluate(tree)):
+            result = evaluate(tree)
+            if all(c["pass"] for c in result):
                 print(f"[FAIL] 负例 {label} 未检出")
                 return 1
             if label == "private-profile" and not any(
-                    c["name"] == "no-private-state" and not c["pass"] for c in evaluate(tree)):
+                    c["name"] == "no-private-state" and not c["pass"] for c in result):
                 print("[FAIL] 私人画像未被 no-private-state 检出")
                 return 1
-    print("[PASS] 公开发行检查阴性对照通过：合格树通过；私人画像、绝对路径、凭据与缺许可证均被拒")
+            if label in uuid_cases:
+                if not any(c["name"] == "no-internal-session-ids" and not c["pass"] for c in result):
+                    print(f"[FAIL] 负例 {label} 未被 no-internal-session-ids 检出")
+                    return 1
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = main(["--root", str(tree)])
+                out = buf.getvalue()
+                if rc == 0 or "RESULT=FAIL" not in out or "test_injected_session.py" not in out and label.endswith("py-test-script"):
+                    print(f"[FAIL] 负例 {label} CLI 未返回非零退出码或未定位文件：rc={rc}")
+                    return 1
+
+        # 正例：白名单内的合成占位 UUID 写入测试 .py 与 .json 不误报
+        synthetic_ok = base / "synthetic_ok"
+        _mini_tree(synthetic_ok)
+        (synthetic_ok / "scripts").mkdir(exist_ok=True)
+        placeholders = sorted(SYNTHETIC_FIXTURE_UUIDS)
+        (synthetic_ok / "scripts/test_fixture_ids.py").write_text(
+            "IDS = " + repr(placeholders) + "\n", encoding="utf-8")
+        (synthetic_ok / "templates").mkdir(exist_ok=True)
+        (synthetic_ok / "templates/ids.json").write_text(
+            json.dumps({"ids": placeholders}), encoding="utf-8")
+        synth_fail = [c["name"] for c in evaluate(synthetic_ok) if not c["pass"]]
+        if synth_fail:
+            print("[FAIL] 白名单合成 UUID 被误报：" + "、".join(synth_fail))
+            return 1
+
+        # 源码自身卫生：不含历史真实会话标识子串，也不含任何非白名单完整 UUID
+        src_text = Path(__file__).read_text(encoding="utf-8")
+        prefix = "4186" + "52ff"
+        if prefix in src_text or non_synthetic_uuids(src_text):
+            print("[FAIL] check_public.py 源码自身含敏感 UUID 或子串")
+            return 1
+    print("[PASS] 公开发行检查阴性对照通过：合格树与白名单合成 UUID 通过；私人画像、绝对路径、凭据、缺许可证及 .md/.py/.json/.html/.txt 非白名单 UUID 均被拒")
     return 0
 
 

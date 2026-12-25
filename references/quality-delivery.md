@@ -79,3 +79,13 @@
 - 专业思维与自审：细则与 23 法操作卡见 [thinking-playbook](thinking-playbook.md)。`self-check` 必填 `thinking` 与 `hidden_audit`，空骨架可从 `python scripts/gate_kit.py --stage self_check` 获取（骨架留空未填时故意校验不过，防止模型照抄模板假装自审）。
 - 审核准出：`review` 非通过项必填 `pass_test`（`verify_by`/`positive`/`negative`），退回必填 `scope_freeze_ack: true` 与 `resubmit_conditions`；复审新阻断附 `escape_note`。
 - 非合同跨端 `publish --to` 草稿带 `handoff_check`（`verified` 证据、`criteria_for_receiver`、`thinking`）；发送端 OFFERED 返回的 `handoff_delivery.prompt` 必须原样进入最终回复代码块。详细规则见 [many-hands-off](many-hands-off.md) MH5。
+
+## 探针与冻结条件运行边界（v4.1.0-rc.3 修复后口径）
+
+- **探针是明确授权的本地代码执行**：`probe_runner.py` 默认以无 shell 的参数表（`argv` 或 Windows `CommandLineToArgvW` 解析的 `command`）运行命令，保留宿主安全开关（绝不改 `CODEBUDDY_SAFE_DELETE_ENABLED` 等安全配置）；仅当显式加 `--allow-shell` 才允许 `shell=True`。所有 `run.json`、`spec.json`、日志和手工原证据路径都在 `--workspace` 内解析校验，授权参数校验失败时不创建目录、不启动子进程。哈希绑定只证明「给定文件内容是否变化」，不能单独证明探针由受信执行者起动——探针授权与业务语义由宿主/人工负责。
+- **全成品覆盖与接收端可复算**：自检 `probe_run` 模式的全部探针运行成品并集必须覆盖冻结合同全部 `plan.artifacts` 且哈希未变；自检快照必须同时封存 `reports/probes/<run_id>/run.json`、`spec.json`、各探针日志及手工原证据文件。接收端在 `continuation_workspace` 用 `probe_runner.py verify` 按相对路径与内容哈希独立复算（不要求原生产绝对路径）。
+- **手工证据按内容去重**：`manual_files` 各探针按引用内容摘要（整文件或 `file#L` 指定行）去重，≥4 种不同观测才计 4 类；仅改文件名/复制相同字节不计多类，但同一日志引用 ≥4 个不同可定位观测行可通过。`probe_runner` 的 manual 探针额外绑定原证据**整文件 SHA-256**，原文件事后改动即令 `verify`、`self-check`、`publish` 全部失效。
+- **冻结准入条件参与判定并跨轮保留**：`review` 退回的 `resubmit_conditions` 中可明确解析为字段/值（如 `date` 必须精确等于 `2026-12-25` 或 `currency=CNY`）的条件会冻结为 `condition_rules` 机器规则，`self-check` 与 `publish` 都在当前候选上实测；未满足即拒且不发新票。再次退回时未关闭的旧条件文本与机器规则自动并入新契约，不会随新缺陷消失。语义型条件保留在 `resubmit_conditions` 与自检 `condition_receipts` 中供独立审核复看。
+- **旧失败证据不可换皮复用**：冻结失败证据记录整文件哈希与切片哈希；原引用、重命名同字节副本、整文件改 `#L` 行引用等变体在 `verify_contract`、`self-check` 与 `publish` 均拒绝。修复后须产生绑定当前候选的新运行证据。
+- **同判据新子问题与结案统一约束**：是否为新问题先按 `sub_issue` / `repair_id` 身份判定而非只看总判据 `item` ID；同一判据下新增 `sub_issue` 在普通复审与结案核验中都须给出合规 `escape_note`（`kind_reason` + 具体 `why_missed`），缺失或套话退出 1，且拒绝发生在任何持久化与批次计数变更之前（结案被拒不开普通票、不重置批次、不增加普通轮次）。沿原 `sub_issue` 继续返工不要求重复解释。
+- **`pass_test` 规范化**：Unicode 归一化、去空白标点判等正反例；带通用前后缀的「符合预期即可/按要求确认」类套话判拒；含具体数值/字段赋值/退出码的可观察判据通过。判据业务合理性仍由审核人负责。

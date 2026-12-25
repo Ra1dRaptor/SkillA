@@ -305,11 +305,23 @@ def prepare(base, work, actor, session, request, published=False):
         plan['round_budget'] = budget
     previous = load(base)
     assignment = role_fit.normalize(request.get('assignment',{}),plan,lambda reference:evidence(work,reference))
+    intake_tnorm = None
+    if 'thinking' in request:
+        if not isinstance(request.get('thinking'), dict):
+            raise ValueError('prepare.thinking 若提供必须为 JSON 对象（dict），不能是字符串或其他类型；不需要时可省略 thinking 字段')
+        itext = str(plan.get('goal') or '') + '；' + '；'.join(str(v) for v in (plan.get('items') or {}).values())
+        intake_tnorm = submit_gates.validate_thinking('intake', itext, request['thinking'],
+                                                     domain=plan.get('domain', 'engineering'),
+                                                     deliverable=plan.get('deliverable', 'implementation'))
     if previous:
         original_assignment = fit(previous)
         if previous['plan']==plan:
             if 'assignment' in request and assignment!=original_assignment:
                 raise ValueError('已登记的分工通过 assign 更新，保留当前判据')
+            if intake_tnorm is not None and previous.get('intake_thinking') != intake_tnorm:
+                updated_same = {**previous, 'intake_thinking': intake_tnorm}
+                store(base, updated_same)
+                return updated_same
             return previous
         original = previous['plan']
         # A one-off budget revision of an ALREADY frozen task (authorized by an explicit user
@@ -330,6 +342,8 @@ def prepare(base, work, actor, session, request, published=False):
             for extra in ('role_runs','review','self_check','role_routing','batch'):
                 if extra in previous:
                     updated[extra] = previous[extra]
+            if intake_tnorm is not None:
+                updated['intake_thinking'] = intake_tnorm
             store(base,updated)
             return updated
         swapped = any(original[name]!=plan[name] for name in ('producer','reviewer'))
@@ -361,6 +375,8 @@ def prepare(base, work, actor, session, request, published=False):
                 updated[extra] = previous[extra]
         if routing is not None:
             updated['role_routing'] = routing
+        if intake_tnorm is not None:
+            updated['intake_thinking'] = intake_tnorm
         store(base,updated)
         if routing is not None:
             clear_pending_routing(work)
@@ -369,6 +385,8 @@ def prepare(base, work, actor, session, request, published=False):
             'workspace':str(work),'coordinator':actor,'session':session,'assignment':assignment}
     if routing is not None:
         data['role_routing'] = routing
+    if intake_tnorm is not None:
+        data['intake_thinking'] = intake_tnorm
     store(base,data)
     if routing is not None:
         clear_pending_routing(work)
@@ -866,6 +884,7 @@ def self_check(base, data, work, actor, session, ticket, request, past):
             raise ValueError('先处理未通过的自检 '+ident)
         checks[ident] = {'observed':text(row.get('observed'),'自检实际结果'), 'evidence':evidence(work,row.get('evidence'))}
     received = past.get('quality',{})
+    contract = received.get('repair_contract') or (received.get('returned_review') or {}).get('repair_contract') or {}
     value = binding(work,plan,checks)
     repairs = {}
     raw_receipts = request.get('repairs', [])
@@ -911,7 +930,6 @@ def self_check(base, data, work, actor, session, ticket, request, past):
         if signature(value)==received.get('signature'):
             raise ValueError('成品和自检证据与退回前相同，请先修复并从失败入口复验')
         blockers = {row['id'] for row in received.get('blockers',[])}
-        contract = received.get('repair_contract') or (received.get('returned_review') or {}).get('repair_contract') or {}
         contract_items = {issue.get('item') for issue in (contract.get('issues') or []) if isinstance(issue, dict)}
         def covers(ident):
             if ident in repairs:
@@ -920,7 +938,7 @@ def self_check(base, data, work, actor, session, ticket, request, past):
         missing_receipts = sorted(i for i in blockers if not covers(i))
         if missing_receipts:
             raise ValueError('修复回执缺少本批阻断项 '+ '、'.join(missing_receipts))
-        if contract and contract.get('issues'):
+        if contract and (contract.get('issues') or contract.get('condition_rules') or contract.get('resubmit_conditions')):
             enriched_receipts = []
             for rr in raw_receipts:
                 er = dict(rr)
@@ -928,6 +946,7 @@ def self_check(base, data, work, actor, session, ticket, request, past):
                     ev_now = evidence(work, rr.get('evidence'))
                     er['evidence_sha256'] = ev_now['sha256']
                     er['evidence_path'] = ev_now['path']
+                    er['evidence_file_sha256'] = ev_now.get('file_sha256')
                 except (ValueError, OSError, KeyError):
                     pass
                 enriched_receipts.append(er)
@@ -950,7 +969,10 @@ def self_check(base, data, work, actor, session, ticket, request, past):
             raise ValueError('；'.join(verdict['refused']))
         for ident in blockers:
             change = repairs[ident]
-            obs_row = observations.get(ident) or next((observations[k] for k in observations if k.startswith(ident + '#')), {})
+            obs_row = (observations.get(ident)
+                       or next((observations[k] for k in observations if k.startswith(ident + '#')), None)
+                       or next((r for r in raw_receipts if isinstance(r, dict) and (r.get('item') == ident or r.get('id') == ident)), {})
+                       or {})
             root_cause = obs_row.get('root_cause')
             if ident not in received.get('repeat_ids',[]) and not root_cause:
                 continue
@@ -968,13 +990,15 @@ def self_check(base, data, work, actor, session, ticket, request, past):
     deliverable_kind = plan.get('deliverable', 'implementation')
     thinking = submit_gates.validate_thinking('self_check', _task_text(plan, received), request.get('thinking'),
                                               domain=_domain_of(plan), deliverable=deliverable_kind)
-    hidden_audit = submit_gates.validate_hidden_audit(work, request, deliverable=deliverable_kind)
+    hidden_audit = submit_gates.validate_hidden_audit(work, request, deliverable=deliverable_kind,
+                                                    required_artifacts=plan.get('artifacts') or list(value.get('artifacts') or {}))
+    _cond_problems, cond_details = repair_gate.verify_condition_rules(work, contract or {})
     result = {'agent':actor,'session':session,'ticket':ticket,'at':state.stamp(),'checks':checks,'binding':value,
               'batch': data.get('batch') or None,
               'workspace':workspace_manifest(work),
               'configuration':data.get('role_runs',{}).get('producer'),
               'plan_sha256':plan_sha(data),
-              'thinking':thinking, 'hidden_audit':hidden_audit,
+              'thinking':thinking, 'hidden_audit':hidden_audit, 'condition_receipts':cond_details,
               'signature':signature(value),'business_signature':business_signature(value),
               'proof_signature':proof_signature(value),'repairs':repairs,
               'artifacts':value.get('artifacts') or {},
@@ -1011,12 +1035,15 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
         raise ValueError('self-check 思维调用记录与当前任务判据不符或被修改，请重新执行 self-check')
     submit_gates.verify_hidden_audit(work, proof.get('hidden_audit'))
     contract = history.get('repair_contract') or {}
-    if contract and contract.get('issues'):
+    if contract and (contract.get('issues') or contract.get('condition_rules') or contract.get('resubmit_conditions')):
         receipts = []
         for rid, item in (proof.get('repairs') or {}).items():
-            receipts.append({'repair_id': item.get('repair_id'), 'id': item.get('item') or rid,
+            ev_d = item.get('evidence') if isinstance(item.get('evidence'), dict) else {}
+            receipts.append({'repair_id': item.get('repair_id') or rid, 'id': item.get('item') or rid,
                              'sub_issue': item.get('repair_id'),
-                             'after': item.get('after'), 'change': item.get('change')})
+                             'after': item.get('after'), 'change': item.get('change'),
+                             'evidence': ev_d.get('reference'), 'evidence_sha256': ev_d.get('sha256'),
+                             'evidence_path': ev_d.get('path')})
         problems, _states = repair_gate.verify_contract(work, contract, receipts)
         if problems:
             raise ValueError('完整再送审门（发布前对同一候选摘要复核）拒绝：' + '；'.join(problems))
@@ -1041,6 +1068,7 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
             'batch':batch,'self_check':proof,'signature':proof['signature'],
             'business_signature':proof.get('business_signature'),
             'prior_blockers':history.get('blockers',[]),'prior_repeats':history.get('repeat_ids',[]),
+            'prior_contract':history.get('repair_contract') or history.get('prior_contract') or None,
             'prior_known_issues':history.get('known_issues',[]),
             'review_count':history.get('review_count',0)}
 
@@ -1088,6 +1116,16 @@ def review(base, data, work, actor, session, ticket, past, request):
     prior_ids = {row['id'] for row in candidate_record.get('prior_blockers',[])}
     prior_all_ids = set(prior_ids) | {str(r.get('id')) for r in (candidate_record.get('known_issues') or [])
                                     if isinstance(r, dict) and (r.get('status') or 'open') == 'open' and r.get('id')}
+    prior_contract = (candidate_record.get('prior_contract') or candidate_record.get('repair_contract')
+                      or (candidate_record.get('prior_review') or {}).get('repair_contract') or {})
+    prior_issues_rows = [x for x in (prior_contract.get('issues') or []) if isinstance(x, dict)]
+    prior_sub_ids = {str(x.get('sub_issue')).strip() for x in prior_issues_rows if x.get('sub_issue')}
+    prior_sub_ids |= {str(x.get('sub_issue')).strip() for x in candidate_record.get('prior_blockers', [])
+                      if isinstance(x, dict) and x.get('sub_issue')}
+    prior_sub_ids |= {str(x.get('sub_issue')).strip() for x in (candidate_record.get('known_issues') or [])
+                      if isinstance(x, dict) and x.get('sub_issue')}
+    prior_rid_ids = {str(x.get('repair_id')).strip() for x in prior_issues_rows if x.get('repair_id')}
+    review_count_before = int(candidate_record.get('review_count', 0) or 0)
     for ident,row in full.items():
         outcome = row.get('outcome')
         if outcome not in ('pass','fail','unverifiable'):
@@ -1101,9 +1139,13 @@ def review(base, data, work, actor, session, ticket, past, request):
             audit.update(expected=submit_gates.validate_expected(row.get('expected'), f'{ident} 的 expected（通过应看到的结果）'),
                          next=text(row.get('next'),'可执行的返工动作'))
             audit['pass_test'] = submit_gates.validate_pass_test(row, ident)
-            if (ident not in prior_all_ids and int(candidate_record.get('review_count', 0)) >= 1
-                    and candidate_record.get('review_mode', 'ordinary') == 'ordinary'):
-                audit['escape_note'] = submit_gates.validate_escape_note(row, ident)
+            sub_declared = row.get('sub_issue').strip() if isinstance(row.get('sub_issue'), str) and row['sub_issue'].strip() else None
+            is_known_sub = bool(sub_declared) and (sub_declared in prior_sub_ids or sub_declared in prior_rid_ids)
+            if not is_known_sub:
+                is_new_item = ident not in prior_all_ids
+                is_new_sub = bool(sub_declared)
+                if (is_new_item or is_new_sub) and (review_count_before >= 1 or prior_contract):
+                    audit['escape_note'] = submit_gates.validate_escape_note(row, ident)
             kind = row.get('kind')
             if kind is None:
                 kind = 'evidence' if outcome == 'unverifiable' else 'defect'
@@ -1111,7 +1153,9 @@ def review(base, data, work, actor, session, ticket, past, request):
                 raise ValueError('阻断项 kind 须为 defect 或 evidence '+ident)
             audit['kind'] = kind
             audit['entry'] = text(row.get('entry'), '入口位置') if row.get('entry') else audit['proof']['path']
-            audit['failed_evidence'] = {'path': audit['proof']['path'], 'sha256': audit['proof']['sha256']}
+            audit['failed_evidence'] = {'path': audit['proof']['path'], 'sha256': audit['proof']['sha256'],
+                                        'file_sha256': audit['proof'].get('file_sha256'),
+                                        'reference': audit['proof'].get('reference')}
             if isinstance(row.get('object'), str) and row['object'].strip():
                 audit['object'] = row['object'].strip()
             if row.get('observed_value') is not None and str(row.get('observed_value')).strip():
@@ -1172,7 +1216,7 @@ def review(base, data, work, actor, session, ticket, past, request):
     b_exceeded = bool(blockers) and isinstance(cap, int) and review_no >= cap
     exit_info = submit_gates.build_review_exit(request, blockers)
     repair_contract = (repair_gate.build_contract(plan, blockers, work, candidate_record.get('signature'), review_no,
-                                                  exit_info=exit_info)
+                                                  previous=prior_contract, exit_info=exit_info)
                        if blockers else None)
     # ---- three-round batch ledger (stable batch_id, one increment per failed ordinary review) ----
     batch = normalize_batch(candidate_record.get('batch')) or resolve_batch(data, {}) or empty_batch()
@@ -1224,7 +1268,7 @@ def review(base, data, work, actor, session, ticket, past, request):
     result = {'agent':actor,'session':session,'candidate_ticket':ticket,'at':state.stamp(),
               'repair_contract': repair_contract,
               'thinking': thinking,
-              'resubmit_conditions': exit_info['resubmit_conditions'] if blockers else [],
+              'resubmit_conditions': ((repair_contract.get('resubmit_conditions') if repair_contract else exit_info['resubmit_conditions']) if blockers else []),
               'exit_contract': exit_info if blockers else None,
               'late_blocker_count': len(exit_info['late_blockers']),
               'assignment_sha256':role_fit.stamp(assignment),'configuration':data.get('role_runs',{}).get('reviewer'),

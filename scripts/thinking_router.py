@@ -550,8 +550,36 @@ def required_methods(
     return items[:_MAX_METHODS]
 
 
+_BOILERPLATE_FULL_RES = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"^(本次)?(已经|已)?(认真|仔细|充分|全面)?思考(过|过了|了)?[，,、\s]*(结果|一切|所有|整体)?(都)?(全部|基本|完全)?(符合预期|符合要求|满足要求|没问题|通过|正常)$",
+        r"^(已经|已)?按(照|)(相关|既定|原|既有|之前)?(要求|标准|规范)(执行|检查|处理|修改)?(完毕|完成)?[，,、\s]*(一切|结果)?(均|都)?(符合预期|符合要求|正常|无误)$",
+        r"^(只需|仅需)?按(要求|标准)(确认|检查)?(一切|结果)?(符合预期|正常|无误)(即可|就行)?$",
+    )
+)
+
+
+def _nfkc(value: str) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFKC", value)
+
+
+def _canon_text(value: str) -> str:
+    return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", _nfkc(value).lower())
+
+
 def _is_placeholder(value: str) -> bool:
-    return bool(_PLACEHOLDER_RE.match(value.strip()))
+    s = _nfkc(value).strip()
+    compact = re.sub(r"\s+", " ", s)
+    if _PLACEHOLDER_RE.match(value.strip()) or _PLACEHOLDER_RE.match(s):
+        return True
+    if any(p.match(compact) for p in _BOILERPLATE_FULL_RES):
+        return True
+    canon = _canon_text(s)
+    if len(canon) < 6:
+        return True
+    return False
 
 
 def validate_thinking(
@@ -571,6 +599,11 @@ def validate_thinking(
         raise ValueError("thinking.applied 必须是非空数组（list），至少填写本阶段必需的思维方法记录。")
 
     norm_stage = _normalize_stage(stage)
+    declared_stage = record.get("stage")
+    if isinstance(declared_stage, str) and declared_stage.strip() and _normalize_stage(declared_stage) != norm_stage:
+        raise ValueError(
+            f"thinking 记录声明的 stage={declared_stage!r} 与当前校验阶段 {norm_stage!r} 冲突，拒绝提交。"
+        )
     required = required_methods(stage, text or "", domain, deliverable)
     required_ids = [m["id"] for m in required]
 
@@ -616,15 +649,18 @@ def validate_thinking(
                     f"方法 {mid} 的 {fname} 与该方法 id/name 相同（{fval!r}），未提供任何实际思考内容。"
                 )
 
-        if f_s == d_s:
+        cf, cd = _canon_text(f_s), _canon_text(d_s)
+        if not cf or not cd:
+            raise ValueError(f"方法 {mid} 的 finding 或 decision_change 去除标点空白后为空，属于无效内容。")
+        if cf == cd:
             raise ValueError(
-                f"方法 {mid} 的 finding 与 decision_change 完全相同（{f_s!r}）：发现与决策变化必须分开写。"
+                f"方法 {mid} 的 finding 与 decision_change 实质相同（{f_s!r}）：发现与决策变化必须分开写。"
             )
-        if d_s in decision_changes:
+        if cd in decision_changes:
             raise ValueError(
-                f"方法 {mid} 与 {decision_changes[d_s]} 的 decision_change 完全相同（复制粘贴敷衍）：每条方法须对应各自的实际改动。"
+                f"方法 {mid} 与 {decision_changes[cd]} 的 decision_change 规范化后重复（仅标点/空格差异也算复制敷衍）：每条方法须对应各自的实际改动。"
             )
-        decision_changes[d_s] = mid
+        decision_changes[cd] = mid
         seen_ids.append(mid)
         normalized.append(
             {"id": mid, "trigger": t_s, "finding": f_s, "decision_change": d_s}
@@ -645,7 +681,7 @@ def validate_thinking(
 
     return {
         "applied": normalized,
-        "stage": stage,
+        "stage": norm_stage,
         "required_ids": required_ids,
         "verified_by": "thinking_router",
     }

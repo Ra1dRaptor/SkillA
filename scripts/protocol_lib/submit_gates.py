@@ -6,9 +6,9 @@ the model, and every cited evidence file is verified on disk right now.
 """
 from __future__ import annotations
 
-import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from . import checklist, state
@@ -18,23 +18,23 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 HUNT_CATEGORIES = (
-    'boundary',             # 空值/极值/异常类型/超长/编码与格式边界
-    'failure_recovery',     # 报错路径/超时/重试/幂等/部分失败/中断恢复
-    'state_concurrency',    # 状态一致性/并发写入/竞态/乱序/缓存与锁
-    'compat_caller',        # 调用方契约/上下游兼容/旧配置与旧数据兼容
-    'security_scope',       # 权限/注入/越权/路径越界/敏感信息/范围扩散
-    'integration_flow',     # 真实入口端到端/跨模块联动/安装后实际路径
-    'regression_side_effect',  # 相邻功能回归/顺手修改副作用/二阶影响
+    'boundary',
+    'failure_recovery',
+    'state_concurrency',
+    'compat_caller',
+    'security_scope',
+    'integration_flow',
+    'regression_side_effect',
 )
 DOC_HUNT_CATEGORIES = (
-    'ambiguity',                 # 歧义词/未定义术语/口径不一
-    'missing_constraint',        # 遗漏约束/边界条件/异常场景
-    'contradiction',             # 前后矛盾/目标与判据冲突
-    'unverifiable_criterion',    # 判据无法客观验证或不可测
-    'non_goal_scope',            # 越出本轮 non_goals/范围蔓延
-    'downstream_execution_risk', # 下游照此执行会踩的坑/依赖未声明
-    'assumption_gap',            # 未证实的隐含假设
-    'audience_mismatch',         # 读者读不懂/交付格式不符
+    'ambiguity',
+    'missing_constraint',
+    'contradiction',
+    'unverifiable_criterion',
+    'non_goal_scope',
+    'downstream_execution_risk',
+    'assumption_gap',
+    'audience_mismatch',
 )
 ESCAPE_KINDS = ('repair_regression', 'prior_untestable_now_verified', 'frozen_criterion_missed_initially')
 
@@ -43,20 +43,48 @@ _VAGUE_EXACT = re.compile(
     r'|^(?:正常|正确|无误)(?:运行|工作|显示|输出|通过)?(?:即可|就行)?$'
     r'|^(?:修|改)(?:好|完)(?:了|即可|就行)?$'
     r'|^测试(?:通过|正常|无误)$'
-    r'|^按(?:原|之前)?(?:要求|标准|规范)(?:修改|复验|检查|处理)?(?:即可)?$'
+    r'|^按(?:原|之前|既有)?(?:要求|标准|规范)(?:修改|复验|检查|处理)?(?:即可)?$'
     r'|^重新?(?:测试|检查|验证|运行)(?:一下|即可)?$'
     r'|^(?:ok|okay|pass|passed|done|fixed|good|yes)[.!。!]*$',
     re.I,
 )
+_VAGUE_PHRASE_RE = re.compile(
+    r'(一切符合预期|符合预期|符合要求|满足要求|一切正常|达到了?之前要求|之前要求的标准|'
+    r'标准即可|正常检查即可|按要求确认|按既有要求|确认一切|结果全部符合预期)'
+)
+_METHOD_WORD_RE = re.compile(r'(复算|核对|验证|运行|检查|读取|测试|比对|执行|解析|计算|相加|统计|校验|对照)')
+_OBSERVABLE_RE = re.compile(r'(等于|=|退出码|均为|一致|包含|匹配|无异常|\d+|[一二三四五六七八九十])')
+_FILE_NAME_RE = re.compile(r'[A-Za-z0-9_\-./\\]+\.[A-Za-z0-9]{1,5}')
+
+
+def _canon_norm(value: str) -> str:
+    s = unicodedata.normalize('NFKC', str(value or '')).lower()
+    return re.sub(r'[^0-9a-zA-Z\u4e00-\u9fff]+', '', s)
+
+
+def _has_concrete_observable(text: str) -> bool:
+    s = str(text or '')
+    return bool(re.search(r'\d', s) or '=' in s or _FILE_NAME_RE.search(s) or '`' in s)
+
+
+def _looks_vague_padded(text: str) -> bool:
+    s = str(text or '').strip()
+    if not s:
+        return True
+    if _VAGUE_EXACT.fullmatch(re.sub(r'\s+', '', unicodedata.normalize('NFKC', s))):
+        return True
+    if _VAGUE_PHRASE_RE.search(s) and not _has_concrete_observable(s):
+        return True
+    return False
 
 
 def is_vague(value) -> bool:
     if not isinstance(value, str):
         return True
-    compact = re.sub(r'\s+', '', value.strip())
+    compact = re.sub(r'\s+', '', unicodedata.normalize('NFKC', value).strip())
     if not compact:
         return True
-    return bool(_VAGUE_EXACT.fullmatch(compact))
+    return bool(_VAGUE_EXACT.fullmatch(compact)) or _looks_vague_padded(value)
 
 
 def req_text(value, label: str, min_len: int, *, non_vague: bool = True) -> str:
@@ -95,16 +123,25 @@ def _check_no_unresolved(request: dict) -> None:
         raise ValueError('hidden_audit.no_unresolved_defects 必须为 true（确认没有已知未修复缺陷后才允许送审）')
 
 
-def validate_hidden_audit(work, request: dict, deliverable: str = 'implementation') -> dict:
-    """Validate producer hidden-issue hunt and adversarial self-review.
+def _check_artifact_coverage(run_docs: list[dict], required_artifacts) -> list[str]:
+    req_arts = sorted({str(r).replace('\\', '/').strip() for r in (required_artifacts or [])
+                       if isinstance(r, str) and r.strip()})
+    if not req_arts:
+        return []
+    covered = set()
+    for rd in run_docs:
+        covered.update((rd.get('artifacts') or {}).keys())
+    missing = [r for r in req_arts if r not in covered]
+    if missing:
+        raise ValueError(
+            f'探针绑定成品未覆盖全部冻结交付物，缺失产物：{missing}（本次探针运行清单只覆盖 {sorted(covered)}）；'
+            f'必须用 probe_runner.py run 把这些冻结成品一并列入 spec.artifacts 重跑探针后再自检')
+    return req_arts
 
-    Two evidence-backed modes (both bind to real files on disk right now):
-      A. probe_run_id + probes:[{id/run_probe_id, hypothesis}] — uses logs produced by
-         scripts/probe_runner.py run, verifies artifacts have not changed since probing.
-      B. inline probes:[{category, hypothesis, method, evidence, observed, outcome}] —
-         for deliverables inspected via files/logs (supports file#L line references).
-    Plus >=2 adversarial objections with evidence and disposition refuted/fixed.
-    """
+
+def validate_hidden_audit(work, request: dict, deliverable: str = 'implementation',
+                          required_artifacts=None) -> dict:
+    """Validate producer hidden-issue hunt and adversarial self-review (R4-01/02/03)."""
     if not isinstance(request.get('hidden_audit'), dict):
         raise ValueError('self-check 缺少 hidden_audit（自审后的隐藏问题狩猎）：须按 ≥4 类攻击面向量做实测核查并留证据，'
                          '同时给出 ≥2 条对抗式异议及反驳/修复证据；先运行 scripts/gate_kit.py --stage self_check 查看模板，'
@@ -114,38 +151,75 @@ def validate_hidden_audit(work, request: dict, deliverable: str = 'implementatio
     is_doc = deliverable == 'plan'
     allowed = DOC_HUNT_CATEGORIES if is_doc else HUNT_CATEGORIES
 
-    run_id = audit.get('probe_run_id')
-    mode = 'probe_run' if run_id else 'manual_files'
+    single_id = audit.get('probe_run_id')
+    multi_ids = audit.get('probe_run_ids')
+    run_ids = []
+    if isinstance(single_id, str) and single_id.strip():
+        run_ids.append(single_id.strip())
+    if isinstance(multi_ids, list):
+        for rid in multi_ids:
+            if isinstance(rid, str) and rid.strip() and rid.strip() not in run_ids:
+                run_ids.append(rid.strip())
+    mode = 'probe_run' if run_ids else 'manual_files'
     items = audit.get('probes')
     if not isinstance(items, list) or len(items) < 4:
         raise ValueError('hidden_audit.probes 至少 4 个不同攻击面向量的核查记录（不能只做正例就交）')
 
     norm_probes = []
+    ledger_paths = []
+    extra_evidence_files = []
+    covered_artifacts = set()
+    req_arts = sorted({str(r).replace('\\', '/').strip() for r in (required_artifacts or [])
+                       if isinstance(r, str) and r.strip()})
+
     if mode == 'probe_run':
         import probe_runner
-        run_doc, selected = probe_runner.verify_run(work, run_id, None)
+        run_docs = []
+        available = {}
+        for rid in run_ids:
+            run_doc, all_sel = probe_runner.verify_run(work, rid, None)
+            run_docs.append(run_doc)
+            covered_artifacts.update((run_doc.get('artifacts') or {}).keys())
+            for pid in (p.get('id') for p in (run_doc.get('probes') or []) if isinstance(p, dict)):
+                if pid in all_sel:
+                    available[pid] = all_sel[pid]
+            for sub in ('run.json', 'spec.json'):
+                rel_l = f'reports/probes/{rid}/{sub}'
+                lp = Path(work) / rel_l
+                if not lp.is_file():
+                    raise ValueError(f'探针运行台账文件缺失: {rel_l}（快照与自检必须同时保留 run.json 与 spec.json）')
+                ledger_paths.append(rel_l)
+        req_arts_checked = _check_artifact_coverage(run_docs, req_arts)
         for row in items:
             if not isinstance(row, dict):
                 raise ValueError('hidden_audit.probes 每项须为对象')
             pid = row.get('id') or row.get('run_probe_id')
-            if not isinstance(pid, str) or pid not in selected:
-                raise ValueError(f'hidden_audit.probes 引用了探针运行 {run_id} 中不存在的探针 id: {pid!r}')
-            rec = selected[pid]
+            if not isinstance(pid, str) or pid not in available:
+                raise ValueError(f'hidden_audit.probes 引用了探针运行 {run_ids} 中不存在或未通过复验的探针 id: {pid!r}')
+            rec = available[pid]
             cat = rec.get('category')
             if cat not in allowed:
                 raise ValueError(f'探针 {pid} 的 category={cat!r} 不在允许攻击面类别内：{list(allowed)}')
             hyp = req_text(row.get('hypothesis'), f'探针 {pid} 的 hypothesis（猜想会出什么隐藏问题）', 12)
             log_ev = evidence_ref(work, rec['log'])
+            method_label = (f"probe_runner {rec.get('mode')}: {rec.get('argv') or rec.get('command') or rec.get('evidence_path')}"
+                            if rec.get('mode') == 'manual' else f"probe_runner {rec.get('mode')}: {rec.get('argv') or rec.get('command')}")
+            obs_text = (f"手工原证据 {rec.get('evidence_path')}（绑定整文件 SHA-256）实测通过：{rec.get('observed')}"
+                        if rec.get('mode') == 'manual'
+                        else f"实测通过（退出码 {rec.get('exit_code')} 符合预期 {rec.get('expected_exit')}），日志 {rec['log']}")
             norm_probes.append({'id': pid, 'category': cat, 'hypothesis': hyp,
-                                'method': f"probe_runner {rec.get('mode')}: {rec.get('command') or 'manual'}",
-                                'observed': f"实测通过（退出码/匹配条件符合声明），日志 {rec['log']}",
+                                'method': method_label, 'observed': obs_text,
                                 'outcome': 'clean', 'evidence': log_ev})
+            if rec.get('mode') == 'manual' and rec.get('evidence_path'):
+                orig_ev = evidence_ref(work, rec['evidence_path'])
+                extra_evidence_files.append(orig_ev['path'])
         covered = {p['category'] for p in norm_probes}
         if len(covered) < 4:
             raise ValueError(f'hidden_audit 引用的探针覆盖类别只有 {len(covered)} 类（{sorted(covered)}），须 ≥4 个不同攻击面类别')
     else:
         seen_cat = set()
-        pairs = []
+        refs = []
+        content_shas = []
         for idx, row in enumerate(items):
             if not isinstance(row, dict):
                 raise ValueError('hidden_audit.probes 每项须为对象')
@@ -165,15 +239,22 @@ def validate_hidden_audit(work, request: dict, deliverable: str = 'implementatio
             if outcome == 'fixed':
                 entry['fix_note'] = req_text(row.get('fix_note'), f'{cat} 修复后复验说明 fix_note', 10)
             norm_probes.append(entry)
-            pairs.append((ev['path'], ev['sha256']))
+            refs.append(ev['reference'])
+            # R4-03: diversity is judged by actual cited content digest (slice for #L, whole file otherwise),
+            # NOT by filename/path — four byte-identical copies only count as one observation.
+            content_shas.append(ev['sha256'])
         if len(seen_cat) < 4:
             raise ValueError(f'hidden_audit.probes 只覆盖了 {len(seen_cat)} 个攻击面类别（{sorted(seen_cat)}），至少覆盖 4 个不同类别：{list(allowed)}')
-        if len(set(pairs)) < min(3, len(norm_probes)):
-            raise ValueError('hidden_audit 各探针证据全部指向同一份文件的同一内容，无法证明逐项实测；请用 probe_runner 逐探针生成独立日志，或引用 file#L行号 的具体证据行')
+        if len(set(refs)) < len(refs):
+            raise ValueError('hidden_audit 多个攻击面重复引用完全相同的证据位置（同一文件同一行）：请为各类提供各自可定位的实测观测')
+        if len(set(content_shas)) < 4:
+            raise ValueError(
+                f'hidden_audit 手工证据实际内容去重后只有 {len(set(content_shas))} 种不同观测（要求 ≥4 种不同观测证据）：'
+                f'仅改文件名、换行或复制成多份相同文件不算独立实测；同一日志可用 file#L行号 引用不同观测行')
 
     hyps = [p['hypothesis'] for p in norm_probes]
-    if len(set(hyps)) != len(hyps):
-        raise ValueError('hidden_audit 各探针 hypothesis 存在完全重复：每个攻击面须写针对本任务的具体风险猜想，不能复制同一句')
+    if len({_canon_norm(h) for h in hyps}) != len(hyps):
+        raise ValueError('hidden_audit 各探针 hypothesis 存在重复：每个攻击面须写针对本任务的具体风险猜想，不能复制同一句')
 
     objs = audit.get('adversarial_objections')
     if not isinstance(objs, list) or len(objs) < 2:
@@ -190,23 +271,36 @@ def validate_hidden_audit(work, request: dict, deliverable: str = 'implementatio
         reason = req_text(ob.get('reason'), f'adversarial_objections[{idx}].reason（{reason_label}）', 10)
         ev = evidence_ref(work, ob.get('evidence'))
         norm_objs.append({'objection': objection, 'disposition': disp, 'reason': reason, 'evidence': ev})
-    if len({o['objection'] for o in norm_objs}) != len(norm_objs):
+    if len({_canon_norm(o['objection']) for o in norm_objs}) != len(norm_objs):
         raise ValueError('adversarial_objections 的异议内容重复，请列出不同的最强攻击点')
 
-    ev_paths = sorted({p['evidence']['path'] for p in norm_probes} | {o['evidence']['path'] for o in norm_objs})
+    ledger_hashes = {}
+    for rel_l in sorted(set(ledger_paths)):
+        ledger_hashes[rel_l] = state.file_sha(Path(work) / rel_l)
+
+    ev_paths = sorted(
+        {p['evidence']['path'] for p in norm_probes}
+        | {o['evidence']['path'] for o in norm_objs}
+        | set(ledger_hashes.keys())
+        | set(extra_evidence_files)
+    )
     return {
         'mode': mode,
-        'probe_run_id': run_id if mode == 'probe_run' else None,
+        'probe_run_id': run_ids[0] if run_ids else None,
+        'probe_run_ids': run_ids,
         'probes': norm_probes,
         'adversarial_objections': norm_objs,
         'evidence_paths': ev_paths,
+        'ledger_hashes': ledger_hashes,
+        'covered_artifacts': sorted(covered_artifacts),
+        'required_artifacts': req_arts,
         'no_unresolved_defects': True,
         'categories_covered': sorted({p['category'] for p in norm_probes}),
     }
 
 
 def verify_hidden_audit(work, record: dict) -> None:
-    """Re-verify stored hidden audit on publish: no edited evidence, no changed probed artifacts."""
+    """Re-verify stored hidden audit on publish: no edited evidence, ledger/spec or probed/manual files."""
     if not isinstance(record, dict):
         raise ValueError('自检缺少 hidden_audit 记录，请重新执行 self-check')
     for row in list(record.get('probes') or []) + list(record.get('adversarial_objections') or []):
@@ -216,10 +310,29 @@ def verify_hidden_audit(work, record: dict) -> None:
         now = evidence_ref(work, ev['reference'])
         if now != ev:
             raise ValueError('自检后 hidden_audit 证据发生变化，请重新执行 self-check')
-    if record.get('mode') == 'probe_run' and record.get('probe_run_id'):
+    for rel_l, h in (record.get('ledger_hashes') or {}).items():
+        p = Path(work) / rel_l
+        if not p.is_file() or state.file_sha(p) != h:
+            raise ValueError(f'自检后探针运行台账或 spec 文件变化/缺失（{rel_l}），请重跑探针并重新 self-check')
+    if record.get('mode') == 'probe_run':
+        run_ids = list(record.get('probe_run_ids') or [])
+        if not run_ids and record.get('probe_run_id'):
+            run_ids = [record['probe_run_id']]
+        if not run_ids:
+            raise ValueError('自检缺少 probe_run_id 绑定记录，请重新 self-check')
         import probe_runner
-        ids = [p.get('id') for p in (record.get('probes') or []) if p.get('id')]
-        probe_runner.verify_run(work, record['probe_run_id'], ids)
+        run_docs = []
+        for rid in run_ids:
+            rd, _sel = probe_runner.verify_run(work, rid, None)
+            run_docs.append(rd)
+        req_arts = record.get('required_artifacts') or []
+        if req_arts:
+            covered = set()
+            for rd in run_docs:
+                covered.update((rd.get('artifacts') or {}).keys())
+            missing = [r for r in req_arts if r not in covered]
+            if missing:
+                raise ValueError(f'发布复核：探针成品绑定未覆盖冻结交付物 {missing}，请重新自检')
 
 
 def validate_expected(value, label: str = '通过应看到的结果') -> str:
@@ -235,8 +348,12 @@ def validate_pass_test(row: dict, ident: str) -> dict:
     verify_by = req_text(pt.get('verify_by'), f'{ident}.pass_test.verify_by', 10)
     positive = req_text(pt.get('positive'), f'{ident}.pass_test.positive（正例通过标准）', 10)
     negative = req_text(pt.get('negative'), f'{ident}.pass_test.negative（反例拒绝标准）', 10)
-    if positive == negative:
-        raise ValueError(f'{ident}.pass_test 的正例与反例标准不能相同')
+    for label, s in (('verify_by', verify_by), ('positive', positive), ('negative', negative)):
+        if len(_canon_norm(s)) < 8 or _looks_vague_padded(s):
+            raise ValueError(
+                f'{ident}.pass_test.{label} 是加前后缀/标点的泛化套话（{s!r}）：必须写具体验证命令/入口与可观察数值/退出码/文件结果')
+    if _canon_norm(positive) == _canon_norm(negative):
+        raise ValueError(f'{ident}.pass_test 的正例与反例标准规范化后实质相同（只差标点/空白），必须给出可区分的观察结果')
     scope = pt.get('scope')
     norm_scope = []
     if isinstance(scope, str) and scope.strip():
@@ -257,6 +374,8 @@ def validate_escape_note(row: dict, ident: str) -> dict:
     if kind_reason not in ESCAPE_KINDS:
         raise ValueError(f'{ident}.escape_note.kind_reason 须为 {list(ESCAPE_KINDS)} 之一')
     why = req_text(note.get('why_missed'), f'{ident}.escape_note.why_missed', 12)
+    if _looks_vague_padded(why):
+        raise ValueError(f'{ident}.escape_note.why_missed 过于笼统，须具体说明上轮为什么未发现该子问题')
     return {'kind_reason': kind_reason, 'why_missed': why}
 
 
@@ -284,11 +403,7 @@ def build_review_exit(request: dict, blockers: list[dict]) -> dict:
 
 
 def validate_plain_handoff(work, draft: dict) -> dict:
-    """Gate for cross-agent `publish --to` that is NOT covered by a quality contract.
-
-    Prevents blind handoff without self-check: requires concrete completed evidence, explicit
-    acceptance criteria for receiver, and stage='handoff' thinking record.
-    """
+    """Gate for cross-agent `publish --to` outside a quality contract (R4-05)."""
     hc = draft.get('handoff_check')
     if not isinstance(hc, dict):
         raise ValueError('跨端移交（非质量合同内审核）缺少 handoff_check：须先自审已做项再给接手端明确判据，'
@@ -297,16 +412,36 @@ def validate_plain_handoff(work, draft: dict) -> dict:
     verified = hc.get('verified')
     if not isinstance(verified, list) or not verified:
         raise ValueError('handoff_check.verified 至少给出 1 条 {item, evidence} 已完成且已自审的证据')
+    comp_items = {str(c.get('item')).strip() for c in (draft.get('completed') or [])
+                  if isinstance(c, dict) and c.get('item') is not None and str(c.get('item')).strip()}
+    slogan_items = {'已完成', '完成', '已做完', '做好了', '搞定了', '已完成事项', 'done', 'ok', '通过'}
     norm_verified = []
     for i, row in enumerate(verified):
         if not isinstance(row, dict):
             raise ValueError('handoff_check.verified 项须为对象')
-        norm_verified.append({'item': req_text(row.get('item'), 'handoff_check.verified.item', 2),
-                              'evidence': evidence_ref(work, row.get('evidence'))})
+        item_s = row.get('item')
+        if not isinstance(item_s, str) or not item_s.strip() or item_s.strip().lower() in slogan_items or _canon_norm(item_s) in {_canon_norm(s) for s in slogan_items} or _looks_vague_padded(item_s):
+            raise ValueError(f'handoff_check.verified[{i}].item 过于空泛（{item_s!r}）：须写具体完成事项（事项 ID 或「对什么对象完成了什么可核结果」），不能只写「已完成」')
+        item_clean = item_s.strip()
+        is_item_id = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_\-]{0,63}', item_clean))
+        if is_item_id and comp_items:
+            if item_clean not in comp_items:
+                raise ValueError(f'handoff_check.verified[{i}].item={item_clean!r} 未出现在 draft.completed 已登记事项中，不能把未完成或无关编号算作已完成证据')
+        elif len(item_clean) < 6:
+            raise ValueError(f'handoff_check.verified[{i}].item={item_clean!r} 过短且非已登记事项编号，请写明具体完成内容')
+        ev = evidence_ref(work, row.get('evidence'))
+        norm_verified.append({'item': item_clean, 'evidence': ev})
     crits = hc.get('criteria_for_receiver')
     if not isinstance(crits, list) or not crits:
         raise ValueError('handoff_check.criteria_for_receiver 须给出至少 1 条接手端完成判据（达到什么标准算完成）')
-    norm_crits = [req_text(c, f'criteria_for_receiver[{i}]', 10) for i, c in enumerate(crits)]
+    norm_crits = []
+    for i, c in enumerate(crits):
+        c_s = req_text(c, f'criteria_for_receiver[{i}]', 10)
+        if _looks_vague_padded(c_s) or not _METHOD_WORD_RE.search(c_s) or not _OBSERVABLE_RE.search(c_s):
+            raise ValueError(
+                f'criteria_for_receiver[{i}] 须写清「对象 + 验证方式 + 可观察结果」（当前={c_s!r}）：'
+                f'要有核对/复算/运行/检查等方法与数值/退出码/字段一致等可观察结果，不能写「确认达到之前标准即可」')
+        norm_crits.append(c_s)
     goal_text = ' '.join(str(draft.get(k) or '') for k in ('goal', 'stage', 'next'))
     thinking = validate_thinking('handoff', goal_text, hc.get('thinking'))
     return {'verified': norm_verified, 'criteria_for_receiver': norm_crits, 'thinking': thinking}

@@ -72,10 +72,15 @@ python -B -X utf8 scripts/workbench.py --archive-root "<本机可写目录>/erp-
 
 ### WorkBuddy 用户级 Stop 交棒门禁（建议启用）
 
-为避免跨窗交棒漏贴「复制给下一端」提示词，安装技能后在技能目录运行：
+为避免跨窗交棒漏贴「复制给下一端」提示词，推荐用组合安装入口一次装好持久技能目录并合并用户级 hook（在技能源目录或解包目录运行均可，配置会绑定**持久安装目录**下的 `scripts`）：
 
 ```bash
-python -B -X utf8 scripts/hook_install.py --install
+python -B -X utf8 scripts/install.py --targets workbuddy --install-hooks
+python -B -X utf8 scripts/install.py --targets workbuddy --check --install-hooks
 ```
 
-它默认往 `~/.workbuddy/settings.json`（WorkBuddy 桌面版用户配置）和 `~/.codebuddy/settings.json`（CodeBuddy CLI）合并带 `--erp-hook` 标记的 Stop/PreToolUse 项，自动按内容哈希备份且不触碰你的其他 hook；用 `python -B -X utf8 scripts/hook_install.py --status` 检查、`--uninstall` 还原。已启用 hook 后仍需在**新开的会话**里实测交棒；其他宿主（Codex/DSH/豆包/通义/Kimi）不读此配置，协议改由 `relay.py` 返回的 `handoff_delivery.prompt` 与 `quality.py` 机器硬门约束。详见 [thinking-playbook](references/thinking-playbook.md) 与 [many-hands-off](references/many-hands-off.md)。
+第二条命令（`--check --install-hooks`）在双配置任一缺少受管项、命令未指向持久脚本、`PreToolUse` matcher 不符、存在重复受管项或目标 `hooks.py` 不存在时，打印 `[UNVERIFIABLE]` 并返回非零退出码（不会假报 `[PASS]`）。即使之后删了解包目录，持久安装目录里的 `hook_install.py --check` 也照常可用。
+
+若已安装技能、只想单独维护 hook，请在**持久安装目录** `~/.workbuddy/skills/engineering-research-protocol` 下运行 `python -B -X utf8 scripts/hook_install.py --install` / `--check` / `--uninstall`。如果必须从解包源目录调用 `hook_install.py --install`，必须显式传 `--scripts-dir "<持久技能目录>/scripts"`。
+
+它默认往 `~/.workbuddy/settings.json`（WorkBuddy 桌面版用户配置）和 `~/.codebuddy/settings.json`（CodeBuddy CLI）合并受管 Stop/PreToolUse 项，按内容哈希备份原文件并保留你的其他键、自定义钩子和空事件（只移除「python 可执行 + hooks.py 路径参数 + 独立 `--hook` 与 `--erp-hook`」的受管项，不误删文字里提到这两个词的自定义命令）。配置未被你后续修改时，`--uninstall` 逐字节还原原文件（含 BOM、CRLF 与原空 `hooks`/`null` 形态）；若安装后你修改过配置，卸载只剥离受管项并保留你的后续修改。已启用 hook 后仍需在**新开的会话**里实测交棒；其他宿主（Codex/DSH/豆包工作/通义千问/Kimi）不读此配置，协议改由 `relay.py` 返回的 `handoff_delivery.prompt` 与 `quality.py` 机器硬门约束。详见 [many-hands-off](references/many-hands-off.md)。

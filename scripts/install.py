@@ -498,7 +498,7 @@ def main():
     ap.add_argument("--clean",action="store_true")
     ap.add_argument("--allow-downgrade",action="store_true")
     ap.add_argument("--self-test",action="store_true")
-    ap.add_argument("--install-hooks", action="store_true", help="合并安装 WorkBuddy 用户级 ~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json 的 Stop/PreToolUse 交棒门禁（仅管理 --erp-hook 项，自动备份）")
+    ap.add_argument("--install-hooks", action="store_true", help="合并安装（或配合 --check 检查）WorkBuddy 用户级 ~/.workbuddy/settings.json 与 ~/.codebuddy/settings.json 的 Stop/PreToolUse 交棒门禁，绑定持久安装目录 scripts（自动备份，仅管理受管 ERP 项）")
     ap.add_argument("--backup",type=Path,help="已生成的外置备份目录")
     ap.add_argument("--restore-to",type=Path,help="只还原到新的空白目标，供核验")
     a=ap.parse_args()
@@ -604,23 +604,50 @@ def main():
         print(f"[{('PASS','FAIL','UNVERIFIABLE')[code]}] {h} {reason}；当轮取回/执行尚待宿主证明")
     if "workbuddy" in selected:
         if a.install_hooks:
-            if a.check or a.dry_run:
-                import hook_install
-                st = hook_install.status()
-                print(f"[{('PASS' if st.get('installed') else 'UNVERIFIABLE')}] 用户级 Stop hook 状态 {st}")
-                if not st.get("installed") and not a.check:
-                    pass
-            else:
-                import hook_install
-                try:
-                    hk = hook_install.install()
-                    codes.append(0)
-                    print(f"[PASS] 用户级 Stop hook 已合并 {hk.get('path')}（备份 {hk.get('backup')}）")
-                except (ValueError, OSError) as exc:
-                    codes.append(1)
-                    print(f"[FAIL] 用户级 Stop hook 合并失败 {exc}")
+            import hook_install
+            # Always bind and check against the persistent installed skill's scripts directory,
+            # never against a temporary extraction/source tree (R1-01).
+            try:
+                persistent_scripts_dir = agent_registry.skill_dir("workbuddy") / "scripts"
+            except agent_registry.MissingConfiguration as exc:
+                persistent_scripts_dir = shared / "scripts"
+                print(f"[UNVERIFIABLE] 用户级 Stop hook 目标目录无法确定：{exc}")
+                codes.append(2)
+                persistent_scripts_dir = None
+            if persistent_scripts_dir is not None:
+                if a.check:
+                    problems = []
+                    if not (persistent_scripts_dir / "hooks.py").is_file():
+                        problems.append(f"持久目录缺少脚本 {persistent_scripts_dir / 'hooks.py'}")
+                    for sp in hook_install.default_settings_paths():
+                        st_one = hook_install.status(sp, persistent_scripts_dir, require_script_exists=True)
+                        if not st_one.get("installed"):
+                            issues = st_one.get("issues") or ["状态未通过"]
+                            for issue in issues:
+                                problems.append(f"{sp} -> {issue}")
+                    if problems:
+                        print(f"[UNVERIFIABLE] 用户级 Stop hook 状态 未通过（期望持久目录 {persistent_scripts_dir}）：" + "；".join(problems))
+                        codes.append(2)
+                    else:
+                        print(f"[PASS] 用户级 Stop hook 状态 scripts_dir={persistent_scripts_dir}，双配置 Stop/PreToolUse 受管项唯一且指向持久脚本")
+                elif a.dry_run:
+                    st = hook_install.status(scripts_dir=persistent_scripts_dir)
+                    print(f"[DRY-RUN] 用户级 Stop hook 将绑定持久目录 {persistent_scripts_dir}（只读未写入），当前 installed={st.get('installed')}")
+                else:
+                    try:
+                        hk = hook_install.install(scripts_dir=persistent_scripts_dir)
+                        st = hook_install.status(scripts_dir=persistent_scripts_dir, require_script_exists=True)
+                        if not st.get("installed"):
+                            codes.append(1)
+                            print(f"[FAIL] 用户级 Stop hook 安装后状态核验未通过 {st.get('issues') or st}")
+                        else:
+                            codes.append(0)
+                            print(f"[PASS] 用户级 Stop hook 已合并到持久目录 {persistent_scripts_dir}（{hk.get('path')}，备份 {hk.get('backup')}）")
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        codes.append(1)
+                        print(f"[FAIL] 用户级 Stop hook 合并失败 {exc}")
         else:
-            print("提示：运行 python -B -X utf8 scripts/hook_install.py --install（或 install.py --install-hooks）启用用户级 Stop 交棒门禁（漏贴接力提示词自动拦截）。")
+            print("提示：运行 python -B -X utf8 scripts/install.py --targets workbuddy --install-hooks（绑定持久安装目录 scripts；独立调用 hook_install.py 时请从持久安装目录运行或加 --scripts-dir）启用用户级 Stop 交棒门禁。")
     return 1 if 1 in codes else 2 if 2 in codes else 0
 
 

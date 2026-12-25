@@ -164,13 +164,19 @@ def self_test() -> int:
               text is not None and '最终第一段' in text and '最终第二段' in text and '内部推理' not in text,
               text)
         claude_file = write_jsonl(t1_dir / 'claude.jsonl', [
+            {'type': 'user', 'message': {'role': 'user', 'content': '收到'}},
             {'type': 'assistant', 'message': {'role': 'assistant',
              'content': [{'type': 'thinking', 'thinking': 'hidden'},
                          {'type': 'text', 'text': 'Claude 嵌套终答内容'}]}},
-            {'type': 'user', 'message': {'role': 'user', 'content': '收到'}},
         ])
         check('extract-claude-nested',
               tg.extract_assistant_text({'transcript_path': str(claude_file)}) == 'Claude 嵌套终答内容')
+        stale_claude_file = write_jsonl(t1_dir / 'claude-stale.jsonl', [
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': '上一轮助手回复'}},
+            {'type': 'user', 'message': {'role': 'user', 'content': '新指令'}},
+        ])
+        check('extract-turn-boundary-excludes-prior-assistant',
+              tg.extract_assistant_text({'transcript_path': str(stale_claude_file)}) is None)
         str_file = write_jsonl(t1_dir / 'str.jsonl', [
             {'type': 'message', 'role': 'assistant', 'content': '纯字符串终答'},
         ])
@@ -205,13 +211,25 @@ def self_test() -> int:
 
         # 5 (covered together): handoff_state resolves base via relay-outgoing.json without workbench.json
         fresh_o1_receipt = o1['base'] / 'handoff-receipts' / (state.sha(o1['ticket'].encode()) + '.json')
+        def fenced_handoff(b):
+            return '已完成。\n\n```text\n' + b.rstrip() + '\n```'
+
+        unfenced_none = tg.handoff_state(work, {'ticket': o1['ticket'], 'revision': o1['revision']},
+                                        {'hook_event_name': 'Stop', 'session_id': 'sess-A',
+                                         'last_assistant_message': '已完成。\n\n' + o1['block']})
+        unfenced_receipt = json.loads(fresh_o1_receipt.read_text('utf-8'))
+        check('handoff-unfenced-full-prompt-not-delivered',
+              unfenced_none is not None and unfenced_none.get('continue') is False
+              and unfenced_receipt['delivered'] is False,
+              (unfenced_none, unfenced_receipt.get('delivered')))
+
         direct_none = tg.handoff_state(work, {'ticket': o1['ticket'], 'revision': o1['revision']},
                                       {'hook_event_name': 'Stop', 'session_id': 'sess-A',
-                                       'last_assistant_message': '已完成。\n\n' + o1['block']})
+                                       'last_assistant_message': fenced_handoff(o1['block'])})
         check('handoff-state-uses-relay-outgoing-without-workbench',
               direct_none is None and json.loads(fresh_o1_receipt.read_text('utf-8'))['delivered'] is True)
 
-        good_tr = write_jsonl(base / 'case2' / 'good.jsonl', [make_wb_row('已完成。\n\n' + o1['block'])])
+        good_tr = write_jsonl(base / 'case2' / 'good.jsonl', [make_wb_row(fenced_handoff(o1['block']))])
         r_ok = tg.hook(work, {**ev, 'transcript_path': str(good_tr), 'stop_hook_active': True}, 2)
         receipt = json.loads(fresh_o1_receipt.read_text('utf-8'))
         check('manual-transcript-complete-prompt-allows-and-receipt',
@@ -238,7 +256,8 @@ def self_test() -> int:
               proc_neg.returncode == 2 and out_neg.get('continue') is False and bool(out_neg.get('stopReason')),
               f'rc={proc_neg.returncode} out={proc_neg.stdout[:160]} err={proc_neg.stderr[:160]}')
 
-        cli_good_tr = write_jsonl(base / 'case3' / 'good.jsonl', [make_wb_row('已完成核对。\n\n' + o2['block'])])
+        cli_good_tr = write_jsonl(base / 'case3' / 'good.jsonl',
+                                  [make_wb_row('已完成核对。\n\n```text\n' + o2['block'].rstrip() + '\n```')])
         ev_cli_good = {**ev_cli_bad, 'transcript_path': str(cli_good_tr)}
         proc_pos = run_py('hooks.py', '--hook', '--erp-hook', '--hook-host', 'ide',
                           stdin=json.dumps(ev_cli_good), cwd=str(sub))
@@ -251,13 +270,17 @@ def self_test() -> int:
         draft_bad = base / 'case3' / 'draft-bad.txt'
         draft_bad.write_text('核对完了，请审核。', encoding='utf-8')
         pre_bad = run_py('task_guard.py', '--root', str(o2['work']), '--check-handoff-reply', str(draft_bad))
+        draft_plain = base / 'case3' / 'draft-plain.txt'
+        draft_plain.write_text('核对完了。\n\n' + o2['block'], encoding='utf-8')
+        pre_plain = run_py('task_guard.py', '--root', str(o2['work']), '--check-handoff-reply', str(draft_plain))
         draft_ok = base / 'case3' / 'draft-ok.txt'
-        draft_ok.write_text('核对完了。\n\n' + o2['block'], encoding='utf-8')
+        draft_ok.write_text('核对完了。\n\n```text\n' + o2['block'].rstrip() + '\n```', encoding='utf-8')
         pre_ok = run_py('task_guard.py', '--root', str(o2['work']), '--check-handoff-reply', str(draft_ok))
         check('check-handoff-reply-cli',
               pre_bad.returncode == 1 and json.loads(pre_bad.stdout)['delivered'] is False
+              and pre_plain.returncode == 1 and json.loads(pre_plain.stdout)['delivered'] is False
               and pre_ok.returncode == 0 and json.loads(pre_ok.stdout)['delivered'] is True,
-              f'bad={pre_bad.returncode} ok={pre_ok.returncode}')
+              f'bad={pre_bad.returncode} plain={pre_plain.returncode} ok={pre_ok.returncode}')
 
         # 4. generic_handoff_check: no-relay chats
         gdir = base / 'generic-chat'
@@ -278,7 +301,7 @@ def self_test() -> int:
         ]
         normal_ok = all(tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'last_assistant_message': t}) is None
                         for t in normal_replies)
-        code_block_body = ('任务目标：核对账期报告与冻结判据是否一致；验收判据：总额等于 105 且证据路径可复算。' * 8)
+        code_block_body = ('任务目标：核对账期报告与冻结判据是否一致；验收判据：总额等于 105 且证据路径可复算。证据文件：result.txt。' * 8)
         good_block_text = '请把下面这段复制给审核端：\n\n```\n' + code_block_body + '\n```\n'
         good_generic = tg.generic_handoff_check(gdir, {'hook_event_name': 'Stop', 'last_assistant_message': good_block_text})
         check('generic-handoff-normal-and-codeblock-not-blocked',
@@ -361,7 +384,8 @@ def self_test() -> int:
             # fresh session marker + bad text so this run is a clean first-time block
             o4 = make_offer(relay, state, base / 'case6', task='r34-installed', session='sess-INST')
             inst_bad_tr = write_jsonl(base / 'case6' / 'bad.jsonl', [make_wb_row('结果已经整理好，直接结束。')])
-            inst_good_tr = write_jsonl(base / 'case6' / 'good.jsonl', [make_wb_row('结果如下：\n\n' + o4['block'])])
+            inst_good_tr = write_jsonl(base / 'case6' / 'good.jsonl',
+                                       [make_wb_row('结果如下：\n\n```text\n' + o4['block'].rstrip() + '\n```')])
             e_bad = {'hook_event_name': 'Stop', 'session_id': 'sess-INST', 'cwd': str(o4['work']),
                      'transcript_path': str(inst_bad_tr)}
             e_good = {**e_bad, 'transcript_path': str(inst_good_tr)}

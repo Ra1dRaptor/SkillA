@@ -811,14 +811,6 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
                 raise ValueError('须由登记本任务的会话继续')
             try:
                 prepared = quality.prepare(base,work,agent,session,request,published=bool(head))
-                if isinstance(request.get('thinking'), dict):
-                    plan_now = prepared.get('plan') or {}
-                    itext = str(plan_now.get('goal') or '') + '；' + '；'.join(str(v) for v in (plan_now.get('items') or {}).values())
-                    tnorm = submit_gates.validate_thinking('intake', itext, request['thinking'],
-                                                          domain=plan_now.get('domain', 'engineering'),
-                                                          deliverable=plan_now.get('deliverable', 'implementation'))
-                    prepared = {**prepared, 'intake_thinking': tnorm}
-                    quality.store(base, prepared)
             except ValueError:
                 _mirror_pending(base, work, agent, session)
                 raise
@@ -945,7 +937,8 @@ def return_to_producer(base, archive, work, head, past, data, review):
                'known_issues':review.get('known_issues',[]),
                'prior_blockers':[{'id': item['id'], 'kind': item.get('kind','defect'), 'object': item.get('object'),
                                   'entry': item.get('entry'), 'expected': item.get('expected'),
-                                  'observation': item.get('observation'),
+                                  'observation': item.get('observation'), 'sub_issue': item.get('sub_issue'),
+                                  'escape_note': item.get('escape_note'),
                                   'failed_evidence': item.get('failed_evidence'),
                                   'business_signature': review.get('business_signature')}
                                  for item in review['blockers']],

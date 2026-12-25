@@ -20,6 +20,7 @@
 
 import argparse
 import hashlib
+import os
 import subprocess
 import json
 import re
@@ -474,7 +475,7 @@ def main() -> int:
         results.append(("FAIL", "版本/六端对齐检查异常：" + str(exc)))
     if args.release and not any(level=="FAIL" for level,_ in results):
         for name in ("test_upgrade", "test_observability", "test_checklist", "dispatch_guard", "relay", "test_business380", "role_review", "workbench", "test_workbench_runtime", "test_collaboration",
-                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment", "thinking_router", "probe_runner", "gate_kit", "hook_install", "test_r34_gates", "test_r34_handoff_hooks"):
+                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment", "thinking_router", "probe_runner", "gate_kit", "hook_install", "test_r34_gates", "test_r34_handoff_hooks", "test_r35_core_gates", "test_r35_install_atomic", "test_r35_public_hygiene", "test_r35_stop_gates"):
             script=root/"scripts"/(name+".py")
             try:
                 tested=subprocess.run([sys.executable,"-B","-X","utf8",str(script),"--self-test"], cwd=root,
@@ -484,6 +485,46 @@ def main() -> int:
                 results.append(("PASS" if tested.returncode==0 and lines else "FAIL", f"{name} 自测 {last}"))
             except (OSError,subprocess.SubprocessError,UnicodeError) as exc:
                 results.append(("FAIL",f"{name} 自测无法运行 {exc}"))
+
+    if args.release and not any(level=="FAIL" for level,_ in results):
+        bscript = root / "scripts" / "test_workbench_browser.py"
+        if not bscript.is_file():
+            results.append(("UNVERIFIABLE", "test_workbench_browser 脚本缺失，无法实测浏览器"))
+        else:
+            try:
+                benv = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+                btested = subprocess.run([sys.executable, "-B", "-X", "utf8", str(bscript), "--self-test"],
+                                         cwd=root, env=benv, capture_output=True, encoding="utf-8", timeout=180, check=False)
+                blines = (btested.stdout or btested.stderr or "").strip().splitlines()
+                blast = blines[-1][:180] if blines else "无自测输出"
+                if btested.returncode == 0 and "R29-browser 24/24" in blast:
+                    results.append(("PASS", f"test_workbench_browser 真实浏览器自测 {blast}"))
+                elif btested.returncode == 3:
+                    results.append(("UNVERIFIABLE", f"test_workbench_browser 未实测（UNVERIFIABLE） {blast}"))
+                else:
+                    results.append(("FAIL", f"test_workbench_browser 自测 rc={btested.returncode} {blast}"))
+            except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                results.append(("UNVERIFIABLE", f"test_workbench_browser 无法运行 {exc}"))
+
+    if args.release and not any(level=="FAIL" for level,_ in results):
+        bscript = root / "scripts" / "test_workbench_browser.py"
+        if not bscript.is_file():
+            results.append(("UNVERIFIABLE", "test_workbench_browser 脚本缺失，无法实测浏览器"))
+        else:
+            try:
+                benv = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+                btested = subprocess.run([sys.executable, "-B", "-X", "utf8", str(bscript), "--self-test"],
+                                         cwd=root, env=benv, capture_output=True, encoding="utf-8", timeout=180, check=False)
+                blines = (btested.stdout or btested.stderr or "").strip().splitlines()
+                blast = blines[-1][:180] if blines else "无自测输出"
+                if btested.returncode == 0 and "R29-browser 24/24" in blast:
+                    results.append(("PASS", f"test_workbench_browser 真实浏览器自测 {blast}"))
+                elif btested.returncode == 3:
+                    results.append(("UNVERIFIABLE", f"test_workbench_browser 未实测（UNVERIFIABLE） {blast}"))
+                else:
+                    results.append(("FAIL", f"test_workbench_browser 自测 rc={btested.returncode} {blast}"))
+            except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                results.append(("UNVERIFIABLE", f"test_workbench_browser 无法运行 {exc}"))
 
     fails = 0
     for level, msg in results:
