@@ -57,6 +57,15 @@ def rmtree_long(path: Path):
         pass
 
 
+def lp(path) -> Path:
+    """Windows extended-length path for test file ops (mirrors production state.native_path)."""
+    p = Path(path)
+    v = str(p)
+    if os.name != 'nt' or not p.is_absolute() or v.startswith('\\\\?\\'):
+        return p
+    return Path('\\\\?\\' + v)
+
+
 def find_source_scripts() -> Path:
     if (HERE / 'relay.py').is_file() and (HERE / 'protocol_lib').is_dir():
         return HERE
@@ -97,9 +106,10 @@ def make_assistant(text, mid='m-assist'):
 
 
 def write_jsonl(path: Path, rows):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
-    return path
+    p = lp(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    return p
 
 
 def sha256_hex(text):
@@ -266,10 +276,10 @@ def self_test() -> int:
             root, cwd, env = make_box(name)
             work = root / 'producer work'
             archive = root / 'archive with space'
-            (archive / 'projects' / 'demo').mkdir(parents=True)
-            work.mkdir()
-            (work / 'result.txt').write_text('审计测试台账：2+3=5，合计 5 项。\n', encoding='utf-8')
-            (work / 'counts.txt').write_text('原始数量 A=2，B=3，手工复算总和为 5。\n', encoding='utf-8')
+            lp(archive / 'projects' / 'demo').mkdir(parents=True)
+            lp(work).mkdir()
+            lp(work / 'result.txt').write_text('审计测试台账：2+3=5，合计 5 项。\n', encoding='utf-8')
+            lp(work / 'counts.txt').write_text('原始数量 A=2，B=3，手工复算总和为 5。\n', encoding='utf-8')
             from test_gate_fixtures import make_thinking
             draft = {'goal': '交接台账数值并复核报表', 'stage': '已完成计算，待复查',
                      'scope': '本端仅交接台账，接收端按原件复算', 'next': '用 2+3 验证合计',
@@ -282,7 +292,7 @@ def self_test() -> int:
                 'thinking': make_thinking('handoff', text),
             }
             req = work / 'request.json'
-            req.write_text(json.dumps(draft, ensure_ascii=False), encoding='utf-8')
+            lp(req).write_text(json.dumps(draft, ensure_ascii=False), encoding='utf-8')
             session = 'sess-' + name
             task = 'task-' + name
             pub = subprocess.run(
@@ -303,12 +313,12 @@ def self_test() -> int:
                     'ticket': summary['ticket'], 'base_path': base_path, 'receipt_dir': receipt_dir}
 
         def read_receipt(offer):
-            p = offer['receipt_dir'] / (sha256_hex(offer['ticket']) + '.json')
+            p = lp(offer['receipt_dir'] / (sha256_hex(offer['ticket']) + '.json'))
             return json.loads(p.read_text('utf-8')) if p.is_file() else None
 
         def check_reply_cli(offer, content):
             f = offer['root'] / ('reply-' + hashlib.md5(content.encode()).hexdigest()[:8] + '.txt')
-            f.write_text(content, encoding='utf-8')
+            lp(f).write_text(content, encoding='utf-8')
             p = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(iso_scripts / 'task_guard.py'),
                                 '--root', str(offer['work']), '--check-handoff-reply', str(f)],
                                cwd=str(offer['where']), env=offer['env'], capture_output=True,
@@ -465,8 +475,8 @@ def self_test() -> int:
         # Ticket receipt path occupied by a directory AND hook state dir a file -> fallback counters, no crash
         off_rw = make_ticket_offer('receipt-unwritable')
         receipt_target = off_rw['receipt_dir'] / (sha256_hex(off_rw['ticket']) + '.json')
-        receipt_target.mkdir(parents=True)
-        Path(off_rw['env']['ERP_HOOK_STATE_DIR']).write_text('also a file', encoding='utf-8')
+        lp(receipt_target).mkdir(parents=True)
+        lp(off_rw['env']['ERP_HOOK_STATE_DIR']).write_text('also a file', encoding='utf-8')
         codes = []
         for idx, act in enumerate((False, True, True, True, True), start=1):
             rw = run_hook(off_rw['where'], off_rw['env'], session=off_rw['session'],
@@ -474,7 +484,7 @@ def self_test() -> int:
             codes.append(rw['rc'])
         check('r204-receipt-unwritable-no-crash-finite-reentry-no-delivered',
               codes == [2, 2, 2, 0, 0]
-              and receipt_target.is_dir() and not (off_rw['where'] / '.protocol-state').exists(), codes)
+              and lp(receipt_target).is_dir() and not lp(off_rw['where'] / '.protocol-state').exists(), codes)
 
         # task_guard built-in self-test remains green
         p_self = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(iso_scripts / 'task_guard.py'), '--self-test'],
