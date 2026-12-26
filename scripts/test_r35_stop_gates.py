@@ -392,22 +392,44 @@ def self_test() -> int:
               (r_old['rc'], rc_old))
 
         half = off_turn['prompt'].index('\n', len(off_turn['prompt']) // 2)
-        rows_split = [
+        rows_split_ok = [
             {'type': 'message', 'role': 'user', 'content': '现在给终答'},
             {'type': 'message', 'role': 'assistant', 'id': 'a1', 'content': [
                 {'type': 'reasoning', 'text': '内部推理绝不拼接'},
                 {'type': 'output_text', 'text': '终答如下。\n```text\n' + off_turn['prompt'][:half]}]},
-            {'type': 'function_call', 'name': 'noop'},
             {'type': 'message', 'role': 'assistant', 'id': 'a2',
              'content': [{'type': 'output_text', 'text': off_turn['prompt'][half + 1:] + '\n```'}]},
         ]
-        extracted = tg.extract_assistant_text({'transcript_path': str(write_jsonl(base / 'split-turn.jsonl', rows_split))})
+        rows_tool_then_draft = [
+            {'type': 'message', 'role': 'user', 'content': '现在给终答'},
+            {'type': 'message', 'role': 'assistant', 'id': 'a1',
+             'content': [{'type': 'output_text', 'text': '中途草稿。\n```text\n' + off_turn['prompt'] + '\n```'}]},
+            {'type': 'message', 'role': 'tool', 'id': 't-tool', 'content': '工具回报已完成'},
+            {'type': 'message', 'role': 'assistant', 'id': 'a2',
+             'content': [{'type': 'output_text', 'text': '工具后最终回复漏附提示块。'}]},
+        ]
+        extracted = tg.extract_assistant_text({'transcript_path': str(write_jsonl(base / 'split-turn.jsonl', rows_split_ok))})
         r_cur = run_hook(off_turn['where'], off_turn['env'], session=off_turn['session'],
-                         rows=rows_split, name='current-turn')
-        check('r203-current-turn-multi-assistant-blocks-concatenated',
-              extracted and '内部推理绝不拼接' not in extracted and r_cur['allowed']
+                         rows=rows_split_ok, name='current-turn-adjacent')
+        off_draft = make_ticket_offer('pre-tool-draft')
+        rows_tool_then_draft_d = [
+            {'type': 'message', 'role': 'user', 'content': '现在给终答'},
+            {'type': 'message', 'role': 'assistant', 'id': 'a1',
+             'content': [{'type': 'output_text', 'text': '中途草稿。\n```text\n' + off_draft['prompt'] + '\n```'}]},
+            {'type': 'message', 'role': 'tool', 'id': 't-tool', 'content': '工具回报已完成'},
+            {'type': 'message', 'role': 'assistant', 'id': 'a2',
+             'content': [{'type': 'output_text', 'text': '工具后最终回复漏附提示块。'}]},
+        ]
+        r_pre_tool = run_hook(off_draft['where'], off_draft['env'], session=off_draft['session'],
+                              rows=rows_tool_then_draft_d, name='pre-tool-draft')
+        pre_tool_receipt = read_receipt(off_draft) or {}
+        check('r203-current-turn-adjacent-assistant-blocks-concatenated',
+              bool(extracted) and '内部推理绝不拼接' not in extracted and r_cur['allowed']
               and read_receipt(off_turn).get('delivered') is True,
               (bool(extracted), r_cur['rc']))
+        check('r203-pre-tool-draft-not-treated-as-final-reply',
+              r_pre_tool['rc'] == 2 and not r_pre_tool['allowed'] and pre_tool_receipt.get('delivered') is not True,
+              (r_pre_tool['rc'], pre_tool_receipt.get('delivered')))
 
         cross_file = write_jsonl(base / 'cross-session.jsonl', [
             {'type': 'message', 'role': 'user', 'content': '别的会话指令', 'sessionId': 'other-s'},

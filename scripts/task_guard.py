@@ -548,8 +548,10 @@ def _fenced_bodies(text):
     global _FENCED_BLOCK_RE
     import re as _re
     if _FENCED_BLOCK_RE is None:
-        _FENCED_BLOCK_RE = _re.compile(r'```[^\n`]*\n([\s\S]*?)```')
-    return _FENCED_BLOCK_RE.findall(text)
+        # Fence opener must start at its own line (up to 3 leading spaces), closing fence on its own
+        # line with matching backtick count. Inline pseudo-fences like `正文 ```text` never match.
+        _FENCED_BLOCK_RE = _re.compile(r'^[ \t]{0,3}(`{3,})[^\r\n`]*\r?\n([\s\S]*?)^[ \t]{0,3}\1[ \t]*(?:\r?\n|\Z)', _re.M)
+    return [m.group(2) for m in _FENCED_BLOCK_RE.finditer(text)]
 
 
 def handoff_text_complete(text, block, ticket):
@@ -690,9 +692,31 @@ def extract_assistant_text(event):
             if _is_user_boundary_row(obj):
                 last_user_idx = idx
         scope = objs[last_user_idx + 1:] if last_user_idx >= 0 else objs
-        parts = [t for t in (_assistant_text_from_obj(o) for o in scope) if t]
-        if parts:
-            return '\n'.join(parts)
+        # Anchor on the last assistant message carrying visible text in this turn, then walk backwards
+        # collecting adjacent assistant text blocks and STOP at any tool/function boundary (drafts before
+        # a tool result are intermediate previews, never final delivery evidence).
+        last_a_idx = -1
+        for idx in range(len(scope) - 1, -1, -1):
+            if _assistant_text_from_obj(scope[idx]):
+                last_a_idx = idx
+                break
+        collected = []
+        if last_a_idx >= 0:
+            for j in range(last_a_idx, -1, -1):
+                oj = scope[j]
+                if _is_user_boundary_row(oj):
+                    break
+                r_role = (oj.get('role') or (oj.get('message', {}).get('role')
+                          if isinstance(oj, dict) and isinstance(oj.get('message'), dict) else None)) if isinstance(oj, dict) else None
+                t_type = str(oj.get('type') or '') if isinstance(oj, dict) else ''
+                if r_role in ('tool', 'function') or t_type in ('function_call', 'function_call_result',
+                                                               'function_call_output', 'tool_result', 'tool_use'):
+                    break
+                tj = _assistant_text_from_obj(oj)
+                if tj:
+                    collected.append(tj)
+        if collected:
+            return '\n'.join(reversed(collected))
         # No assistant text in the current turn: never fall back to pre-boundary assistant text.
         if last_user_idx >= 0:
             return None
@@ -1103,6 +1127,14 @@ def handoff_state(root, relay_state, event, _base_path=None):
 
     if not isinstance(text, str) or not text.strip():
         record['observed'] = False
+        if event.get('stop_hook_active') is True:
+            record['note'] = '宿主已标记 stop_hook_active 重入但当前轮正文仍不可读；有界放行且 delivered 保持 False（不依赖可写存储计数）'
+            _save(record)
+            return {"continue": True, "systemMessage":
+                    f"宿主已处于重入轮（stop_hook_active=true），当前轮仍未读到可核验的终答正文；为防止死循环本次有界放行，"
+                    f"本票据 {ticket} 的回执仍为 delivered=False（未记为已交付）。恢复动作：确认 transcript 写入后运行 relay.py prompt "
+                    f"取得当前票据完整提示词，将其原样放入 ```text 围栏代码块后再结束本轮；回执目录恢复可写且附上完整围栏提示词后，"
+                    f"门禁会自动复验并记录 delivered=true。"}
         if unread >= 1 or attempts >= 3:
             record['note'] = '宿主未提供可读终答文本；已提示后防死循环放行（未交付）'
             _save(record)

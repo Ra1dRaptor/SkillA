@@ -96,6 +96,25 @@ def req_text(value, label: str, min_len: int, *, non_vague: bool = True) -> str:
     return s
 
 
+def _canonical_obs_sha(work, reference) -> str:
+    """Content hash of the cited slice/file normalised for line endings, blank lines and whitespace."""
+    rel, line_no = checklist.evidence_reference(reference)
+    dest = Path(work) / rel
+    raw = dest.read_bytes()
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return 'bin:' + state.file_sha(dest)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if line_no is not None:
+        lines = text.split('\n')
+        snippet = lines[line_no - 1] if 0 < line_no <= len(lines) else ''
+    else:
+        snippet = text
+    norm = re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', snippet)).strip()
+    return state.sha(norm.encode('utf-8'))
+
+
 def evidence_ref(work, reference) -> dict:
     path, _ = checklist.evidence_reference(reference)
     name = Path(path.replace('\\', '/')).as_posix()
@@ -153,6 +172,10 @@ def validate_hidden_audit(work, request: dict, deliverable: str = 'implementatio
 
     single_id = audit.get('probe_run_id')
     multi_ids = audit.get('probe_run_ids')
+    if 'probe_run_id' in audit and single_id is not None and not isinstance(single_id, str):
+        raise ValueError(f'hidden_audit.probe_run_id 必须是字符串，实际类型为 {type(single_id).__name__}')
+    if 'probe_run_ids' in audit and multi_ids is not None and not isinstance(multi_ids, list):
+        raise ValueError(f'hidden_audit.probe_run_ids 必须是字符串数组（list），不能是 {type(multi_ids).__name__}（单个运行 ID 请用 probe_run_id 字段）')
     run_ids = []
     if isinstance(single_id, str) and single_id.strip():
         run_ids.append(single_id.strip())
@@ -240,9 +263,9 @@ def validate_hidden_audit(work, request: dict, deliverable: str = 'implementatio
                 entry['fix_note'] = req_text(row.get('fix_note'), f'{cat} 修复后复验说明 fix_note', 10)
             norm_probes.append(entry)
             refs.append(ev['reference'])
-            # R4-03: diversity is judged by actual cited content digest (slice for #L, whole file otherwise),
-            # NOT by filename/path — four byte-identical copies only count as one observation.
-            content_shas.append(ev['sha256'])
+            # R4-03: diversity is judged by normalised actual cited content (line-ending / trailing blank
+            # normalised, slice for #L otherwise whole text) — NOT filename or raw byte line-endings.
+            content_shas.append(_canonical_obs_sha(work, row.get('evidence')))
         if len(seen_cat) < 4:
             raise ValueError(f'hidden_audit.probes 只覆盖了 {len(seen_cat)} 个攻击面类别（{sorted(seen_cat)}），至少覆盖 4 个不同类别：{list(allowed)}')
         if len(set(refs)) < len(refs):
@@ -402,6 +425,68 @@ def build_review_exit(request: dict, blockers: list[dict]) -> dict:
             'scope_freeze_ack': True, 'late_blockers': late}
 
 
+_STOP_TOKENS = frozenset({'已经', '完成', '这个', '那个', '进行', '结果', '文件', '本次', '相关', '核对'})
+
+
+def _read_text_or_none(path: Path):
+    try:
+        return path.read_bytes().decode('utf-8-sig')
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _content_tokens(text: str) -> set:
+    s = str(text or '').lower()
+    toks = set(re.findall(r'[a-z_][a-z0-9_]{1,}', s))
+    toks.update(re.findall(r'\d+(?:\.\d+)?', s))
+    for run in re.findall(r'[\u4e00-\u9fff]{2,}', s):
+        for i in range(len(run) - 1):
+            bg = run[i:i + 2]
+            if bg not in _STOP_TOKENS:
+                toks.add(bg)
+    return toks
+
+
+def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_records: list, idx: int) -> None:
+    """R4-05: when a verified item matches a completed item, its evidence must be the direct completed
+    proof, an identical/canonical copy, an explicit cross-reference, or independent equivalent proof
+    sharing concrete values/facts — never an existing but unrelated file."""
+    matches = []
+    item_id_like = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_\-]{0,31}', item_clean))
+    for ci, cev in comp_records:
+        ci_s = str(ci or '').strip()
+        exact = ci_s == item_clean or (_canon_norm(ci_s) and _canon_norm(ci_s) == _canon_norm(item_clean))
+        id_in_ci = item_id_like and bool(re.search(r'(?<![A-Za-z0-9])' + re.escape(item_clean) + r'(?![A-Za-z0-9])', ci_s))
+        if exact or id_in_ci:
+            matches.append((ci_s, cev))
+    if not matches:
+        return
+    for _ci, cev in matches:
+        if not isinstance(cev, dict):
+            continue
+        if ev.get('path') == cev.get('path') or ev.get('file_sha256') == cev.get('file_sha256'):
+            return
+        ev_text = _read_text_or_none(Path(work) / ev['path'])
+        c_text = _read_text_or_none(Path(work) / cev['path'])
+        if ev_text is None or c_text is None:
+            continue
+        ev_norm = re.sub(r'\s+', ' ', ev_text).strip()
+        c_norm = re.sub(r'\s+', ' ', c_text).strip()
+        if ev_norm and ev_norm == c_norm:
+            return
+        base_name = Path(str(cev.get('path') or '')).name
+        if (base_name and base_name in ev_text) or (cev.get('path') and str(cev['path']) in ev_text):
+            return
+        shared = _content_tokens(ev_text) & (_content_tokens(c_text) | _content_tokens(item_clean))
+        has_num = any(ch.isdigit() for t in shared for ch in t)
+        if shared and (has_num or len(shared) >= 2):
+            return
+    raise ValueError(
+        f'handoff_check.verified[{idx}] 的证据 {ev.get("path")} 与已完成事项 {item_clean!r} 不相干或未关联：'
+        f'须引用该事项在 completed 中登记的完成证据原件，或提供明确引用同一事实/数值的独立等价验证证据'
+    )
+
+
 def validate_plain_handoff(work, draft: dict) -> dict:
     """Gate for cross-agent `publish --to` outside a quality contract (R4-05)."""
     hc = draft.get('handoff_check')
@@ -430,6 +515,14 @@ def validate_plain_handoff(work, draft: dict) -> dict:
         elif len(item_clean) < 6:
             raise ValueError(f'handoff_check.verified[{i}].item={item_clean!r} 过短且非已登记事项编号，请写明具体完成内容')
         ev = evidence_ref(work, row.get('evidence'))
+        comp_recs = []
+        for c in (draft.get('completed') or []):
+            if isinstance(c, dict) and c.get('item') and c.get('evidence'):
+                try:
+                    comp_recs.append((c.get('item'), evidence_ref(work, c.get('evidence'))))
+                except (ValueError, OSError):
+                    continue
+        _assert_verified_evidence_related(work, item_clean, ev, comp_recs, i)
         norm_verified.append({'item': item_clean, 'evidence': ev})
     crits = hc.get('criteria_for_receiver')
     if not isinstance(crits, list) or not crits:

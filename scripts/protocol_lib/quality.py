@@ -871,6 +871,29 @@ def amended_candidate(data, snapshot):
     return record.get('phase')=='reviewing' and record['self_check']['plan_sha256']!=plan_sha(data)
 
 
+def _bind_thinking_evidence(work, thinking):
+    """Validate any explicit applied[].evidence file/line reference on disk right now and bind its hashes.
+    Deterministic given (work bytes, thinking) so publish pre-check recomputes the exact same record."""
+    if not isinstance(thinking, dict):
+        return thinking
+    out = dict(thinking)
+    new_applied = []
+    for item in (thinking.get('applied') or []):
+        if not isinstance(item, dict):
+            new_applied.append(item)
+            continue
+        it = dict(item)
+        if 'evidence' in it and it.get('evidence') is not None:
+            ev = submit_gates.evidence_ref(work, it['evidence'])
+            it['evidence'] = item['evidence']
+            it['evidence_path'] = ev['path']
+            it['evidence_sha256'] = ev['sha256']
+            it['evidence_file_sha256'] = ev['file_sha256']
+        new_applied.append(it)
+    out['applied'] = new_applied
+    return out
+
+
 def self_check(base, data, work, actor, session, ticket, request, past):
     plan = data['plan']
     if actor!=plan['producer']:
@@ -950,7 +973,8 @@ def self_check(base, data, work, actor, session, ticket, request, past):
                 except (ValueError, OSError, KeyError):
                     pass
                 enriched_receipts.append(er)
-            problems, _states = repair_gate.verify_contract(work, contract, enriched_receipts)
+            problems, _states = repair_gate.verify_contract(work, contract, enriched_receipts,
+                                                             explicit_receipts=request.get('condition_receipts'))
             if problems:
                 raise ValueError('完整再送审门拒绝：' + '；'.join(problems))
         # map item-level receipt rows onto blocker ids for the legacy per-criterion checks
@@ -988,11 +1012,14 @@ def self_check(base, data, work, actor, session, ticket, request, past):
         if nd:
             norm_baseline[rel] = 'norm:' + nd
     deliverable_kind = plan.get('deliverable', 'implementation')
-    thinking = submit_gates.validate_thinking('self_check', _task_text(plan, received), request.get('thinking'),
-                                              domain=_domain_of(plan), deliverable=deliverable_kind)
+    thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('self_check', _task_text(plan, received), request.get('thinking'),
+                                              domain=_domain_of(plan), deliverable=deliverable_kind))
     hidden_audit = submit_gates.validate_hidden_audit(work, request, deliverable=deliverable_kind,
                                                     required_artifacts=plan.get('artifacts') or list(value.get('artifacts') or {}))
-    _cond_problems, cond_details = repair_gate.verify_condition_rules(work, contract or {})
+    _cond_problems, cond_details = repair_gate.verify_condition_rules(work, contract or {},
+        receipts=raw_receipts, explicit_receipts=request.get('condition_receipts'))
+    if _cond_problems:
+        raise ValueError('冻结准入条件未满足：' + '；'.join(_cond_problems))
     result = {'agent':actor,'session':session,'ticket':ticket,'at':state.stamp(),'checks':checks,'binding':value,
               'batch': data.get('batch') or None,
               'workspace':workspace_manifest(work),
@@ -1028,9 +1055,9 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
         if evidence(work,expected['reference'])!=expected:
             raise ValueError('修复证据已变化，请复验后再提交')
     history = past.get('quality',{})
-    verified_thinking = submit_gates.validate_thinking('self_check', _task_text(data['plan'], history),
+    verified_thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('self_check', _task_text(data['plan'], history),
                                                        proof.get('thinking'), domain=_domain_of(data['plan']),
-                                                       deliverable=data['plan'].get('deliverable', 'implementation'))
+                                                       deliverable=data['plan'].get('deliverable', 'implementation')))
     if verified_thinking != proof.get('thinking'):
         raise ValueError('self-check 思维调用记录与当前任务判据不符或被修改，请重新执行 self-check')
     submit_gates.verify_hidden_audit(work, proof.get('hidden_audit'))
@@ -1085,8 +1112,8 @@ def review(base, data, work, actor, session, ticket, past, request):
             or binding(work,plan,proof['checks'])!=proof['binding']):
         raise ValueError('独立审核须核对原候选成品、自检证据和不同会话')
     deliverable_kind = plan.get('deliverable', 'implementation')
-    thinking = submit_gates.validate_thinking('review', _task_text(plan, candidate_record), request.get('thinking'),
-                                              domain=_domain_of(plan), deliverable=deliverable_kind)
+    thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('review', _task_text(plan, candidate_record), request.get('thinking'),
+                                              domain=_domain_of(plan), deliverable=deliverable_kind))
     checks, blockers, deferred = [], [], []
     full = all_checks(plan,request)
     carried = set()
@@ -1373,6 +1400,11 @@ def evidence_paths(result):
     out.update(row['evidence']['path'] for row in own.get('repairs',{}).values())
     out.update(row['proof']['path'] for row in reviewed.get('checks',[]))
     out.update(own.get('hidden_audit', {}).get('evidence_paths', []) or [])
+    out.update(r['evidence_path'] for r in ((own.get('thinking') or {}).get('applied') or []) + ((reviewed.get('thinking') or {}).get('applied') or [])
+               if isinstance(r, dict) and r.get('evidence_path'))
+    for d in (own.get('condition_receipts') or {}).values():
+        if isinstance(d, dict):
+            out.update(d.get('evidence_paths') or [])
     out.update(report['configuration']['profile']['evidence']['path'] for report in (own,reviewed) if report.get('configuration'))
     return out
 

@@ -662,9 +662,15 @@ def validate_thinking(
             )
         decision_changes[cd] = mid
         seen_ids.append(mid)
-        normalized.append(
-            {"id": mid, "trigger": t_s, "finding": f_s, "decision_change": d_s}
-        )
+        item_norm = {"id": mid, "trigger": t_s, "finding": f_s, "decision_change": d_s}
+        if "evidence" in entry and entry.get("evidence") is not None:
+            ev_raw = entry.get("evidence")
+            if not isinstance(ev_raw, str) or not ev_raw.strip() or len(ev_raw.strip()) > 500:
+                raise ValueError(
+                    f"方法 {mid} 的 evidence 若提供必须是非空字符串引用（项目内相对路径，可用 #L行号 指定行，长度 ≤500），不能写对象或空串。"
+                )
+            item_norm["evidence"] = ev_raw.strip()
+        normalized.append(item_norm)
 
     if len(applied) > _MAX_APPLIED:
         raise ValueError(

@@ -156,8 +156,31 @@ def derive_condition_rules(work, issues, reviewer_conditions, prior_rules=None):
     return rules
 
 
-def verify_condition_rules(work, contract) -> tuple[list[str], dict]:
-    """Evaluate frozen machine condition rules against CURRENT files on disk."""
+def _extract_condition_keywords(cond_text: str) -> list[str]:
+    quoted = re.findall(r'「([^」\n]{2,20})」', cond_text) + re.findall(r'“([^”\n]{2,20})”', cond_text)
+    out = []
+    for q in quoted:
+        q_s = q.strip()
+        if q_s and q_s not in out:
+            out.append(q_s)
+    if not out:
+        for m in re.findall(r'([\u4e00-\u9fffA-Za-z0-9]{2,12}?)小节', cond_text):
+            m_clean = re.sub(r'^(?:包含明确的|明确|包含|缺少|必需|核对|检查|是否|没有|无|的)+', '', m).strip()
+            if 2 <= len(m_clean) <= 10 and m_clean not in out:
+                out.append(m_clean)
+    return out
+
+
+def _neg_admission_found(text: str, kws: list) -> str | None:
+    for kw in kws:
+        m = re.search(re.escape(kw) + r'[^\n。]{0,10}(?:缺失|缺少|未满足|不满足|未包含|未提供)', text)
+        if m and '不再' not in m.group(0) and '未缺失' not in m.group(0):
+            return m.group(0)
+    return None
+
+
+def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None) -> tuple[list[str], dict]:
+    """Evaluate frozen machine condition rules AND per-condition narrative/overall receipts on current files."""
     problems = []
     details = {}
     rules = (contract or {}).get('condition_rules') or []
@@ -191,6 +214,104 @@ def verify_condition_rules(work, contract) -> tuple[list[str], dict]:
             problems.append(
                 f'冻结准入条件未满足 [{cid}]（条件原文：{text}）：当前文件 {obj} 的字段 {fld} 实测={obs!r}，'
                 f'必须为 {expected!r}' + ('且为唯一一行' if rule.get('unique_line') else '')
+            )
+
+    # Per-condition receipts for reviewer overall conditions (and all remaining resubmit_conditions),
+    # bound to current candidate evidence/artifact hashes. Only concrete unmet evidence fails a condition.
+    art_paths = []
+    for a in (contract.get('artifacts') or []):
+        if isinstance(a, str) and a.strip() and a.replace('\\', '/').strip() not in art_paths:
+            art_paths.append(a.replace('\\', '/').strip())
+    ev_paths = []
+    for r in (receipts or []):
+        if isinstance(r, dict) and isinstance(r.get('evidence_path'), str) and r['evidence_path'].strip():
+            p_s = r['evidence_path'].replace('\\', '/').strip()
+            if p_s not in ev_paths:
+                ev_paths.append(p_s)
+    all_bound = []
+    for p in (ev_paths + art_paths):
+        if p not in all_bound:
+            all_bound.append(p)
+    bound_shas = {}
+    for p in all_bound:
+        try:
+            fp = _safe_work_file(work, p)
+            if fp.is_file():
+                bound_shas[p] = state.file_sha(fp)
+        except (OSError, ValueError):
+            pass
+    art_shas = {a: bound_shas[a] for a in art_paths if a in bound_shas}
+
+    def _explicit_unmet_for(cond_text, idx_all):
+        seq = []
+        if isinstance(explicit_receipts, list):
+            seq = [x for x in explicit_receipts if isinstance(x, dict)]
+        if seq:
+            for pos, erow in enumerate(seq):
+                if erow.get('condition_text') == cond_text or (erow.get('index') == idx_all) or (len(seq) > idx_all and pos == idx_all and 'condition_text' not in erow):
+                    if erow.get('passed') is False or erow.get('status') in ('fail', 'unmet', 'missing'):
+                        return True
+        return False
+
+    ruled_texts = {str(r.get('condition_text') or '') for r in rules}
+    rev_conds = [c.strip() for c in (contract.get('reviewer_conditions') or []) if isinstance(c, str) and c.strip()]
+    all_conds = []
+    for c in rev_conds + [x for x in (contract.get('resubmit_conditions') or []) if isinstance(x, str) and x.strip()]:
+        if c not in all_conds:
+            all_conds.append(c)
+
+    narr_idx = 0
+    for idx_all, cond_text in enumerate(all_conds):
+        cid_n = 'overall-' + hashlib.sha256(cond_text.encode('utf-8')).hexdigest()[:10]
+        # Avoid duplicate dict key when called twice; keys are per-condition unique by hash.
+        if cond_text in ruled_texts:
+            details[f'{cid_n}-rule-covered'] = {
+                'condition_id': cid_n, 'condition_text': cond_text, 'mode': 'covered-by-machine-rule',
+                'passed': True, 'evidence_paths': sorted(bound_shas.keys())[:8], 'bound_artifact_shas': art_shas,
+            }
+            continue
+        kws = _extract_condition_keywords(cond_text)
+        is_section = bool(kws) and bool(re.search(r'小节|章节|包含|必需|结尾', cond_text))
+        ok = True
+        notes = []
+        if is_section:
+            text_arts = []
+            for a in art_paths:
+                try:
+                    t_a = _safe_work_file(work, a).read_text('utf-8')
+                    text_arts.append((a, t_a))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+            if text_arts and not all(any(kw in t for _, t in text_arts) for kw in kws):
+                ok = False
+                notes.append('当前文本交付产物缺少要求的小节/要素关键词：' + ','.join(kws))
+            for ep in ev_paths:
+                try:
+                    t_ev = _safe_work_file(work, ep).read_text('utf-8')
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+                hit = _neg_admission_found(t_ev, kws)
+                if hit:
+                    ok = False
+                    notes.append(f'本轮复验证据 {ep} 自述未满足（{hit}）')
+                    break
+        if _explicit_unmet_for(cond_text, idx_all):
+            ok = False
+            notes.append('显式条件回执标记该条件未满足')
+        detail = {
+            'condition_id': cid_n, 'condition_text': cond_text,
+            'mode': 'narrative-section' if is_section else 'overall-evidence-bound',
+            'passed': bool(ok), 'checked_keywords': kws if is_section else [],
+            'evidence_paths': sorted(bound_shas.keys())[:12], 'bound_artifact_shas': art_shas,
+            'bound_evidence_shas': {p: bound_shas[p] for p in sorted(bound_shas)[:12]},
+            'note': '；'.join(notes) if notes else '未发现有据可查的未满足信号；证据与候选摘要已绑定',
+        }
+        details[f'{cid_n}#{narr_idx}'] = detail
+        narr_idx += 1
+        if not ok:
+            problems.append(
+                f'冻结准入条件未满足（整体/叙述条件：{cond_text[:90]}）：' + '；'.join(notes)
+                + '；全部当前准入条件必须有满足条件的新证据和回执才可自检与送审'
             )
     return problems, details
 
@@ -282,6 +403,7 @@ def build_contract(plan, blockers, work, candidate_signature, review_no, previou
     condition_rules = derive_condition_rules(work, issues, reviewer_conditions,
                                              prior_rules=previous.get('condition_rules') or [])
     return {'schema': 1, 'review_no': review_no, 'candidate_signature': candidate_signature,
+            'artifacts': list(plan.get('artifacts') or []),
             'required_items': sorted({i['item'] for i in issues if i.get('item')}),
             'resubmit_conditions': merged_conditions,
             'reviewer_conditions': reviewer_conditions,
@@ -345,7 +467,7 @@ def _receipt_full_evidence(work, receipt) -> tuple[str | None, str | None]:
         return clean, None
 
 
-def verify_contract(work, contract, receipts):
+def verify_contract(work, contract, receipts, explicit_receipts=None):
     """Verify every registered sub-issue and frozen condition against CURRENT candidate.
 
     Returns (problems, states) — 2-tuple kept stable for existing callers.
@@ -403,7 +525,8 @@ def verify_contract(work, contract, receipts):
         if before is not None and after is not None and str(after) == str(before):
             problems.append(f"{rid} 回执 after 与冻结失败值相同（{before}），未取得可核变化")
 
-    cond_problems, _cond_details = verify_condition_rules(work, contract)
+    cond_problems, _cond_details = verify_condition_rules(work, contract, receipts=receipts,
+                                                            explicit_receipts=explicit_receipts)
     problems.extend(cond_problems)
     return problems, states
 

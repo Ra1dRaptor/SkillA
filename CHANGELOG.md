@@ -1,6 +1,18 @@
 # 变更记录
 ## v4.1.0-rc.3（本地自检候选 · WorkBuddy 用户级 Hook 路径与防误伤修正）
 
+- **第 2 轮独立审核 9 项阻断同批收口**（版本号保持 `4.1.0-rc.3` 未升格，未对外发布）：
+  - R1-02 事务写入每个 settings 前重读目标当前字节，若宿主在两次替换之间保存了新字段则基于最新内容重新合并（不覆盖外部新值），保留常规回滚矩阵；
+  - R1-03 区分「原本无文件 / 原 `hooks:null` / 用户整文件干净替换 / 仅改键后重绑」：原本无文件且卸载无用户键时移除新建 settings 文件；重绑不再把含旧 ERP 钩子的中间备份误记为原始基线；用 `baseline_dirty` 记录两次安装间的用户编辑并在卸载语义合并时保留用户 `theme`、用户后加空事件与 `hooks:null` 原形态；
+  - R2-02 围栏识别强制行首开始与配对闭合行（兼容 CRLF），行中伪围栏/未闭合块不计交付；
+  - R2-03 只从本轮最后一条有正文 assistant 消息回扫收集相邻助手正文块，遇工具/函数边界即停（工具前中途草稿不算终答）；
+  - R2-04 正文不可读且宿主显式 `stop_hook_active=true` 重入、且所有回执/计数/回退目录均不可写时做无存储依赖的有界放行（`delivered` 保持 False 并给恢复动作），存储恢复且补全完整围栏提示后正常记 `delivered=true`；
+  - R3-01 `thinking.applied[].evidence` 提供时必须为有效文件/行引用并在磁盘实测绑定哈希、保存在返回记录与快照中；self-check 后该证据被改则 publish 拒绝；
+  - R4-03 手工实测按规范化文本内容去重（统一 LF/CRLF、空行与空白），同一句只换行尾不计多类，并拒绝非数组类型的 `probe_run_ids`；
+  - R4-05 非合同交棒 `verified` 匹配 `completed` 事项时校验证据关联（直接引用完成证据、同内容等价件、显式引用完成证据文件或共享具体数值/事实要点的独立等价证据才放行）；
+  - R5-01 叙述型/整体冻结准入条件自动核验并生成与候选证据/成品哈希绑定的逐条件 `condition_receipts`，产物缺要求小节或证据自述缺失时 `self-check` 与 `publish` 双双拒绝；
+  - 新增随包回归 `test_r36_rework_gates.py`（19 项真实子进程正反例）并纳入 `prepack --release`。
+
 - **修正用户级 Hook 默认写入路径**：WorkBuddy 桌面版 5.x 主进程将 `CODEBUDDY_CONFIG_DIR` 设为 `~/.workbuddy`，引擎按 `getHomeDir()/settings.json` 读取用户配置；原默认只写 `~/.codebuddy/settings.json` 导致桌面版不触发钩子。`hook_install.py` 默认改为同时合并 `~/.workbuddy/settings.json` 与 `~/.codebuddy/settings.json`（`default_settings_path()` 返回 `~/.workbuddy/settings.json`），显式传 `settings_path` 时行为不变；卸载后若无剩余 hook 则移除空 `hooks` 键以还原原文件结构。
 - **generic 口头转交拦截防误伤与目录卫生**：匹配前先剔除围栏代码块与引号引用段，跳过同分句内含否定词（不要/禁止/避免等）的匹配；防重复拦截回执统一写到 `~/.workbuddy/protocol-state/generic-handoff/`（按会话+文本哈希、支持 `ERP_HOOK_STATE_DIR` 覆盖），不再在用户工作目录创建 `.protocol-state`。
 - **送审前自猎加固**：`hook_install.py` 默认多文件安装/卸载前先对全部目标做 `_preflight_paths` 预检（任一目标 JSON 损坏则整体拒绝且零落盘）；否定句匹配采用带排除复合词环视的正则（`特别/分别/识别/级别/辨别/性别` 中的 `别` 不算否定，避免真实交棒被漏拦）。
