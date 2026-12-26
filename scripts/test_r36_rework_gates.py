@@ -463,7 +463,7 @@ def test_r3_r4_r5():
                             "observed": "独立实测斜杠日期不符。", "expected": "total=105 且 date=2026-12-25 横杠格式", "next": "修正后独立复验",
                             "object": "out.txt", "entry": "读取 out.txt", "evidence": "r-fail.log#L1",
                             "pass_test": {"verify_by": "读取 out.txt 核对金额与日期字段值", "positive": "total=105 且 date=2026-12-25 横杠",
-                                          "negative": "total 非 105 或 date 为斜杠格式则拒绝"}}],
+                                          "negative": "total 非 105 或 date 为斜杠格式或对账签收小节缺失时拒绝"}}],
                 "thinking": make_th("review", quality._task_text(pl, cand_q(arch2, t))), "scope_freeze_ack": True,
                 "resubmit_conditions": [always, narrative],
             }

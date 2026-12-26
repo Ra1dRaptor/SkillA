@@ -270,7 +270,11 @@ def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None
                 'passed': True, 'evidence_paths': sorted(bound_shas.keys())[:8], 'bound_artifact_shas': art_shas,
             }
             continue
-        kws = _extract_condition_keywords(cond_text)
+        # Per-item canonical condition strings ("[ID] 入口：…通过看到：…拒绝信号：…") embed reviewer standard
+        # wording (e.g. negative examples containing "缺失") and are enforced via contract issues; never
+        # run narrative self-admission keyword scanning on them.
+        is_item_canonical = bool(re.match(r'^\[[^\]]+\]\s*入口[:：]', cond_text))
+        kws = [] if is_item_canonical else _extract_condition_keywords(cond_text)
         is_section = bool(kws) and bool(re.search(r'小节|章节|包含|必需|结尾', cond_text))
         ok = True
         notes = []
@@ -286,6 +290,10 @@ def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None
                 ok = False
                 notes.append('当前文本交付产物缺少要求的小节/要素关键词：' + ','.join(kws))
             for ep in ev_paths:
+                # Only raw plain-text logs may express producer self-admission; structured .json records may
+                # embed criterion/pass_test standard strings verbatim and must not be read as self-admission.
+                if not str(ep).lower().endswith(('.log', '.txt')):
+                    continue
                 try:
                     t_ev = _safe_work_file(work, ep).read_text('utf-8')
                 except (OSError, UnicodeDecodeError, ValueError):
