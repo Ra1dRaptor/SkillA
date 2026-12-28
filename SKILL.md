@@ -151,7 +151,10 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 生产端 `relay.py self-check` 全量复验并绑定本次文件，再 `publish --to`；返工轮必须在交接 `completed` 写明新变化，业务成品与上一轮相同且无新凭据的送审会被拒绝。审核端从原件逐项独立查证，一次 `review` 录入全部判据结果和所有查实、会影响放行的事项；同缺陷业务无变化时进入当前生产端诊断，不增加人工接棒。
 - 完整再送审契约：审核退回生成结构化契约（判据项 + 稳定子问题 ID + 对象/原失败入口/冻结实测/精确预期/验证方法/正反例/受影响同件复验）。self-check 与 publish 在同一候选摘要上用冻结入口重算当前成品；原样重报、只改无关字段/重命名/重打包、漏一项或同件只修一条、假证据一律拒绝；自报 after 不代替实测。
 - 动态角色由任务风险、成品、能力、权限与独立性自动判定并保存（producer/reviewer/coordinator/specialists/receiver/owner + selection_mode/selection_reason/role_evidence）；任一 Agent 可担任任一角色，不按名称固定分工；终验属于用户；待澄清时按待答 ID 分次累计收齐答复后才冻结，泛化确认不算答复；用户无需复制角色提示词。
-- 工作区卫生（Rule-52）双模式见 [workspace-hygiene](references/workspace-hygiene.md)：存量整理走 WH1–WH8（L0 只读/L1 可逆/L2 隔离/L3 逐项授权）；**每次任务默认执行 WH9–WH12 自动收尾**——首次配置先询问用户并按盘位可用空间选定归档库根与临时根（不写死系统盘），临时副本入带 `.erp-owner.json` 凭证的专属临时根，结束运行 `session_hygiene.py closeout --apply` 将旧源码快照（bundle/tar.gz）存归档库、本地包只留最新 N 个、一次性文件原生永久删除不进回收站；由 `hygiene_hooks.py` 安装跨端 `SessionStart/SessionEnd/UserPromptSubmit/Stop` 卫生守卫（只自动清有凭证临时产物与缓存，无凭证存量只盘点待批，Stop 有界防循环，Codex 钩子需 `/hooks` 信任实测）。
+- 工作区卫生（Rule-52）双模式见 [workspace-hygiene](references/workspace-hygiene.md)：存量整理走 WH1–WH8（L0 只读/L1 可逆/L2 隔离/L3 逐项授权）。
+- **每次任务默认执行 WH9–WH12 自动收尾**：首次配置先询问用户并按各盘可用空间选定归档库根与临时根（不默认塞系统盘）；临时副本放入带 `.erp-owner.json` 凭证的专属临时目录。
+- 收尾结束前运行 `scripts/session_hygiene.py closeout --apply`：旧源码快照（bundle/tar.gz）存归档库，本地包只留最新 N 个，一次性文件原生永久删除不进回收站。
+- 跨端卫生守卫由 `scripts/hygiene_hooks.py` 安装（WB/CB/Codex/Qwen/Kimi 的 `SessionStart/SessionEnd/UserPromptSubmit/Stop`）：只自动清有凭证临时产物与缓存，无凭证存量只盘点待批；Stop 有界防循环；Codex 钩子须 `/hooks` 信任后实测。
 - 门禁退回原生产端，覆盖全部返工及依赖项。重复问题定位根因并换验证思路。审核通过才提交 `publish --review`，用户终验本次成品。退回复用原任务。
 - 优先使用已获授权的本机接收器。人工接力必须在最终回复附上完整可复制提示词代码块。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。
 - Rule-53 思维按需调用硬门：非闲聊任务先运行 scripts/thinking_router.py（--stage intake/design/implement/self_check/review/repair/handoff）按需取 2–5 个方法，细则见 [专业思维作战手册](references/thinking-playbook.md)；self-check 与 review 请求顶层 thinking 必填并经 thinking_router.validate_thinking 机器校验（缺必需 ID、套话或复制粘贴拒绝）。
