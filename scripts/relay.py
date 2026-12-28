@@ -295,6 +295,18 @@ def receipt_lines():
             'ticket=' + '<claim.ticket>')
 
 
+def _canonical_offer_text(base, head, spec):
+    """Single canonical prompt generator for OFFERED tickets across all surfaces (R2-02).
+
+    Structured return (handoff_delivery.prompt), handoff_block, and snapshot 复制给下一端.txt
+    MUST be generated from the exact same (head, spec, stage, next, work, archive) inputs so the
+    two user-facing copy sources are byte-identical and both pass Stop and manual precheck.
+    """
+    record = {**head, 'stage': spec.get('stage'), 'next': spec.get('next')}
+    work = Path(head['workspace']) if head.get('workspace') else None
+    return prompt(record, base.parents[3], work, spec=spec)
+
+
 def handoff_block(base, ticket=None):
     """The single copyable block for exactly one current OFFERED ticket; None when stale/not offered.
 
@@ -305,16 +317,12 @@ def handoff_block(base, ticket=None):
         return None
     if ticket is not None and ticket != head['ticket']:
         return None
-    record = {**head, 'stage': None, 'next': None}
-    prompt_text = prompt(record, base.parents[3])
     try:
         spec = state.read_json(base/local(base, head['snapshot'] + '/checkpoint.json'))
-        record['stage'] = spec.get('stage')
-        record['next'] = spec.get('next')
-        prompt_text = prompt(record, base.parents[3], Path(head['workspace']) if head.get('workspace') else None, spec=spec)
+        return _canonical_offer_text(base, head, spec)
     except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return prompt_text
+        record = {**head, 'stage': None, 'next': None}
+        return prompt(record, base.parents[3])
 
 
 def review_prompt(record):
@@ -482,9 +490,7 @@ def handoff_files(work, spec):
 
 
 def result_for(base, head, spec):
-    record = {**head, 'stage':spec.get('stage'), 'next':spec.get('next')}
-    work = Path(head['workspace']) if head.get('workspace') else None
-    p_text = prompt(record, base.parents[3], work, spec=spec) if head['state'] == 'OFFERED' else None
+    p_text = _canonical_offer_text(base, head, spec) if head['state'] == 'OFFERED' else None
     handoff_delivery = None
     if p_text:
         handoff_delivery = {
@@ -535,7 +541,7 @@ def save_revision(base, archive, source, spec, issued, prior_events, verify_sour
         state.atomic_file(stage/'checkpoint.json',content)
         state.atomic_file(stage/'HANDOFF.md',report(result,spec).encode('utf-8'))
         if issued['state'] == 'OFFERED':
-            state.atomic_file(stage/'复制给下一端.txt',prompt(result,archive,spec=spec).encode('utf-8'))
+            state.atomic_file(stage/'复制给下一端.txt', _canonical_offer_text(base, result, spec).encode('utf-8'))
         check_snapshot(stage,result)
         if verify_source:
             verify_source()

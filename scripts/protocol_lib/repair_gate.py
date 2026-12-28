@@ -179,11 +179,92 @@ def _neg_admission_found(text: str, kws: list) -> str | None:
     return None
 
 
+def _has_real_section(text: str, kw: str) -> bool:
+    """True only for an actual section heading matching kw (with non-empty body content).
+
+    A footnote/prose sentence that merely mentions the keyword (e.g. '附注。下期再整理对账签收材料。')
+    or a bare empty heading stub is NOT a real section.
+    """
+    pat = re.compile(
+        r'^(?:#{1,6}\s*)?(?:[一二三四五六七八九十百\d]+[、.．)]\s*)?'
+        r'(?:【\s*' + re.escape(kw) + r'\s*】|' + re.escape(kw) + r')'
+        r'(?:\s*(?:（[^）]{1,30}）|\([^)]{1,30}\)))?\s*$'
+    )
+    md_head_re = re.compile(r'^#{1,6}\s+\S')
+    lines = text.splitlines()
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or '附注' in s or '备注' in s:
+            continue
+        if not pat.fullmatch(s):
+            continue
+        body_after = []
+        for rest in lines[idx + 1:]:
+            rs = rest.strip()
+            if md_head_re.match(rs):
+                break
+            if rs:
+                body_after.append(rs)
+        if body_after:
+            return True
+    return False
+
+
+_ENUM_STOP_CHARS = ('应', '须', '均', '各', '全部')
+
+
+def _extract_enumerated_entities(cond_text: str) -> tuple[list[str], str]:
+    """Extract an explicit >=3-item documentary entity list (e.g. '东店、西店和南店') and its proof noun.
+
+    Only activates for conditions requiring documentary proof nouns ('单据' or '凭证') for an explicit
+    multi-item enumeration — generic process conditions never enter this check.
+    """
+    noun = '单据' if '单据' in cond_text else ('凭证' if '凭证' in cond_text else '')
+    if not noun or '、' not in cond_text:
+        return [], ''
+    out = []
+    for group in re.findall(r'[\u4e00-\u9fff]{1,30}(?:、[\u4e00-\u9fff]{1,20})+', cond_text):
+        pieces = []
+        for seg in group.split('、'):
+            for sub in re.split(r'[和与及]', seg):
+                p = re.split(r'[的（(\s]', sub)[0]
+                p = re.sub(r'^.*?(?:明确列出|列出|包括|包含|涵盖|核对|检查)', '', p).strip()
+                if 2 <= len(p) <= 6 and not any(ch in p for ch in _ENUM_STOP_CHARS):
+                    pieces.append(p)
+        # Keep maximal coherent suffix-sharing subset (>=3 entities sharing the same final noun char)
+        by_tail: dict[str, list[str]] = {}
+        for p in pieces:
+            by_tail.setdefault(p[-1], []).append(p)
+        for tail, group_items in by_tail.items():
+            uniq = list(dict.fromkeys(group_items))
+            if len(uniq) >= 3:
+                for u in uniq:
+                    if u not in out:
+                        out.append(u)
+    ok_list = out if len(out) >= 3 else []
+    return ok_list, (noun if ok_list else '')
+
+
+def _entity_proof_observed(text: str, entity: str, noun: str) -> bool:
+    for line in (text or '').splitlines():
+        if entity not in line:
+            continue
+        for clause in re.split(r'[，,。；;]', line):
+            if entity in clause and noun in clause:
+                return True
+        idx = line.find(entity)
+        window = line[max(0, idx - 10):idx + 24]
+        if noun in window:
+            return True
+    return False
+
+
 def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None) -> tuple[list[str], dict]:
-    """Evaluate frozen machine condition rules AND per-condition narrative/overall receipts on current files."""
+    """Evaluate frozen machine condition rules AND per-condition evidence-bound receipts on current files."""
     problems = []
     details = {}
     rules = (contract or {}).get('condition_rules') or []
+    rule_obs_by_text: dict[str, list] = {}
     for idx, rule in enumerate(rules):
         cid = str(rule.get('condition_id') or f'cond-{idx}')
         obj = rule.get('object') or ''
@@ -210,24 +291,23 @@ def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None
             'observed_value': obs, 'passed': bool(ok), 'condition_text': text,
             'mode': rule.get('kind', 'field_equals'),
         }
+        rule_obs_by_text.setdefault(text, []).append({'field': fld, 'observed': obs, 'expected': expected, 'passed': bool(ok)})
         if not ok:
             problems.append(
                 f'冻结准入条件未满足 [{cid}]（条件原文：{text}）：当前文件 {obj} 的字段 {fld} 实测={obs!r}，'
                 f'必须为 {expected!r}' + ('且为唯一一行' if rule.get('unique_line') else '')
             )
 
-    # Per-condition receipts for reviewer overall conditions (and all remaining resubmit_conditions),
-    # bound to current candidate evidence/artifact hashes. Only concrete unmet evidence fails a condition.
     art_paths = []
-    for a in (contract.get('artifacts') or []):
+    for a in ((contract or {}).get('artifacts') or []):
         if isinstance(a, str) and a.strip() and a.replace('\\', '/').strip() not in art_paths:
             art_paths.append(a.replace('\\', '/').strip())
     ev_paths = []
     for r in (receipts or []):
-        if isinstance(r, dict) and isinstance(r.get('evidence_path'), str) and r['evidence_path'].strip():
-            p_s = r['evidence_path'].replace('\\', '/').strip()
-            if p_s not in ev_paths:
-                ev_paths.append(p_s)
+        if isinstance(r, dict):
+            rel_p, _full_s = _receipt_full_evidence(work, r)
+            if rel_p and rel_p not in ev_paths:
+                ev_paths.append(rel_p)
     all_bound = []
     for p in (ev_paths + art_paths):
         if p not in all_bound:
@@ -248,71 +328,114 @@ def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None
             seq = [x for x in explicit_receipts if isinstance(x, dict)]
         if seq:
             for pos, erow in enumerate(seq):
-                if erow.get('condition_text') == cond_text or (erow.get('index') == idx_all) or (len(seq) > idx_all and pos == idx_all and 'condition_text' not in erow):
-                    if erow.get('passed') is False or erow.get('status') in ('fail', 'unmet', 'missing'):
+                if (erow.get('condition_text') == cond_text
+                        or (erow.get('index') is not None and erow.get('index') == idx_all)
+                        or (len(seq) > idx_all and pos == idx_all and 'condition_text' not in erow and 'index' not in erow)):
+                    st_val = erow.get('status')
+                    if (erow.get('passed') is False
+                            or st_val in ('fail', 'unmet', 'missing', 'unverified', 'pending', 'unknown')):
                         return True
         return False
 
     ruled_texts = {str(r.get('condition_text') or '') for r in rules}
-    rev_conds = [c.strip() for c in (contract.get('reviewer_conditions') or []) if isinstance(c, str) and c.strip()]
+    rev_conds = [c.strip() for c in ((contract or {}).get('reviewer_conditions') or []) if isinstance(c, str) and c.strip()]
     all_conds = []
-    for c in rev_conds + [x for x in (contract.get('resubmit_conditions') or []) if isinstance(x, str) and x.strip()]:
+    for c in rev_conds + [x for x in ((contract or {}).get('resubmit_conditions') or []) if isinstance(x, str) and x.strip()]:
         if c not in all_conds:
             all_conds.append(c)
 
     narr_idx = 0
     for idx_all, cond_text in enumerate(all_conds):
         cid_n = 'overall-' + hashlib.sha256(cond_text.encode('utf-8')).hexdigest()[:10]
-        # Avoid duplicate dict key when called twice; keys are per-condition unique by hash.
         if cond_text in ruled_texts:
+            obs_list = rule_obs_by_text.get(cond_text, [])
             details[f'{cid_n}-rule-covered'] = {
                 'condition_id': cid_n, 'condition_text': cond_text, 'mode': 'covered-by-machine-rule',
-                'passed': True, 'evidence_paths': sorted(bound_shas.keys())[:8], 'bound_artifact_shas': art_shas,
+                'passed': bool(obs_list) and all(x['passed'] for x in obs_list),
+                'observed_values': obs_list,
+                'evidence_paths': sorted(bound_shas.keys())[:8], 'bound_artifact_shas': art_shas,
             }
             continue
-        # Per-item canonical condition strings ("[ID] 入口：…通过看到：…拒绝信号：…") embed reviewer standard
-        # wording (e.g. negative examples containing "缺失") and are enforced via contract issues; never
-        # run narrative self-admission keyword scanning on them.
         is_item_canonical = bool(re.match(r'^\[[^\]]+\]\s*入口[:：]', cond_text))
         kws = [] if is_item_canonical else _extract_condition_keywords(cond_text)
         is_section = bool(kws) and bool(re.search(r'小节|章节|包含|必需|结尾', cond_text))
+        entities, ent_noun = ([], '') if is_item_canonical else _extract_enumerated_entities(cond_text)
         ok = True
         notes = []
+        observed_detail = {}
+        text_arts = []
+        for a in art_paths:
+            try:
+                t_a = _safe_work_file(work, a).read_text('utf-8')
+                text_arts.append((a, t_a))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+        ev_texts = {}
+        for ep in ev_paths:
+            try:
+                ev_texts[ep] = _safe_work_file(work, ep).read_text('utf-8')
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
         if is_section:
-            text_arts = []
-            for a in art_paths:
-                try:
-                    t_a = _safe_work_file(work, a).read_text('utf-8')
-                    text_arts.append((a, t_a))
-                except (OSError, UnicodeDecodeError, ValueError):
-                    continue
-            if text_arts and not all(any(kw in t for _, t in text_arts) for kw in kws):
+            sec_found = {kw: [a for a, t in text_arts if _has_real_section(t, kw)] for kw in kws}
+            observed_detail['section_locations'] = sec_found
+            if not text_arts:
                 ok = False
-                notes.append('当前文本交付产物缺少要求的小节/要素关键词：' + ','.join(kws))
-            for ep in ev_paths:
-                # Only raw plain-text logs may express producer self-admission; structured .json records may
-                # embed criterion/pass_test standard strings verbatim and must not be read as self-admission.
+                notes.append('无可读取的当前文本交付产物用于核验必需小节（保持待验，不得视为已满足）')
+            else:
+                missing_sec = [kw for kw, locs in sec_found.items() if not locs]
+                if missing_sec:
+                    ok = False
+                    notes.append('当前文本交付产物缺少要求的小节真实标题/正文（仅提及不算小节）：' + ','.join(missing_sec))
+            for ep, t_ev in ev_texts.items():
                 if not str(ep).lower().endswith(('.log', '.txt')):
-                    continue
-                try:
-                    t_ev = _safe_work_file(work, ep).read_text('utf-8')
-                except (OSError, UnicodeDecodeError, ValueError):
                     continue
                 hit = _neg_admission_found(t_ev, kws)
                 if hit:
                     ok = False
                     notes.append(f'本轮复验证据 {ep} 自述未满足（{hit}）')
                     break
+            if ok:
+                for _a, t_a in text_arts:
+                    hit_a = _neg_admission_found(t_a, kws)
+                    if hit_a:
+                        ok = False
+                        notes.append(f'交付产物 {_a} 自述小节未满足（{hit_a}）')
+                        break
+        if entities:
+            per_ent = {}
+            missing_ev, missing_art = [], []
+            for ent in entities:
+                in_ev = any(_entity_proof_observed(t_ev, ent, ent_noun) for ep, t_ev in ev_texts.items()
+                            if str(ep).lower().endswith(('.log', '.txt', '.md', '.csv', '.json')))
+                in_art = any(_entity_proof_observed(t_a, ent, ent_noun) for _a, t_a in text_arts)
+                per_ent[ent] = {'in_evidence': bool(in_ev), 'in_artifact': bool(in_art), 'proof_noun': ent_noun}
+                if not in_ev:
+                    missing_ev.append(ent)
+                if text_arts and not in_art:
+                    missing_art.append(ent)
+            observed_detail['entity_proof_observations'] = per_ent
+            if missing_ev:
+                ok = False
+                notes.append(f'本轮复验证据缺少以下必需主体的实际{ent_noun}正证（仅通用摘要或部分主体不满足）：' + '、'.join(missing_ev))
+            if missing_art:
+                ok = False
+                notes.append('交付产物未列出以下必需主体的单据/记录：' + '、'.join(missing_art))
         if _explicit_unmet_for(cond_text, idx_all):
             ok = False
-            notes.append('显式条件回执标记该条件未满足')
+            notes.append('显式条件回执标记该条件未满足或仍处于未核/待验状态')
+        ev_used = sorted(bound_shas.keys()) if (is_section or entities) else sorted(ev_texts.keys())
         detail = {
             'condition_id': cid_n, 'condition_text': cond_text,
-            'mode': 'narrative-section' if is_section else 'overall-evidence-bound',
+            'mode': ('narrative-section' if is_section else
+                     'entity-proof' if entities else
+                     'issue-gate-covered' if is_item_canonical else 'overall-evidence-bound'),
             'passed': bool(ok), 'checked_keywords': kws if is_section else [],
-            'evidence_paths': sorted(bound_shas.keys())[:12], 'bound_artifact_shas': art_shas,
-            'bound_evidence_shas': {p: bound_shas[p] for p in sorted(bound_shas)[:12]},
-            'note': '；'.join(notes) if notes else '未发现有据可查的未满足信号；证据与候选摘要已绑定',
+            **observed_detail,
+            'evidence_paths': ev_used[:12], 'bound_artifact_shas': art_shas,
+            'bound_evidence_shas': {p: bound_shas[p] for p in ev_used[:12] if p in bound_shas},
+            'note': ('；'.join(notes) if notes else
+                     f'逐条件实测通过：绑定证据 {len(ev_used)} 份与当前候选成品哈希已核' if ok else '条件未通过'),
         }
         details[f'{cid_n}#{narr_idx}'] = detail
         narr_idx += 1

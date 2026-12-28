@@ -161,13 +161,19 @@ def augment_plain_publish(draft: dict, work=None, plan_text: str = '') -> dict:
         return draft
     if 'handoff_check' not in draft and work is not None:
         text = plan_text or ' '.join(str(draft.get(k) or '') for k in ('goal', 'stage', 'next'))
-        out_dir = Path(work) / 'reports'
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ev = out_dir / f'handoff-check-{uuid.uuid4().hex[:8]}.txt'
-        ev.write_text('plain handoff self-check evidence for completed scope\n', encoding='utf-8', newline='\n')
-        rel = ev.relative_to(Path(work)).as_posix()
+        comp = [c for c in (draft.get('completed') or [])
+                if isinstance(c, dict) and c.get('item') and isinstance(c.get('evidence'), str)]
+        if comp:
+            verified = [{'item': str(comp[0]['item']), 'evidence': str(comp[0]['evidence'])}]
+        else:
+            out_dir = Path(work) / 'reports'
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ev = out_dir / f'handoff-check-{uuid.uuid4().hex[:8]}.txt'
+            ev.write_text('plain handoff self-check evidence for completed scope\n', encoding='utf-8', newline='\n')
+            rel = ev.relative_to(Path(work)).as_posix()
+            verified = [{'item': '已完成交接范围内工作并自审', 'evidence': rel}]
         draft['handoff_check'] = {
-            'verified': [{'item': '已完成交接范围内工作并自审', 'evidence': rel}],
+            'verified': verified,
             'criteria_for_receiver': ['接手端按原冻结判据逐项核对并运行对应验证命令退出码为 0'],
             'thinking': make_thinking('handoff', text),
         }

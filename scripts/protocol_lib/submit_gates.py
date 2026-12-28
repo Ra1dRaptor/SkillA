@@ -447,26 +447,81 @@ def _content_tokens(text: str) -> set:
     return toks
 
 
+_GENERIC_BG = frozenset({'已经', '完成', '这个', '那个', '进行', '结果', '文件', '本次', '相关', '核对',
+                         '记录', '检查', '确认', '工作', '要求', '交接', '独立'})
+
+
+def nums_of(text: str) -> set:
+    return set(re.findall(r'\d+(?:\.\d+)?', str(text or '')))
+
+
+def bgs_of(text: str) -> set:
+    out = set()
+    for run in re.findall(r'[\u4e00-\u9fff]{2,}', str(text or '')):
+        for i in range(len(run) - 1):
+            bg = run[i:i + 2]
+            if bg not in _STOP_TOKENS and bg not in _GENERIC_BG:
+                out.add(bg)
+    return out
+
+
+def words_of(text: str) -> set:
+    return set(re.findall(r'[a-z_][a-z0-9_]{2,}', str(text or '').lower()))
+
+
+def kvs_of(text: str) -> set:
+    return {(m.group(1).lower(), m.group(2).strip('`"\''))
+            for m in re.finditer(r'([A-Za-z_][A-Za-z0-9_.\-]{0,31})\s*=\s*([^\s,，;；|]+)', str(text or ''))}
+
+
 def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_records: list, idx: int) -> None:
-    """R4-05: when a verified item matches a completed item, its evidence must be the direct completed
-    proof, an identical/canonical copy, an explicit cross-reference, or independent equivalent proof
-    sharing concrete values/facts — never an existing but unrelated file."""
+    """R4-05: bind each verified item to an unambiguous completed item and verify fact equivalence.
+
+    - Item correspondence: exact/normalized name, bounded ID token, or meaningful description overlap.
+      Unmatchable descriptions are rejected rather than silently skipping evidence verification.
+    - Evidence equivalence: direct completed proof (same path / identical bytes / canonical same text),
+      OR independent proof sharing BOTH a business-subject anchor AND a verified-value anchor.
+      A single isolated number (e.g. '6' in training attendance vs 6 items) or a bare mention of the
+      original filename inside an unrelated attachment is NEVER sufficient.
+    - When draft.completed carries no evidence baseline (comp_records empty), there is no completed
+      record to cross-check against; plain existence/readability was already verified by evidence_ref.
+    """
+    if not comp_records:
+        return
     matches = []
     item_id_like = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_\-]{0,31}', item_clean))
     for ci, cev in comp_records:
         ci_s = str(ci or '').strip()
+        if not ci_s:
+            continue
         exact = ci_s == item_clean or (_canon_norm(ci_s) and _canon_norm(ci_s) == _canon_norm(item_clean))
-        id_in_ci = item_id_like and bool(re.search(r'(?<![A-Za-z0-9])' + re.escape(item_clean) + r'(?![A-Za-z0-9])', ci_s))
-        if exact or id_in_ci:
+        ci_id_like = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_\-]{0,31}', ci_s))
+        id_hit = bool(
+            (item_id_like and re.search(r'(?<![A-Za-z0-9])' + re.escape(item_clean) + r'(?![A-Za-z0-9])', ci_s))
+            or (ci_id_like and re.search(r'(?<![A-Za-z0-9])' + re.escape(ci_s) + r'(?![A-Za-z0-9])', item_clean))
+        )
+        if exact or id_hit:
             matches.append((ci_s, cev))
     if not matches:
-        return
+        for ci, cev in comp_records:
+            ci_s = str(ci or '').strip()
+            if not ci_s:
+                continue
+            shared_bg = bgs_of(item_clean) & bgs_of(ci_s)
+            shared_w = words_of(item_clean) & words_of(ci_s)
+            if len(shared_bg) >= 2 or (len(shared_bg) >= 1 and len(shared_w) >= 1):
+                matches.append((ci_s, cev))
+    if not matches:
+        raise ValueError(
+            f'handoff_check.verified[{idx}].item={item_clean!r} 无法无歧义对应到 draft.completed 中已登记的完成事项：'
+            f'须使用已登记事项编号/原文，或提供能明确对应同一完成事项的 ID 或描述'
+        )
+    ev_text = _read_text_or_none(Path(work) / ev['path'])
     for _ci, cev in matches:
         if not isinstance(cev, dict):
             continue
         if ev.get('path') == cev.get('path') or ev.get('file_sha256') == cev.get('file_sha256'):
             return
-        ev_text = _read_text_or_none(Path(work) / ev['path'])
         c_text = _read_text_or_none(Path(work) / cev['path'])
         if ev_text is None or c_text is None:
             continue
@@ -474,16 +529,23 @@ def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_reco
         c_norm = re.sub(r'\s+', ' ', c_text).strip()
         if ev_norm and ev_norm == c_norm:
             return
-        base_name = Path(str(cev.get('path') or '')).name
-        if (base_name and base_name in ev_text) or (cev.get('path') and str(cev['path']) in ev_text):
-            return
-        shared = _content_tokens(ev_text) & (_content_tokens(c_text) | _content_tokens(item_clean))
-        has_num = any(ch.isdigit() for t in shared for ch in t)
-        if shared and (has_num or len(shared) >= 2):
+        subj_text = str(_ci) + ' ' + (c_text or '')
+        shared_nums = nums_of(ev_text) & nums_of(c_text)
+        shared_kvs = kvs_of(ev_text) & kvs_of(c_text)
+        shared_subj_bg = bgs_of(ev_text) & bgs_of(subj_text)
+        shared_subj_w = words_of(ev_text) & (words_of(subj_text) | words_of(item_clean))
+        subject_ok = (len(shared_subj_bg) >= 2
+                      or (len(shared_subj_bg) >= 1 and (bool(shared_subj_w) or len(shared_nums) >= 2)))
+        if nums_of(c_text) or nums_of(ev_text):
+            value_ok = bool(len(shared_nums) >= 2
+                            or (len(shared_nums) >= 1 and (bool(shared_kvs) or len(shared_subj_bg) >= 2)))
+        else:
+            value_ok = len(shared_subj_bg) >= 3
+        if subject_ok and value_ok:
             return
     raise ValueError(
-        f'handoff_check.verified[{idx}] 的证据 {ev.get("path")} 与已完成事项 {item_clean!r} 不相干或未关联：'
-        f'须引用该事项在 completed 中登记的完成证据原件，或提供明确引用同一事实/数值的独立等价验证证据'
+        f'handoff_check.verified[{idx}] 的证据 {ev.get("path")} 与已完成事项 {item_clean!r} 不相干或未关联同一验收对象：'
+        f'须引用该事项在 completed 中登记的完成证据原件，或提供同时具备同一业务对象锚点与可核数值/观测正证的独立等价证据'
     )
 
 

@@ -646,14 +646,72 @@ def _is_user_boundary_row(obj):
     return True
 
 
+def _row_message_id(obj):
+    if not isinstance(obj, dict):
+        return None
+    for key in ('id',):
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    nested = obj.get('message') if isinstance(obj.get('message'), dict) else {}
+    value = nested.get('id')
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _is_tool_boundary_row(obj):
+    if not isinstance(obj, dict):
+        return False
+    nested = obj.get('message') if isinstance(obj.get('message'), dict) else {}
+    r_role = obj.get('role') or nested.get('role')
+    t_type = str(obj.get('type') or nested.get('type') or '')
+    if r_role in ('tool', 'function') or t_type in ('function_call', 'function_call_result',
+                                                     'function_call_output', 'tool_result', 'tool_use'):
+        return True
+    content = obj.get('content') if obj.get('content') is not None else nested.get('content')
+    if isinstance(content, list) and content and all(
+            isinstance(blk, dict) and blk.get('type') in ('tool_use', 'tool_result', 'tool_call')
+            for blk in content):
+        return True
+    payload = obj.get('payload')
+    if isinstance(payload, dict) and payload is not obj:
+        return _is_tool_boundary_row(payload)
+    return False
+
+
+def _is_tool_result_row(obj):
+    """True when a tool has ALREADY returned its result (so a subsequent assistant reply is due),
+    as opposed to a bare tool/function_call invocation with no result yet."""
+    if not isinstance(obj, dict):
+        return False
+    nested = obj.get('message') if isinstance(obj.get('message'), dict) else {}
+    r_role = obj.get('role') or nested.get('role')
+    t_type = str(obj.get('type') or nested.get('type') or '')
+    if r_role in ('tool', 'function') or t_type in ('function_call_result', 'function_call_output', 'tool_result'):
+        return True
+    content = obj.get('content') if obj.get('content') is not None else nested.get('content')
+    if isinstance(content, list) and any(isinstance(blk, dict) and blk.get('type') == 'tool_result' for blk in content):
+        return True
+    payload = obj.get('payload')
+    if isinstance(payload, dict) and payload is not obj:
+        return _is_tool_result_row(payload)
+    return False
+
+
+def _line_fence_marker_count(text):
+    import re as _re
+    return len(_re.findall(r'^[ \t]{0,3}`{3,}', str(text or ''), _re.M))
+
+
 def extract_assistant_text(event):
-    """Extract THIS turn's assistant reply text for a Stop event (R2-03).
+    """Extract THIS turn's FINAL assistant message text for a Stop event (R2-03).
 
     1. Prefer host-supplied last_assistant_message / assistant_message.
-    2. Otherwise read JSONL transcript rows in order: only assistant messages AFTER the last
-       real user message belong to the current turn. If a user message is the latest turn
-       marker and no assistant text follows it, return None (never reuse previous turn's reply).
-       Transcripts with no user rows at all fall back to assistant messages in the file.
+    2. Otherwise read JSONL transcript rows: only rows AFTER the last real user boundary belong
+       to the current turn. Anchor on the last assistant message carrying visible text, but ONLY
+       if no tool/function boundary sits after it (preview followed by a tool result with no final
+       reply yet -> return None, never count the preview). When walking backwards to merge chunk
+       blocks of that final message, stop at any tool/user boundary OR any different message id
+       (adjacent preview from a different assistant message id must not be merged in).
     """
     if not isinstance(event, dict):
         return None
@@ -692,9 +750,6 @@ def extract_assistant_text(event):
             if _is_user_boundary_row(obj):
                 last_user_idx = idx
         scope = objs[last_user_idx + 1:] if last_user_idx >= 0 else objs
-        # Anchor on the last assistant message carrying visible text in this turn, then walk backwards
-        # collecting adjacent assistant text blocks and STOP at any tool/function boundary (drafts before
-        # a tool result are intermediate previews, never final delivery evidence).
         last_a_idx = -1
         for idx in range(len(scope) - 1, -1, -1):
             if _assistant_text_from_obj(scope[idx]):
@@ -702,23 +757,36 @@ def extract_assistant_text(event):
                 break
         collected = []
         if last_a_idx >= 0:
+            # If a tool RESULT (or another user boundary) follows the last visible assistant text,
+            # the final assistant reply has not been written yet -> unobserved, not delivered.
+            # A bare function_call without its result yet does not prove a later final answer landed.
+            for tail in scope[last_a_idx + 1:]:
+                if _is_user_boundary_row(tail) or _is_tool_result_row(tail):
+                    return None
+            anchor_mid = _row_message_id(scope[last_a_idx])
+            combined_text = ''
             for j in range(last_a_idx, -1, -1):
                 oj = scope[j]
-                if _is_user_boundary_row(oj):
-                    break
-                r_role = (oj.get('role') or (oj.get('message', {}).get('role')
-                          if isinstance(oj, dict) and isinstance(oj.get('message'), dict) else None)) if isinstance(oj, dict) else None
-                t_type = str(oj.get('type') or '') if isinstance(oj, dict) else ''
-                if r_role in ('tool', 'function') or t_type in ('function_call', 'function_call_result',
-                                                               'function_call_output', 'tool_result', 'tool_use'):
+                if _is_user_boundary_row(oj) or _is_tool_boundary_row(oj):
                     break
                 tj = _assistant_text_from_obj(oj)
-                if tj:
-                    collected.append(tj)
+                if not tj:
+                    # Bookkeeping rows (reasoning / context-usage / snapshots) carry no reply text.
+                    continue
+                oj_mid = _row_message_id(oj)
+                if collected and anchor_mid is not None and oj_mid is not None and oj_mid != anchor_mid:
+                    # Different assistant message id: only continue merging while an open code fence
+                    # from the streamed block is still unbalanced (odd fence-marker line count, i.e.
+                    # this final message holds the closing fence of a block opened in the prior chunk).
+                    # Once fences balance, never absorb an earlier message's self-contained fence.
+                    if _line_fence_marker_count(combined_text) % 2 == 0:
+                        break
+                collected.append(tj)
+                combined_text = '\n'.join(reversed(collected))
         if collected:
             return '\n'.join(reversed(collected))
-        # No assistant text in the current turn: never fall back to pre-boundary assistant text.
-        if last_user_idx >= 0:
+        # No readable final assistant reply in the current turn: never fall back to earlier drafts.
+        if last_user_idx >= 0 or scope:
             return None
     # Plain-text transcript fallback (e.g. exported .txt or non-JSONL log).
     if not objs or path.suffix.lower() == '.txt':

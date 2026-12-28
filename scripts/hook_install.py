@@ -325,6 +325,7 @@ def _plan_install(path: Path, scripts_dir=None, dry_run=False) -> dict:
         orig_shape = _hooks_shape(data or {})
         orig_event_names = sorted((data.get('hooks') or {}).keys()) if isinstance((data or {}).get('hooks'), dict) else []
         pristine_backup = str(backup_path) if backup_path else None
+        orig_backup_sha = _sha256_hex(raw) if raw is not None else None
         cur_is_clean_of_erp = (data is not None and (data.get('hooks') is None
                                or (isinstance(data.get('hooks'), dict)
                                    and _strip_ours(data.get('hooks') or {}, drop_empty_events=False) == (data.get('hooks') or {}))))
@@ -333,6 +334,10 @@ def _plan_install(path: Path, scripts_dir=None, dry_run=False) -> dict:
         if sidecar_old and 'original_existed' in sidecar_old and not user_replaced_clean:
             orig_existed = bool(sidecar_old.get('original_existed'))
             pristine_backup = sidecar_old.get('original_backup') or None
+            if pristine_backup:
+                orig_backup_sha = sidecar_old.get('original_backup_sha256') or orig_backup_sha
+            else:
+                orig_backup_sha = None
             orig_shape = str(sidecar_old.get('original_hooks_shape') or orig_shape)
             names_old = sidecar_old.get('original_event_names')
             if isinstance(names_old, list):
@@ -352,6 +357,7 @@ def _plan_install(path: Path, scripts_dir=None, dry_run=False) -> dict:
             'version': 1,
             'original_existed': bool(orig_existed),
             'original_backup': pristine_backup if orig_existed else None,
+            'original_backup_sha256': orig_backup_sha if orig_existed else None,
             'original_hooks_shape': orig_shape,
             'original_event_names': orig_event_names,
             'baseline_dirty': bool(baseline_dirty),
@@ -363,6 +369,38 @@ def _plan_install(path: Path, scripts_dir=None, dry_run=False) -> dict:
         plan['sidecar_payload'] = (json.dumps(meta, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     plan['result']['backup'] = result_backup
     return plan
+
+
+def _verified_backup_raw(sidecar, backup_file: Path):
+    """Return verified original backup bytes, or None when missing, tampered, or unbound.
+
+    A valid-JSON backup edited after install must never substitute arbitrary settings: its bytes
+    must match the content-hash encoded in its filename (when present) and the SHA-256 recorded in
+    the install sidecar, parse to a settings dict, and contain no managed ERP hooks.
+    """
+    backup_file = Path(backup_file)
+    try:
+        if not backup_file.is_file():
+            return None
+        cand = backup_file.read_bytes()
+        cand_sha = _sha256_hex(cand)
+        m = re.fullmatch(r'settings-backup-([0-9a-f]{16})\.json', backup_file.name)
+        if m and cand_sha[:16] != m.group(1):
+            return None
+        exp_sha = sidecar.get('original_backup_sha256') if isinstance(sidecar, dict) else None
+        if isinstance(exp_sha, str) and exp_sha and cand_sha != exp_sha:
+            return None
+        parsed = json.loads(cand.decode('utf-8-sig'))
+        if not isinstance(parsed, dict):
+            return None
+        if 'hooks' in parsed and parsed['hooks'] is not None and not isinstance(parsed['hooks'], dict):
+            return None
+        if isinstance(parsed.get('hooks'), dict):
+            if _strip_ours(parsed.get('hooks') or {}, drop_empty_events=False) != (parsed.get('hooks') or {}):
+                return None
+        return cand
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
 
 
 def _orig_event_names(path: Path, sidecar, old_hooks: dict) -> list:
@@ -450,19 +488,10 @@ def _plan_uninstall(path: Path, dry_run=False) -> dict:
             target_delete = True
             exact_restore = True
         elif sidecar.get('original_backup'):
-            backup_file = Path(str(sidecar['original_backup']))
-            if backup_file.is_file():
-                cand = backup_file.read_bytes()
-                try:
-                    parsed = json.loads(cand.decode('utf-8-sig'))
-                    exact_restore = isinstance(parsed, dict)
-                    if exact_restore and isinstance(parsed.get('hooks'), dict):
-                        if _strip_ours(parsed.get('hooks') or {}, drop_empty_events=False) != (parsed.get('hooks') or {}):
-                            exact_restore = False
-                    if exact_restore:
-                        target_raw = cand
-                except (UnicodeDecodeError, ValueError):
-                    exact_restore = False
+            cand = _verified_backup_raw(sidecar, Path(str(sidecar['original_backup'])))
+            if cand is not None:
+                target_raw = cand
+                exact_restore = True
 
     if not exact_restore:
         new_data = _semantic_uninstall_data(data, stripped, sidecar)
@@ -524,7 +553,12 @@ def _remerge_uninstall_outcome(path: Path, cur_raw, plan) -> tuple[bytes | None,
 
 
 def _commit_plans(plans: list[dict]) -> None:
-    """Write settings -> backups -> sidecars atomically per file with full transaction rollback."""
+    """Write settings -> backups -> sidecars atomically per file with conflict-safe CAS rollback.
+
+    Rollback only restores a target when its current bytes still equal what THIS transaction last
+    wrote to it. External saves (before or after our write) are never overwritten; they are reported
+    explicitly as conflicts with non-zero/exception failure.
+    """
     active = [p for p in plans if (p['settings_write'] or p.get('settings_delete') or p['backup_path'] is not None
                                    or p['sidecar_write'] or p['sidecar_delete'])]
     if not active:
@@ -540,6 +574,25 @@ def _commit_plans(plans: list[dict]) -> None:
             touched.add(Path(p['sidecar_path']))
     ordered = sorted(touched, key=lambda x: str(x))
     saved = {tp: (tp.read_bytes() if tp.exists() else None) for tp in ordered}
+    our_writes: dict[Path, bytes | None] = {}
+
+    def _ensure_saved(tp: Path) -> None:
+        tp = Path(tp)
+        if tp not in saved:
+            saved[tp] = tp.read_bytes() if tp.exists() else None
+
+    def _tracked_write(tp: Path, payload: bytes) -> None:
+        tp = Path(tp)
+        _ensure_saved(tp)
+        _write_atomic(tp, payload)
+        our_writes[tp] = payload
+
+    def _tracked_unlink(tp: Path) -> None:
+        tp = Path(tp)
+        _ensure_saved(tp)
+        if tp.exists():
+            tp.unlink()
+        our_writes[tp] = None
 
     # Optimistic concurrency guard: refuse to overwrite edits saved after preflight planning.
     for p in active:
@@ -555,9 +608,6 @@ def _commit_plans(plans: list[dict]) -> None:
     last_known = {Path(p['path']): p['preflight_raw'] for p in active}
     try:
         # 1) settings first (patched _write_atomic failure on a later target lands here and rolls back).
-        # Re-check each target immediately before its write: if the host/app saved an edit after preflight
-        # (including between writing target 1 and target 2), re-merge onto the CURRENT bytes instead of
-        # overwriting the external edit with our stale preflight payload.
         for p in active:
             target = Path(p['path'])
             cur_now = target.read_bytes() if target.exists() else None
@@ -567,53 +617,93 @@ def _commit_plans(plans: list[dict]) -> None:
                     p['settings_payload'] = new_payload
                     p['settings_write'] = True
                     p['settings_delete'] = False
+                    # The external save succeeded and became the pre-install baseline for our merge.
+                    # Rebuild sidecar baseline and content-hash backup from cur_now so a later uninstall
+                    # preserves the app's saved values/new file instead of restoring pre-save bytes.
+                    cur_data = json.loads(cur_now.decode('utf-8-sig')) if cur_now is not None else None
+                    cur_hooks = (cur_data or {}).get('hooks')
+                    cur_clean_of_erp = (cur_data is None or cur_hooks is None or
+                                        (isinstance(cur_hooks, dict) and
+                                         _strip_ours(cur_hooks, drop_empty_events=False) == cur_hooks))
+                    bp_now = None
+                    if cur_now is not None:
+                        bp_now = target.parent / f'settings-backup-{_sha256_hex(cur_now)[:16]}.json'
+                        p['backup_path'] = bp_now
+                        p['backup_payload'] = cur_now
+                        p['result']['backup'] = str(bp_now)
+                    try:
+                        sc_doc = json.loads(p['sidecar_payload'].decode('utf-8')) if p.get('sidecar_payload') else {}
+                        if not isinstance(sc_doc, dict):
+                            sc_doc = {}
+                    except (ValueError, UnicodeDecodeError):
+                        sc_doc = {}
+                    sc_doc.update({
+                        'version': 1,
+                        'original_existed': bool(cur_now is not None),
+                        'original_backup': str(bp_now) if bp_now is not None else None,
+                        'original_backup_sha256': _sha256_hex(cur_now) if cur_now is not None else None,
+                        'original_hooks_shape': _hooks_shape(cur_data or {}),
+                        'original_event_names': sorted(cur_hooks.keys()) if isinstance(cur_hooks, dict) else [],
+                        'baseline_dirty': False if cur_clean_of_erp else True,
+                        'last_written_sha256': _sha256_hex(new_payload),
+                    })
+                    p['sidecar_payload'] = (json.dumps(sc_doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+                    p['sidecar_write'] = True
+                    p['sidecar_delete'] = False
                 else:
                     t_raw, t_del = _remerge_uninstall_outcome(target, cur_now, p)
                     p['settings_payload'] = t_raw
                     p['settings_delete'] = bool(t_del)
                     p['settings_write'] = (not t_del and t_raw != cur_now)
-                if p.get('sidecar_write') and p.get('sidecar_payload') is not None:
-                    try:
-                        sc_doc = json.loads(p['sidecar_payload'].decode('utf-8'))
-                        sc_doc['last_written_sha256'] = _sha256_hex(p['settings_payload']) if p['settings_payload'] is not None else None
-                        p['sidecar_payload'] = (json.dumps(sc_doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-                    except (ValueError, UnicodeDecodeError):
-                        pass
+                    if p.get('sidecar_write') and p.get('sidecar_payload') is not None:
+                        try:
+                            sc_doc = json.loads(p['sidecar_payload'].decode('utf-8'))
+                            sc_doc['last_written_sha256'] = _sha256_hex(p['settings_payload']) if p['settings_payload'] is not None else None
+                            p['sidecar_payload'] = (json.dumps(sc_doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+                        except (ValueError, UnicodeDecodeError):
+                            pass
             last_known[target] = cur_now
             if p['settings_write']:
-                _write_atomic(target, p['settings_payload'])
+                _tracked_write(target, p['settings_payload'])
                 last_known[target] = p['settings_payload']
             elif p.get('settings_delete'):
-                if target.exists():
-                    target.unlink()
+                cur_before_del = target.read_bytes() if target.exists() else None
+                if cur_before_del != last_known.get(target):
+                    raise ValueError(f'settings.json 在卸载删除前被外部修改，拒绝删除：{target}')
+                _tracked_unlink(target)
                 last_known[target] = None
         # 2) immutable content-hash backups (create only; never overwrite different existing bytes)
         for p in active:
             bp = p['backup_path']
             if bp is not None and p['backup_payload'] is not None:
                 bp = Path(bp)
+                _ensure_saved(bp)
                 if not bp.exists():
-                    _write_atomic(bp, p['backup_payload'])
+                    _tracked_write(bp, p['backup_payload'])
                 elif bp.read_bytes() != p['backup_payload']:
                     raise ValueError(f'备份文件内容与哈希不一致：{bp}')
         # 3) state sidecars (create/update or delete on uninstall)
         for p in active:
             sc = Path(p['sidecar_path'])
             if p['sidecar_delete']:
-                if sc.exists():
-                    sc.unlink()
+                _tracked_unlink(sc)
             elif p['sidecar_write'] and p['sidecar_payload'] is not None:
                 if not sc.exists() or sc.read_bytes() != p['sidecar_payload']:
-                    _write_atomic(sc, p['sidecar_payload'])
+                    _tracked_write(sc, p['sidecar_payload'])
     except Exception as exc:
         rollback_errors = []
-        partial = []
-        for tp in reversed(ordered):
+        conflicts = []
+        ordered_all = sorted(saved.keys(), key=lambda x: str(x))
+        for tp in reversed(ordered_all):
             orig = saved[tp]
+            cur = tp.read_bytes() if tp.exists() else None
+            if cur == orig:
+                continue
+            # Only roll back bytes still in our exact post-write state; external saves stay untouched.
+            if tp not in our_writes or cur != our_writes[tp]:
+                conflicts.append(str(tp))
+                continue
             try:
-                cur = tp.read_bytes() if tp.exists() else None
-                if cur == orig:
-                    continue
                 if orig is None:
                     if tp.exists():
                         tp.unlink()
@@ -621,17 +711,20 @@ def _commit_plans(plans: list[dict]) -> None:
                     _atomic_replace(tp, orig)
             except Exception as rb_exc:
                 rollback_errors.append(f'{tp}: {rb_exc}')
-        for tp in ordered:
+        partial = []
+        for tp in ordered_all:
             orig = saved[tp]
             cur = tp.read_bytes() if tp.exists() else None
             if cur != orig:
                 partial.append(str(tp))
-        if rollback_errors or partial:
+        conflict_set = set(conflicts)
+        hard_partial = [name for name in partial if name not in conflict_set]
+        if rollback_errors or hard_partial:
             rec_dir = Path(tempfile.mkdtemp(prefix='erp-hook-recovery-'))
             originals_dir = rec_dir / 'originals'
             originals_dir.mkdir(parents=True, exist_ok=True)
             original_records = []
-            for tp in ordered:
+            for tp in ordered_all:
                 orig = saved[tp]
                 saved_copy = None
                 if orig is not None:
@@ -645,11 +738,17 @@ def _commit_plans(plans: list[dict]) -> None:
             rec_file.write_text(json.dumps({
                 'cause': f'{type(exc).__name__}: {exc}',
                 'partial_files': partial, 'rollback_errors': rollback_errors,
+                'external_conflicts_preserved': conflicts,
                 'originals': original_records,
             }, ensure_ascii=False, indent=2), encoding='utf-8', newline='\n')
             raise RuntimeError(
                 f'配置事务部分落盘且回滚未完全恢复；部分落盘文件清单={partial}；'
-                f'回滚错误={rollback_errors}；恢复记录路径={rec_file}'
+                f'回滚错误={rollback_errors}；外部并发修改保留文件={conflicts}；恢复记录路径={rec_file}'
+            ) from exc
+        if conflicts:
+            raise RuntimeError(
+                f'配置事务中断且检测到外部并发保存冲突（外部保存字节已原样保留、未回滚外部写入；'
+                f'本事务自身未受外部改动的写入已恢复）：冲突文件={conflicts}；原始错误={type(exc).__name__}: {exc}'
             ) from exc
         raise
 

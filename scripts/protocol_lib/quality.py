@@ -871,12 +871,71 @@ def amended_candidate(data, snapshot):
     return record.get('phase')=='reviewing' and record['self_check']['plan_sha256']!=plan_sha(data)
 
 
-def _bind_thinking_evidence(work, thinking):
+def _thinking_context_for(plan, history, checks_map):
+    """Deterministic (context_text, bound_paths) for thinking evidence relevance checks.
+
+    Self-check and candidate() both compute this from (plan, past.quality, self_check checks),
+    so publish pre-check recomputes the exact same relevance outcome as self-check.
+    """
+    ctx = _task_text(plan, history or {})
+    obs_parts = [str(v['observed']) for v in (checks_map or {}).values()
+                 if isinstance(v, dict) and v.get('observed')]
+    if obs_parts:
+        ctx = ctx + '；' + '；'.join(obs_parts)
+    bpaths = {str(v['evidence']['path']).replace('\\', '/') for v in (checks_map or {}).values()
+              if isinstance(v, dict) and isinstance(v.get('evidence'), dict) and v['evidence'].get('path')}
+    bpaths.update(str(a).replace('\\', '/') for a in (plan.get('artifacts') or []) if isinstance(a, str))
+    return ctx, bpaths
+
+
+def _thinking_evidence_relevant(ev: dict, slice_text, line_no, item: dict, context_text: str, norm_bound: set) -> None:
+    """R3-01: explicit thinking evidence must carry facts related to the claimed observation/item,
+    not merely exist on disk (an existing room-calendar file must never serve as tally recompute proof)."""
+    import re as _re
+    ev_norm_path = ev['path'].replace('\\', '/')
+    if slice_text is None:
+        if ev_norm_path in norm_bound:
+            return
+        raise ValueError(
+            f'thinking.applied 方法 {item.get("id")} 的显式证据 {item.get("evidence")} 非可读文本且未绑定为当前判据证据/成品，'
+            f'无法核对其与所声明复算事实的归属关系'
+        )
+    body = slice_text.strip()
+    claim = str(item.get('finding') or '')
+    claim_nums = submit_gates.nums_of(claim)
+    slice_nums = submit_gates.nums_of(body)
+    anchor = claim + ' ' + (context_text or '')
+    # 1) Explicit line citation pointing at an atomic scalar token (e.g. original.txt#L1 -> '1').
+    if line_no is not None and _re.fullmatch(r'[A-Za-z0-9_.\-+=:/]{1,32}', body):
+        return
+    # 2) Evidence slice contains a concrete number that the method finding itself cites.
+    if slice_nums and claim_nums and (slice_nums & claim_nums):
+        return
+    # 3) Shares concrete observation value with claim/context AND semantic object tokens with finding.
+    shared_ctx_nums = slice_nums & submit_gates.nums_of(anchor)
+    shared_claim_tokens = ((submit_gates.bgs_of(body) & submit_gates.bgs_of(claim))
+                           or (submit_gates.words_of(body) & submit_gates.words_of(claim)))
+    if shared_ctx_nums and shared_claim_tokens:
+        return
+    # 4) Qualitative finding (no numeric literal in claim): semantic fact overlap with the finding.
+    if not claim_nums and body and shared_claim_tokens:
+        return
+    # 5) File is one of the current check's own bound evidence / artifact files (already verified).
+    if ev_norm_path in norm_bound and body:
+        return
+    raise ValueError(
+        f'thinking.applied 方法 {item.get("id")} 的显式证据 {item.get("evidence")} 与所声明事实/验收项不符：'
+        f'引用内容未包含该方法复算记录所述的数值或业务对象正证，拒绝仅凭文件存在与摘要一致记为证据来源'
+    )
+
+
+def _bind_thinking_evidence(work, thinking, context_text='', bound_paths=None):
     """Validate any explicit applied[].evidence file/line reference on disk right now and bind its hashes.
-    Deterministic given (work bytes, thinking) so publish pre-check recomputes the exact same record."""
+    Deterministic given (work bytes, thinking, context_text, bound_paths) so publish pre-check recomputes identically."""
     if not isinstance(thinking, dict):
         return thinking
     out = dict(thinking)
+    norm_bound = {str(p).replace('\\', '/') for p in (bound_paths or ())}
     new_applied = []
     for item in (thinking.get('applied') or []):
         if not isinstance(item, dict):
@@ -885,6 +944,19 @@ def _bind_thinking_evidence(work, thinking):
         it = dict(item)
         if 'evidence' in it and it.get('evidence') is not None:
             ev = submit_gates.evidence_ref(work, it['evidence'])
+            _rel, line_no = checklist.evidence_reference(it['evidence'])
+            fp = Path(work) / ev['path']
+            slice_text = None
+            try:
+                raw_txt = fp.read_bytes().decode('utf-8-sig')
+                if line_no is not None:
+                    lines = raw_txt.splitlines()
+                    slice_text = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else None
+                else:
+                    slice_text = raw_txt
+            except (OSError, UnicodeDecodeError):
+                slice_text = None
+            _thinking_evidence_relevant(ev, slice_text, line_no, it, context_text or '', norm_bound)
             it['evidence'] = item['evidence']
             it['evidence_path'] = ev['path']
             it['evidence_sha256'] = ev['sha256']
@@ -1012,8 +1084,10 @@ def self_check(base, data, work, actor, session, ticket, request, past):
         if nd:
             norm_baseline[rel] = 'norm:' + nd
     deliverable_kind = plan.get('deliverable', 'implementation')
+    _ctx_sc, _bpaths_sc = _thinking_context_for(plan, received, checks)
     thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('self_check', _task_text(plan, received), request.get('thinking'),
-                                              domain=_domain_of(plan), deliverable=deliverable_kind))
+                                              domain=_domain_of(plan), deliverable=deliverable_kind),
+                                       context_text=_ctx_sc, bound_paths=_bpaths_sc)
     hidden_audit = submit_gates.validate_hidden_audit(work, request, deliverable=deliverable_kind,
                                                     required_artifacts=plan.get('artifacts') or list(value.get('artifacts') or {}))
     _cond_problems, cond_details = repair_gate.verify_condition_rules(work, contract or {},
@@ -1026,6 +1100,7 @@ def self_check(base, data, work, actor, session, ticket, request, past):
               'configuration':data.get('role_runs',{}).get('producer'),
               'plan_sha256':plan_sha(data),
               'thinking':thinking, 'hidden_audit':hidden_audit, 'condition_receipts':cond_details,
+              'explicit_condition_receipts': (request.get('condition_receipts') if isinstance(request.get('condition_receipts'), list) else []),
               'signature':signature(value),'business_signature':business_signature(value),
               'proof_signature':proof_signature(value),'repairs':repairs,
               'artifacts':value.get('artifacts') or {},
@@ -1055,9 +1130,11 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
         if evidence(work,expected['reference'])!=expected:
             raise ValueError('修复证据已变化，请复验后再提交')
     history = past.get('quality',{})
+    _ctx_pub, _bpaths_pub = _thinking_context_for(data['plan'], history, proof.get('checks'))
     verified_thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('self_check', _task_text(data['plan'], history),
                                                        proof.get('thinking'), domain=_domain_of(data['plan']),
-                                                       deliverable=data['plan'].get('deliverable', 'implementation')))
+                                                       deliverable=data['plan'].get('deliverable', 'implementation')),
+                                               context_text=_ctx_pub, bound_paths=_bpaths_pub)
     if verified_thinking != proof.get('thinking'):
         raise ValueError('self-check 思维调用记录与当前任务判据不符或被修改，请重新执行 self-check')
     submit_gates.verify_hidden_audit(work, proof.get('hidden_audit'))
@@ -1071,7 +1148,8 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
                              'after': item.get('after'), 'change': item.get('change'),
                              'evidence': ev_d.get('reference'), 'evidence_sha256': ev_d.get('sha256'),
                              'evidence_path': ev_d.get('path')})
-        problems, _states = repair_gate.verify_contract(work, contract, receipts)
+        problems, _states = repair_gate.verify_contract(work, contract, receipts,
+                                                        explicit_receipts=proof.get('explicit_condition_receipts'))
         if problems:
             raise ValueError('完整再送审门（发布前对同一候选摘要复核）拒绝：' + '；'.join(problems))
     if history.get('phase')=='diagnose' and history.get('blockers'):
@@ -1112,8 +1190,13 @@ def review(base, data, work, actor, session, ticket, past, request):
             or binding(work,plan,proof['checks'])!=proof['binding']):
         raise ValueError('独立审核须核对原候选成品、自检证据和不同会话')
     deliverable_kind = plan.get('deliverable', 'implementation')
+    _rev_cm = {str(r.get('id')): {'observed': r.get('observed'),
+                                  'evidence': {'path': str(r.get('evidence') or '').split('#', 1)[0].split(':', 1)[0].replace('\\', '/')}}
+               for r in (request.get('checks') or []) if isinstance(r, dict) and r.get('id')}
+    _ctx_rv, _bpaths_rv = _thinking_context_for(plan, candidate_record, _rev_cm)
     thinking = _bind_thinking_evidence(work, submit_gates.validate_thinking('review', _task_text(plan, candidate_record), request.get('thinking'),
-                                              domain=_domain_of(plan), deliverable=deliverable_kind))
+                                              domain=_domain_of(plan), deliverable=deliverable_kind),
+                                       context_text=_ctx_rv, bound_paths=_bpaths_rv)
     checks, blockers, deferred = [], [], []
     full = all_checks(plan,request)
     carried = set()
