@@ -1,6 +1,6 @@
 # 工作区卫生、产出契约与空间回收（Rule-52 / IN-4 · r24）
 
-> 适用：用户说「整理我的工作空间」「按规则摆放」「做好归档」「释放空间」时自动进入本路线；不需要用户列文件名或复制整理提示词。
+> 适用双模式：① 存量人工整理（WH1–WH8）：用户说「整理我的工作空间」「按规则摆放」「做好归档」「释放空间」时进入，走 L0–L3 逐项授权；② 日常自动增量收尾（WH9–WH12）：**每次非闲聊任务与每个会话默认执行**，由 `scripts/session_hygiene.py` 与跨端卫生钩子强制落实，防止临时文件堆积。
 > 入口：`scripts/workspace_organizer.py`（inventory / plan / apply / restore / verify / space-report）。默认只读；**永不默认永久删除**；L3 必须逐项确认 + `--authorize`。
 
 ## WH1 默认目录布局与命名
@@ -93,3 +93,39 @@ L3 逐项授权删除且永不删 unknown 与最后副本 / 错误批准与仅�
 - Rule-50（file-organization）：通用归档；Rule-52 管工作区卫生、空间回收与执行事务。
 - Rule-51（coding-minimality）：整理脚本复用标准库与现有工具，保持必要校验与错误处理。
 - Rule-49（anti-hallucination）：空间数字与释放字节必须可复算；真实盘未知写 UNVERIFIABLE。
+
+## WH9 每次任务的配置与选盘授权（先问用户、看各盘剩余空间）
+
+- 配置文件：用户主目录 `~/.erp-hygiene.json`（可用环境变量 `ERP_HYGIENE_CONFIG` 覆盖）。字段：`archive_root`（归档库根）、`temp_root`（临时副本根）、`temp_quota_bytes`（默认 2 GiB）、`sweep_stale_hours`（默认 24h）、`keep_latest_releases`（默认 2）、`min_free_warn_bytes`（默认 15 GiB）。
+- **首次配置必须先询问用户**：未配置时由模型运行 `python -B -X utf8 scripts/session_hygiene.py configure`，脚本列出各盘真实 `total/free/used_pct` 与推荐方案（推荐非系统盘且可用空间最大者），**必须向用户展示盘位空间并询问用户选定归档库根与临时副本根**后再写入配置；非交互环境无参数调用退出码 2 并返回 `NEED_USER_CHOICE` 与推荐方案，绝不擅自选定盘根创建归档库。
+- 路径红线：归档库根与临时根必须是绝对路径的**具体子目录**，禁止指向盘根（如 `E:\`）、`Windows`、桌面、文档、下载等目录。配置修改可随时用 `configure --archive-root <路径> --temp-root <路径> --quota-gib <数值>` 更新。
+- **归档库不堆在系统盘**：用户选定非系统盘（如 `E:\ERP_Archive`）后，源码快照、旧版包、安装器备份全部写入该归档库，不在 C 盘重复堆积。
+
+## WH10 每次任务的临时命名空间与归属凭证（provenance）
+
+- 禁止在系统 Temp 根直接散落临时脚本/解包目录（`mkdtemp()` 裸写 Temp 根），也不得在桌面、文档、下载根创建工作目录。
+- 需要临时解包、测试矩阵、回放副本或大文件中间数据时，先执行 `session_hygiene.py init --task <任务ID> --session <会话ID> --work <工作区>`，返回本任务专属临时目录 `<temp_root>/<任务>-<hash>/` 及 `owner_token`；该目录含 `.erp-owner.json`（含随机 `owner_token`、`task_id`、`session_id`、`created_at`）作为**归属凭证**。
+- 工作区内本任务在 `.scratch/` 下产生的一次性子目录用 `session_hygiene.py register-disposable --work <工作区> --session <会话ID> <相对路径...>` 登记；脚本内部一次性文件优先用 `TemporaryDirectory` 在专属临时根内创建。
+- **无凭证目录不自动删**：任何目录若没有合法 `.erp-owner.json`（或不在 `hygiene-owned.json` 登记）一律视为归属不明，自动收尾**只跳过不删除**，绝不靠目录名前缀猜测后强删他人或并行任务文件。
+
+## WH11 任务收尾：旧源码快照 + 只留最新版包 + 一次性文件直删（真实释放空间）
+
+- 收尾命令：`python -B -X utf8 scripts/session_hygiene.py closeout --work <工作区> [--task <ID>] [--session <SID>] [--snapshot-source <源码目录>] [--release-dir <发布目录>] --apply`。不带 `--apply` 为只读计划模式，不改任何文件。
+- **旧源码快照保存到归档库**：传 `--snapshot-source` 时，若是 Git 仓库优先生成 `git bundle`（含 `HEAD` 全部提交与 `UNCOMMITTED_STATUS.txt` 未提交变更记录），非 Git 或 bundle 不可用时生成排除 `.git/__pycache__/.scratch/node_modules` 的 `source.tar.gz`；写入 `<archive_root>/snapshots/<YYYYMMDD>/...` 并附 SHA-256 清单（`SNAPSHOT.json`）。**未提交源码本身保留在原工作区，绝不删除或回滚**。
+- **本地只留最新版包**：指定 `--release-dir` 时，本地按修改时间只保留最新 `keep_latest_releases` 个发布目录（默认 2 个，覆盖最新正式包与当前在审候选），其余旧发布目录先跨盘复制到 `<archive_root>/old-releases/` 并逐文件核对 SHA-256，核对一致后才删除原位置目录并写 `INDEX.json` 映射（内容不丢失、可恢复）。
+- **一次性文件永久直删（不进回收站）**：对带合法归属凭证的本会话临时目录、已登记的 `.scratch` disposable 子目录、`__pycache__` 缓存，使用原生 `os.unlink` + `os.rmdir` 后序删除（**严禁调用 `shutil.rmtree`**，以免被宿主沙箱重定向进回收站而不释放 C 盘空间），Windows 自动加 `\?\` 长路径支持。删除前校验目标不在授权根之外、路径每段无 junction/reparse 穿越、非盘根/系统/个人关键目录，Windows 下进程先切出待删目录避免句柄占用。
+- **受保护永不删**：用户提供输入原件、未提交/未跟踪但归属不明的源码文件、最终交付物、`verification-summary.json` / `MANIFEST.json` / `SHA256.txt` / 交接与验收证据文件、共同归档票据快照链（`snapshots/`、`QUALITY.json`、`CURRENT.json`）、敏感文件。收尾回执写入 `reports/hygiene/closeout-*.json`，记录实际删除字节与快照位置。
+
+## WH12 三层清理防线、跨端钩子矩阵与安装器自整洁
+
+- **第 1 层 Stop（准备结束本轮）**：先自动清理工作区 `__pycache__`；普通非项目会话直接清理本会话专属临时根后放行；项目任务若 `PENDING.md` 仍有未完成项不干预；项目待办全部完成后若仍有本会话临时目录/disposable 目录，第一次 `Stop` 提醒模型运行 `closeout`（含源码快照）并 `continue:false` 阻断一次，`stop_hook_active=true` 重入或再次 Stop 时钩子直接自动执行安全 `closeout` 并放行（**绝不死循环**）；目录清理干净后提醒标记自动复位。
+- **第 2 层 SessionEnd（会话关闭/退出）**：无条件清理当前 `session_id` 名下带匹配凭证的临时命名空间并写事件日志（滚动保留最近 300 条，日志本身有界）。
+- **第 3 层 惰性孤儿清扫（`UserPromptSubmit`/`SessionStart`，每会话每小时最多一次）**：只扫 `<temp_root>/` 与系统 `Temp/erp-run/` 下一级子目录，仅清理**带合法 `.erp-owner.json`、不属于当前会话、距最后修改超过 `sweep_stale_hours`（默认 24h）**的孤儿目录；无凭证目录计入 `unowned_skipped` 保留。进程崩溃/强杀来不及执行清理留下的临时目录由此兜底回收。
+- **跨端卫生守卫钩子**由独立安装器 `scripts/hygiene_hooks.py`（`--install` / `--uninstall` / `--status`）安装，命令携带 `--hook --erp-hygiene-hook` 指向 `session_hygiene.py`，**与质量交棒钩子（`hooks.py --erp-hook`）完全独立、互不卸载或误认**：
+  - WorkBuddy（`~/.workbuddy/settings.json`）与 CodeBuddy（`~/.codebuddy/settings.json`）：合并 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`Stop` 事件；
+  - Codex（`$CODEX_HOME/hooks.json` 或 `~/.codex/hooks.json`）：按官方 `hooks.json` 格式合并 `SessionStart/SessionEnd/UserPromptSubmit/Stop`。**Codex 非托管钩子必须在 Codex 内执行 `/hooks` 审查并标记信任后才实际运行**，安装后未实测触发前标 `UNVERIFIABLE`；
+  - Qwen Code（`~/.qwen/settings.json`）：使用官方 `command` + `args` 直调格式（不经 shell 解析）；
+  - Kimi Code（`~/.kimi-code/config.toml`）：`[[hooks]]` **严格只写 `event`、`command`、`timeout`**（Kimi 官方限制多字段会导致加载失败），且包裹在 `# >>> erp-hygiene-hooks >>>` / `# <<< erp-hygiene-hooks <<<` 受管标记内，保留其他所有 TOML 配置与用户原有 `[[hooks]]`。
+- 安装器只写入宿主目录已存在（或显式 `--include-missing-hosts`）的目标；采用内存预检 + 失败全量回滚，记录原始事件键与原始字节以便卸载恢复原状（原不存在的空事件不残留，原存在的空事件保留）；**配置备份集中存放于 `<archive_root>/installer-backups/`（或状态目录下专用备份夹），绝不往用户配置目录散落 `.bak` 文件，且每个目标最多轮转保留 5 份历史备份**。`install.py` 在配置归档库后写 `AGENTS.md` 备份同样集中写入该备份目录。
+- **存量历史残留边界**：对 Temp 或归档目录中早已存在、无本协议归属凭证的遗留目录（其他项目残留、历史测试矩阵），本规则只通过 `space-report` / 只读盘点输出体积与前缀排行报告，由用户圈选批准后再清理；未经用户逐项/逐批确认绝不自动删除无凭证存量文件。
+- 与 WH1–WH8 的关系：WH1–WH8 管「用户发起整理时的存量事务与 L0–L3 审批」；WH9–WH12 管「每次任务与每次会话的日常增量自动收尾」。用户配置卫生归档库并启用卫生守卫钩子，即构成对 WH11 列明「有归属凭证的一次性临时目录与可再生缓存」的长期例行自动清理授权，不再逐项重复询问；对其他一切文件仍按 T5/A2 审批。

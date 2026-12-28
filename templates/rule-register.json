@@ -913,18 +913,18 @@
     {
       "id": "Rule-52",
       "legacy_line": "Rule-52（r22 新增）：工作区卫生、产出契约与空间回收",
-      "purpose": "工作区整理、归档与空间回收缺统一执行/恢复/空间核算：只读盘点、保护规则、L0-L3 授权门、幂等与恢复",
-      "action": "inventory（只读，剪枝 junction/reparse）→ plan（绑定规范化根/模式/清单哈希/逐项动作/批准事件）→ apply（L0 只读/L1 可逆归档+已验证备份/L2 隔离/L3 逐项授权释放）；保护 active/交付物/证据/嵌套与外层 Git tracked/引用对象/用户保留/敏感/硬链接共享/唯一源/唯一备份；重复按 SHA-256 分组且至少保留一份可取回副本；不按年龄判无用；unknown 永不删除；事务 pending 意图+续跑+幂等，损坏归档仅从同摘要备份恢复；同时记录逻辑与分配字节、硬链接按文件 ID 合并、卷可用前后观测；输出 INDEX.md（含 index-detail 全量）、SPACE_REPORT.md 与任务索引；临时/构建/探针目录仅放当前工作区 .scratch/ 或系统临时目录，不得落在桌面等用户目录根，已落用户目录的按 L1 可逆归档并留哈希清单与恢复映射",
-      "oracle": "references/workspace-hygiene.md 存在并被 SKILL.md 引用、entry-policy 有路由；scripts/workspace_organizer.py 提供 inventory/plan/apply/restore/verify/space-report；scripts/test_workspace_organizer.py --self-test 全过（含 junction/事务中断/批次续跑/损坏归档/硬链接/任务索引/真实小文件/5 任务 20GB 模拟）",
-      "verification": "运行 scripts/test_workspace_organizer.py --self-test 与 test_router.py --self-test；machine 只核文件结构/哈希/路径白名单/保护规则/事务与空间口径；是否同意整理/释放空间、逐项批准与用户保留项由 human/user 决定；真实磁盘与真实工作区由 host 实测，无法确认标 UNVERIFIABLE",
+      "purpose": "每次任务产生大量临时解包/测试副本/回放目录与旧版包堆积占满系统盘，纯人工提示词与存量 L0-L3 整理无法根治；需每次任务自动收尾与凭证边界保护",
+      "action": "双模式执行：① 存量人工整理走 WH1–WH8（inventory/plan/apply/restore/verify，L0 只读/L1 可逆/L2 隔离/L3 逐项授权）；② 每次任务日常收尾走 WH9–WH12：首次配置展示各盘可用空间并询问用户选定归档库根与临时根（存 ~/.erp-hygiene.json，禁盘根/系统目录）；任务用 session_hygiene.py init 建带 .erp-owner.json（owner_token+session_id）的专属临时根并登记 .scratch disposable 子目录；结束运行 closeout --apply 将源码快照（git bundle / tar.gz 附 SHA-256 清单）写入归档库 snapshots、release_dir 仅留最新 keep_latest_releases 个旧版经跨盘 SHA 核对移入归档库 old-releases，并用原生 os.unlink/os.rmdir（非 shutil.rmtree，绕过回收站重定向）永久删除有凭证临时目录/disposable/__pycache__；Stop/SessionEnd/超24h惰性孤儿清扫三层自动防线，只自动清有归属凭证目标，无凭证存量只盘点待用户圈选；跨端卫生钩子由 hygiene_hooks.py 安装（WB/CB settings.json、Codex hooks.json、Qwen command+args、Kimi config.toml 严格字段受管块，独立 --erp-hygiene-hook 标记，事务回滚、备份集中专用目录最多轮转 5 份），Codex 需 /hooks 信任",
+      "oracle": "references/workspace-hygiene.md 含 WH1–WH12 并被 SKILL.md 引用、entry-policy 有 workspace-hygiene 路由；test_workspace_organizer.py 与 test_session_hygiene.py 全过；hygiene_hooks.py 安装 5 端配置保留用户原钩子且卸载恢复",
+      "verification": "运行 scripts/test_workspace_organizer.py --self-test、scripts/test_session_hygiene.py --self-test 与 test_router.py --self-test；machine 核配置/凭证/路径/junction/快照哈希/归档核对/原生删除/防循环/跨端合并与卸载；首次归档盘选择与无凭证存量删除由 user 批准（human）；各宿主真实触发与 Codex /hooks 信任由 host 实测，未实测标 UNVERIFIABLE",
       "mode": "machine",
       "script": "test_workspace_organizer.py",
-      "machine_gate": "test_workspace_organizer.py --self-test（12 组，含真实小文件与 5 任务 20GB 模拟）",
-      "applies_when": "用户说整理工作空间/按规则摆放/做归档/释放空间，或任何需要盘点与清理的目录",
-      "stage": "归档",
-      "evidence": "references/workspace-hygiene.md、file-inventory.json、SPACE_REPORT.md、INDEX.md、operation.json（原路径映射+恢复命令）",
-      "positive": "先只读盘点并出计划；L0 不移动；L1 可逆归档并写已验证备份、映射、可恢复；L2 quarantine 不删除；L3 仅 --authorize + 计划批准（缓存逐项或 approve_items+approval_event）删除；unknown/受保护/最后副本永不删；生成计划后新增保护被重检；崩溃可续跑、幂等；损坏归档 verify FAIL 且只从同摘要备份恢复；逻辑与分配字节分开、硬链接合并计释放",
-      "negative": "未盘点直接删；按文件年龄判垃圾；删 active/交付物/证据/嵌套Git/引用/保留/敏感/硬链接源；L3 未授权或只改计划模式/清单/批准路径；删除同哈希最后副本或两个副本；junction 越界读写或移动到界外；归档被改后仍搬回错误字节；把逻辑字节当释放空间；静默截断超 50 条索引；把 5 任务模拟说成真实磁盘释放",
+      "machine_gate": "test_workspace_organizer.py --self-test + test_session_hygiene.py --self-test（40 项，含配置选盘/凭证/junction/快照SHA/只留最新包/孤儿清扫/Stop防循环/SessionEnd/5端钩子合并卸载与回滚）",
+      "applies_when": "每次非闲聊任务与每次会话（日常自动收尾）；用户要求整理工作空间/归档/释放空间（存量整理）",
+      "stage": "收尾与归档",
+      "evidence": "references/workspace-hygiene.md、~/.erp-hygiene.json（用户本地配置，不入包）、.erp-owner.json、closeout 回执（reports/hygiene/）、SNAPSHOT.json 与 SHA-256、归档 INDEX.json、hygiene_hooks --status 与各端实测触发证据",
+      "positive": "首次配置询问用户选可用空间合适盘的归档库根与临时根；每次任务临时副本写入专属凭证目录；收尾快照写入归档库后原生直删一次性临时目录（不进回收站）；本地只留最新 N 个发布目录且旧版在归档库 SHA 校验可取回；Stop 第二次必自动清理放行不死循环；无凭证目录永不自动删；卸载卫生钩子恢复原配置与用户空事件",
+      "negative": "未问用户擅自建归档库在系统盘或盘根；直接永久删除无凭证/他人会话目录；用 shutil.rmtree 导致文件进回收站不释放空间；跟随 junction 删除外部文件；删除未提交源码或证据/票据快照；Stop 无限阻断死循环；向 Kimi [[hooks]] 写超过规定字段或在用户配置目录散落 .bak 备份；把未在 Codex /hooks 信任的配置说成已生效",
       "field_cards": [
         "W32"
       ],
@@ -932,17 +932,17 @@
         {
           "part": "只读盘点/哈希分组/路径白名单/事务/幂等/空间差值",
           "gate": "machine",
-          "how": "test_workspace_organizer.py --self-test"
+          "how": "test_workspace_organizer.py --self-test + test_session_hygiene.py --self-test"
         },
         {
-          "part": "是否同意整理/释放空间与用户保留项",
+          "part": "归档库盘位选择与无凭证存量删除授权",
           "gate": "human",
-          "how": "用户确认后才 apply；L3 必须明确授权"
+          "how": "首次配置与无凭证存量清理由用户确认；有凭证本任务一次性临时产物由长期卫生授权例行清理"
         },
         {
           "part": "真实目标目录与宿主磁盘状态",
           "gate": "host",
-          "how": "宿主路径与磁盘实测；无法确认标 UNVERIFIABLE"
+          "how": "各宿主真实钩子触发与 Codex /hooks 信任状态实测，未实测标 UNVERIFIABLE"
         }
       ]
     },

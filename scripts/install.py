@@ -348,10 +348,23 @@ def install_agents(name: str, path: Path, block: str, clean: bool) -> tuple:
     if merged==raw:
         return True,"受管区块已一致"
     operation=uuid.uuid4().hex
-    # 备份
+    # 备份：配置了卫生归档库时集中存入归档库备份目录，不在用户配置目录堆积 .bak-* 文件
     backup = None
     if path.exists():
-        backup = path.with_name(path.name + f".bak-{STAMP}-{operation}")
+        backup_dir = path.parent
+        try:
+            from session_hygiene import load_config as _load_hy_cfg
+            _arc = (_load_hy_cfg() or {}).get("archive_root")
+            if _arc:
+                import hashlib as _hl
+                backup_dir = Path(_arc) / "installer-backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                tag = _hl.sha256(str(path).encode("utf-8")).hexdigest()[:10]
+                backup = backup_dir / f"{path.name}.{tag}.bak-{STAMP}-{operation}"
+        except Exception:
+            backup_dir = path.parent
+        if backup is None:
+            backup = path.with_name(path.name + f".bak-{STAMP}-{operation}")
         shutil.copy2(path, backup)
 
     tmp = path.with_name(path.name + f".tmp-{STAMP}-{operation}")
