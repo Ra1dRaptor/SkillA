@@ -905,8 +905,31 @@ def _thinking_evidence_relevant(ev: dict, slice_text, line_no, item: dict, conte
     claim_nums = submit_gates.nums_of(claim)
     slice_nums = submit_gates.nums_of(body)
     anchor = claim + ' ' + (context_text or '')
-    # 1) Explicit line citation pointing at an atomic scalar token (e.g. original.txt#L1 -> '1').
-    if line_no is not None and _re.fullmatch(r'[A-Za-z0-9_.\-+=:/]{1,32}', body):
+    anchor_norm = anchor.replace('\\', '/')
+    if ev_norm_path in norm_bound and body:
+        return
+    base_name = Path(ev['path']).name
+    base_stem = Path(ev['path']).stem
+    src_named = bool(base_name in anchor_norm or (len(base_stem) >= 3 and base_stem in anchor_norm))
+    claim_compact = claim.replace(' ', '')
+    line_cited = bool(
+        line_no is not None and (
+            ('首行' in claim and line_no == 1)
+            or (f'第{line_no}行' in claim_compact)
+        ) and (body in claim_nums or body in anchor_norm)
+    )
+    # Isolated bare scalar line (pure number / bare alphanumeric token without key=value, Chinese words
+    # or spaces): a bare '6' could be a room capacity, seat number or unrelated count. It may ONLY serve
+    # as an explicit source when the finding/context explicitly names its source file OR cites the exact
+    # line ordinal together with the value.
+    if _re.fullmatch(r'[A-Za-z0-9_.\-]{1,32}', body):
+        if not (src_named or line_cited):
+            raise ValueError(
+                f'thinking.applied 方法 {item.get("id")} 的显式证据 {item.get("evidence")} 仅引用孤立标量 {body!r}，'
+                f'且未在所声明事实中注明来源文件或对应行号与取值，无法排除房号/编号等同值异事干扰'
+            )
+    # 1) Explicit line citation pointing at an atomic scalar token with source named or line+value cited.
+    if line_no is not None and _re.fullmatch(r'[A-Za-z0-9_.\-+=:/]{1,32}', body) and (src_named or line_cited):
         return
     # 2) Evidence slice contains a concrete number that the method finding itself cites.
     if slice_nums and claim_nums and (slice_nums & claim_nums):

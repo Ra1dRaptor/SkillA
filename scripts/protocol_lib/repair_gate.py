@@ -171,11 +171,74 @@ def _extract_condition_keywords(cond_text: str) -> list[str]:
     return out
 
 
+_NEG_CLAUSE_MARKERS = (
+    '未收到', '未提供', '未附', '未交', '未提交', '未上传', '未整理', '尚未', '暂无', '尚无',
+    '缺失', '缺少', '未满足', '不满足', '未包含', '未完成', '待补', '待提供', '未核验', '未核对',
+    '没有', '无单据', '无凭证', '无原件', '无记录',
+)
+_NEG_CLEAN_PHRASES = (
+    '无缺失', '未缺失', '不再缺失', '已无缺失', '不再缺少', '无遗漏', '零缺失', '全部齐备', '全部收到',
+)
+
+
+def _strip_negated_phrases(text: str) -> str:
+    s = str(text or '')
+    for ph in _NEG_CLEAN_PHRASES:
+        s = s.replace(ph, '')
+    return s
+
+
+def _clause_is_negated(clause: str) -> bool:
+    s = _strip_negated_phrases(clause)
+    if any(mk in s for mk in _NEG_CLAUSE_MARKERS):
+        return True
+    # Patterns like '单据：无' / '单据=缺' / '单据为未收到' where negation follows the noun label
+    if re.search(r'(?:单据|凭证|原件|小节|材料)\s*[:：=]?\s*(?:无\b|没有|缺|未)', s):
+        return True
+    return False
+
+
 def _neg_admission_found(text: str, kws: list) -> str | None:
+    clean = _strip_negated_phrases(text)
+    markers = ('缺失', '缺少', '未满足', '不满足', '未包含', '未提供', '暂无', '尚无', '尚未',
+               '未整理', '未完成', '未收到', '未附', '待补')
     for kw in kws:
-        m = re.search(re.escape(kw) + r'[^\n。]{0,10}(?:缺失|缺少|未满足|不满足|未包含|未提供)', text)
-        if m and '不再' not in m.group(0) and '未缺失' not in m.group(0):
+        kw_e = re.escape(kw)
+        m = re.search(kw_e + r'[^\n。]{0,12}(?:' + '|'.join(markers) + r')', clean)
+        if m and '不再' not in m.group(0):
             return m.group(0)
+        m2 = re.search(r'(?:暂无|尚无|缺少|缺失)\s*[^\n。]{0,6}' + kw_e, clean)
+        if m2:
+            return m2.group(0)
+    return None
+
+
+def _section_body_unmet(text: str, kw: str) -> str | None:
+    """Check the body lines under a matched section heading for explicit unmet self-admission."""
+    pat = re.compile(
+        r'^(?:#{1,6}\s*)?(?:[一二三四五六七八九十百\d]+[、.．)]\s*)?'
+        r'(?:【\s*' + re.escape(kw) + r'\s*】|' + re.escape(kw) + r')'
+        r'(?:\s*(?:（[^）]{1,30}）|\([^)]{1,30}\)))?\s*$'
+    )
+    md_head_re = re.compile(r'^#{1,6}\s+\S')
+    lines = text.splitlines()
+    body_markers = ('暂无', '尚无', '尚未', '未整理', '未完成', '未收到', '未提供', '未满足', '缺失', '缺少', '待补', '待验')
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or '附注' in s or '备注' in s or not pat.fullmatch(s):
+            continue
+        body_after = []
+        for rest in lines[idx + 1:]:
+            rs = rest.strip()
+            if md_head_re.match(rs):
+                break
+            if rs:
+                body_after.append(rs)
+        if body_after:
+            body_txt = _strip_negated_phrases('\n'.join(body_after))
+            for mk in body_markers:
+                if mk in body_txt and '不再' not in body_txt[max(0, body_txt.find(mk) - 2):body_txt.find(mk)]:
+                    return mk
     return None
 
 
@@ -246,16 +309,14 @@ def _extract_enumerated_entities(cond_text: str) -> tuple[list[str], str]:
 
 
 def _entity_proof_observed(text: str, entity: str, noun: str) -> bool:
+    # Only count a clause that names BOTH the entity and the proof noun in the same clause and is
+    # NOT negated. Cross-clause windows are never used (so '东店无单据，西店单据西一' never credits 东店).
     for line in (text or '').splitlines():
         if entity not in line:
             continue
-        for clause in re.split(r'[，,。；;]', line):
-            if entity in clause and noun in clause:
+        for clause in re.split(r'[，,。；;\n]', line):
+            if entity in clause and noun in clause and not _clause_is_negated(clause):
                 return True
-        idx = line.find(entity)
-        window = line[max(0, idx - 10):idx + 24]
-        if noun in window:
-            return True
     return False
 
 
@@ -383,10 +444,24 @@ def verify_condition_rules(work, contract, receipts=None, explicit_receipts=None
                 ok = False
                 notes.append('无可读取的当前文本交付产物用于核验必需小节（保持待验，不得视为已满足）')
             else:
-                missing_sec = [kw for kw, locs in sec_found.items() if not locs]
-                if missing_sec:
+                missing_sec = []
+                for kw in kws:
+                    if not sec_found.get(kw):
+                        missing_sec.append(kw)
+                        continue
+                    body_hit = None
+                    for _a, t_a in text_arts:
+                        body_hit = _section_body_unmet(t_a, kw)
+                        if body_hit:
+                            break
+                    if body_hit:
+                        ok = False
+                        notes.append(f'必需小节「{kw}」正文自述未满足（含 {body_hit!r}）')
+                        missing_sec.append(kw)
+                missing_only = [kw for kw in missing_sec if not sec_found.get(kw)]
+                if missing_only:
                     ok = False
-                    notes.append('当前文本交付产物缺少要求的小节真实标题/正文（仅提及不算小节）：' + ','.join(missing_sec))
+                    notes.append('当前文本交付产物缺少要求的小节真实标题/正文（仅提及不算小节）：' + ','.join(missing_only))
             for ep, t_ev in ev_texts.items():
                 if not str(ep).lower().endswith(('.log', '.txt')):
                     continue

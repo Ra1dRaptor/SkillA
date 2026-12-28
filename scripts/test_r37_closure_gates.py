@@ -559,6 +559,119 @@ def section_r5(root):
           f'c1={c1} c2={c2[:2]} c3={c3[:2]} c4={c4[:2]}')
 
 
+def section_selfaudit(root: Path):
+    """Pre-claim adversarial self-audit variants (Codex next-round attack shapes)."""
+    import hashlib
+    import task_guard
+    from protocol_lib import repair_gate, quality, submit_gates
+    root.mkdir(parents=True, exist_ok=True)
+
+    # SA-1: entity proof negation + cross-clause contamination vs Codex positive format.
+    d1 = root / 'sa1'
+    d1.mkdir()
+    (d1 / 'ok.log').write_text('东店单据东一，西店单据西一，南店单据南一。\n', encoding='utf-8')
+    (d1 / 'neg.log').write_text('东店单据：已核。\n西店单据：已核。\n南店单据未收到，缺失原件。\n', encoding='utf-8')
+    (d1 / 'cross.log').write_text('东店无单据，西店单据西一，南店单据南一。\n', encoding='utf-8')
+    cond_ent = {'issues': [], 'condition_rules': [],
+                'reviewer_conditions': ['东店、西店、南店的对账单据均须提供原件核验'], 'resubmit_conditions': []}
+    ok_e = repair_gate.verify_condition_rules(d1, cond_ent, receipts=[{'evidence_path': 'ok.log'}])[0]
+    neg_e = repair_gate.verify_condition_rules(d1, cond_ent, receipts=[{'evidence_path': 'neg.log'}])[0]
+    cross_e = repair_gate.verify_condition_rules(d1, cond_ent, receipts=[{'evidence_path': 'cross.log'}])[0]
+    check('sa-R5-01-negation-and-cross-clause-proof',
+          ok_e == [] and len(neg_e) > 0 and len(cross_e) > 0, (len(ok_e), len(neg_e), len(cross_e)))
+
+    # SA-2: section body self-admits unmet ('暂无/尚未完成') vs clean positive body with '无缺失项'.
+    d2 = root / 'sa2'
+    d2.mkdir()
+    cond_sec = {'issues': [], 'condition_rules': [], 'reviewer_conditions': ['产物须包含「对账签收」小节'],
+                'resubmit_conditions': [], 'artifacts': ['report.md']}
+    (d2 / 'report.md').write_text('# 汇总\n\n## 对账签收\n暂无签收记录，尚未完成。\n', encoding='utf-8')
+    neg_s = repair_gate.verify_condition_rules(d2, cond_sec, receipts=[])[0]
+    (d2 / 'report.md').write_text('# 汇总\n\n## 对账签收\n东店、西店、南店单据均已核对签收，无缺失项。\n', encoding='utf-8')
+    pos_s = repair_gate.verify_condition_rules(d2, cond_sec, receipts=[])[0]
+    check('sa-R5-01-section-body-self-admit-unmet', len(neg_s) > 0 and pos_s == [], (len(neg_s), pos_s))
+
+    # SA-3: thinking isolated scalar #L1 (room capacity 6) rejected unless file/line+value cited.
+    d3 = root / 'sa3'
+    d3.mkdir()
+    (d3 / 'room-cap.log').write_text('6\n', encoding='utf-8')
+    (d3 / 'original.txt').write_text('1\n2\n3\n', encoding='utf-8')
+    try:
+        quality._bind_thinking_evidence(
+            d3, {'applied': [{'id': 'first_principles', 'finding': '清单汇总合计为 6 项，三项数值复算相符',
+                              'evidence': 'room-cap.log#L1'}]}, context_text='清单汇总合计为 6 项', bound_paths=[])
+        sa3_neg = False
+    except ValueError:
+        sa3_neg = True
+    try:
+        quality._bind_thinking_evidence(
+            d3, {'applied': [{'id': 'first_principles', 'finding': '独立读取原始样本清单首行 1 并逐行复算，总和为 6',
+                              'evidence': 'original.txt#L1'}]}, context_text='复算', bound_paths=[])
+        sa3_pos = True
+    except ValueError:
+        sa3_pos = False
+    check('sa-R3-01-isolated-scalar-line-relevance', sa3_neg and sa3_pos, (sa3_neg, sa3_pos))
+
+    # SA-4: unclosed ordinary code block in final message must NOT absorb closed preview block from id1.
+    prev_block = '```text\n请在你自己的工作区接手任务 ABC\n票据 123\n```'
+    rows = [
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'go'}]},
+        {'id': 'm1', 'role': 'assistant', 'type': 'message',
+         'content': [{'type': 'text', 'text': '预览如下：\n' + prev_block}]},
+        {'id': 'm2', 'role': 'assistant', 'type': 'message',
+         'content': [{'type': 'text', 'text': '下面执行命令：\n```bash\nls -la'}]},
+    ]
+    tp = root / 'sa4.jsonl'
+    tp.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+    ext = task_guard.extract_assistant_text({'transcript_path': str(tp)})
+    check('sa-R2-03-unclosed-bash-does-not-absorb-preview', ext == '下面执行命令：\n```bash\nls -la', ext[:80])
+
+    # SA-5: ambiguous verified.item matching 2 completed items rejected; exact ID passes.
+    d5 = root / 'sa5'
+    d5.mkdir()
+    (d5 / 'c1.log').write_text('原始清单三条数量 1、2、3，汇总 total=6 项。\n', encoding='utf-8')
+    (d5 / 'c2.log').write_text('原始清单复核记录 B 组汇总 total=8 项。\n', encoding='utf-8')
+    (d5 / 'v.log').write_text('重算原始清单 1、2、3 合计 total=6 项。\n', encoding='utf-8')
+    comp5 = [
+        ('E-01 原始清单汇总复核', {'path': 'c1.log', 'file_sha256': hashlib.sha256((d5 / 'c1.log').read_bytes()).hexdigest(), 'sha256': ''}),
+        ('E-02 原始清单汇总复核补充', {'path': 'c2.log', 'file_sha256': hashlib.sha256((d5 / 'c2.log').read_bytes()).hexdigest(), 'sha256': ''}),
+    ]
+    ev5 = {'path': 'v.log', 'file_sha256': hashlib.sha256((d5 / 'v.log').read_bytes()).hexdigest(), 'sha256': ''}
+    try:
+        submit_gates._assert_verified_evidence_related(d5, '原始清单汇总复核', ev5, comp5, 0)
+        amb_rej = False
+    except ValueError:
+        amb_rej = True
+    try:
+        submit_gates._assert_verified_evidence_related(d5, 'E-01 原始清单汇总复核', ev5, comp5, 0)
+        amb_pos = True
+    except ValueError:
+        amb_pos = False
+    check('sa-R4-05-ambiguous-verified-item-rejected', amb_rej and amb_pos, (amb_rej, amb_pos))
+
+    # SA-6: cross-domain same-number equivalence ('清单核对培训签到 6 人' vs '清单合计 6 项') rejected;
+    # Codex equivalent positive still accepted.
+    d6 = root / 'sa6'
+    d6.mkdir()
+    (d6 / 'criterion.log').write_text('生产复算：原始三项 1、2、3 得到总数 6。\n', encoding='utf-8')
+    (d6 / 'ev_bad.log').write_text('清单核对培训签到：6 人参加培训签到，共 3 批，第 2 批签到完毕。\n', encoding='utf-8')
+    (d6 / 'ev_good.log').write_text('重算原始清单的 1、2、3 三条数量，合计 6 项，和汇总表 total=6 一致。\n', encoding='utf-8')
+    comp6 = [('E-01', {'path': 'criterion.log', 'file_sha256': hashlib.sha256((d6 / 'criterion.log').read_bytes()).hexdigest(), 'sha256': ''})]
+    ev6_bad = {'path': 'ev_bad.log', 'file_sha256': hashlib.sha256((d6 / 'ev_bad.log').read_bytes()).hexdigest(), 'sha256': ''}
+    ev6_good = {'path': 'ev_good.log', 'file_sha256': hashlib.sha256((d6 / 'ev_good.log').read_bytes()).hexdigest(), 'sha256': ''}
+    try:
+        submit_gates._assert_verified_evidence_related(d6, 'E-01', ev6_bad, comp6, 0)
+        d2_rej = False
+    except ValueError:
+        d2_rej = True
+    try:
+        submit_gates._assert_verified_evidence_related(d6, 'E-01', ev6_good, comp6, 0)
+        d2_pos = True
+    except ValueError:
+        d2_pos = False
+    check('sa-R4-05-cross-domain-measure-conflict-rejected', d2_rej and d2_pos, (d2_rej, d2_pos))
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='r37-closure-') as td:
         root = Path(td).resolve()
@@ -566,6 +679,7 @@ def main():
         section_r2(root / 'r2')
         section_r3_r4(root / 'r34')
         section_r5(root / 'r5')
+        section_selfaudit(root / 'selfaudit')
     passed, total = sum(CHECKS), len(CHECKS)
     print(f'R37-closure-gates {passed}/{total}', flush=True)
     return 0 if passed == total and total > 0 else 1

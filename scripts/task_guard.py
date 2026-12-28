@@ -781,6 +781,11 @@ def extract_assistant_text(event):
                     # Once fences balance, never absorb an earlier message's self-contained fence.
                     if _line_fence_marker_count(combined_text) % 2 == 0:
                         break
+                    # The preceding chunk itself must be an open/unclosed fragment (odd fence-marker
+                    # count). A prior message that already closed its own fence block must NEVER be
+                    # absorbed just because the final message has an unrelated unclosed code fence.
+                    if _line_fence_marker_count(tj) % 2 == 0:
+                        break
                 collected.append(tj)
                 combined_text = '\n'.join(reversed(collected))
         if collected:

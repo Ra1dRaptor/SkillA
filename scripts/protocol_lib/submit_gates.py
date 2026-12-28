@@ -469,6 +469,19 @@ def words_of(text: str) -> set:
     return set(re.findall(r'[a-z_][a-z0-9_]{2,}', str(text or '').lower()))
 
 
+_MEASURE_WORDS = frozenset({'项', '人', '名', '个', '条', '台', '件', '元', '批', '组', '张', '份', '次', '天', '页', '吨', '米', '章'})
+
+
+def _num_measure_units(num: str, text: str) -> set:
+    """Measure words immediately following a standalone number (e.g. '6 项' -> {'项'}, 'total=6' -> set())."""
+    units = set()
+    for m in re.finditer(r'(?<![\d.])' + re.escape(str(num)) + r'\s*([^\s\dA-Za-z=])?', str(text or '')):
+        u = m.group(1)
+        if u in _MEASURE_WORDS:
+            units.add(u)
+    return units
+
+
 def kvs_of(text: str) -> set:
     return {(m.group(1).lower(), m.group(2).strip('`"\''))
             for m in re.finditer(r'([A-Za-z_][A-Za-z0-9_.\-]{0,31})\s*=\s*([^\s,，;；|]+)', str(text or ''))}
@@ -488,7 +501,7 @@ def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_reco
     """
     if not comp_records:
         return
-    matches = []
+    exact_matches, id_matches, fuzzy_matches = [], [], []
     item_id_like = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_\-]{0,31}', item_clean))
     for ci, cev in comp_records:
         ci_s = str(ci or '').strip()
@@ -500,9 +513,15 @@ def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_reco
             (item_id_like and re.search(r'(?<![A-Za-z0-9])' + re.escape(item_clean) + r'(?![A-Za-z0-9])', ci_s))
             or (ci_id_like and re.search(r'(?<![A-Za-z0-9])' + re.escape(ci_s) + r'(?![A-Za-z0-9])', item_clean))
         )
-        if exact or id_hit:
-            matches.append((ci_s, cev))
-    if not matches:
+        if exact:
+            exact_matches.append((ci_s, cev))
+        elif id_hit:
+            id_matches.append((ci_s, cev))
+    if exact_matches:
+        matches = exact_matches
+    elif id_matches:
+        matches = id_matches
+    else:
         for ci, cev in comp_records:
             ci_s = str(ci or '').strip()
             if not ci_s:
@@ -510,7 +529,14 @@ def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_reco
             shared_bg = bgs_of(item_clean) & bgs_of(ci_s)
             shared_w = words_of(item_clean) & words_of(ci_s)
             if len(shared_bg) >= 2 or (len(shared_bg) >= 1 and len(shared_w) >= 1):
-                matches.append((ci_s, cev))
+                fuzzy_matches.append((ci_s, cev))
+        matches = fuzzy_matches
+    distinct_items = {ci_s for ci_s, _ in matches}
+    if len(distinct_items) > 1:
+        raise ValueError(
+            f'handoff_check.verified[{idx}].item={item_clean!r} 对应存在歧义，同时命中多个已完成事项 {sorted(distinct_items)}：'
+            f'须改用唯一的已完成事项编号或完整原文消除歧义'
+        )
     if not matches:
         raise ValueError(
             f'handoff_check.verified[{idx}].item={item_clean!r} 无法无歧义对应到 draft.completed 中已登记的完成事项：'
@@ -536,9 +562,20 @@ def _assert_verified_evidence_related(work, item_clean: str, ev: dict, comp_reco
         shared_subj_w = words_of(ev_text) & (words_of(subj_text) | words_of(item_clean))
         subject_ok = (len(shared_subj_bg) >= 2
                       or (len(shared_subj_bg) >= 1 and (bool(shared_subj_w) or len(shared_nums) >= 2)))
+        # Filter out shared numbers that carry conflicting business measure words (e.g. '6 项' vs '6 人')
+        clean_nums = set()
+        for n in shared_nums:
+            uc = _num_measure_units(n, c_text)
+            ue = _num_measure_units(n, ev_text)
+            if uc and ue and uc.isdisjoint(ue):
+                continue
+            clean_nums.add(n)
         if nums_of(c_text) or nums_of(ev_text):
-            value_ok = bool(len(shared_nums) >= 2
-                            or (len(shared_nums) >= 1 and (bool(shared_kvs) or len(shared_subj_bg) >= 2)))
+            value_ok = bool(
+                len(clean_nums) >= 3
+                or (len(clean_nums) >= 2 and (len(shared_subj_bg) >= 2 or bool(shared_subj_w)))
+                or (bool(shared_kvs) and len(clean_nums) >= 1)
+            )
         else:
             value_ok = len(shared_subj_bg) >= 3
         if subject_ok and value_ok:

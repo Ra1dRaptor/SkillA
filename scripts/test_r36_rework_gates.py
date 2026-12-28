@@ -369,6 +369,7 @@ def test_r3_r4_r5():
         def sc_req(ev_ref=None):
             th = make_th("self_check", quality._task_text(plan, {}))
             th["applied"][0]["evidence"] = ev_ref or "original.txt#L1"
+            th["applied"][0]["finding"] = "核对 original.txt 第 1 行取值 1 与清单合计 total=6 的明细来源一致"
             return {"checks": [{"id": "E-01", "observed": "核对 total=6", "evidence": "out.txt"}],
                     "thinking": th, "hidden_audit": _manual_ha(work, "a")}
 
