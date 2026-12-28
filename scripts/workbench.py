@@ -476,7 +476,9 @@ def read_task(base):
     views = workbench_progress.progress_view(rows, scope, valid, forecast, current_state,
                                              delivery_quality.get('phase') if delivery_quality else None,
                                              head['ticket'] if head else None, None,
-                                             head.get('user_feedback') if head else None)
+                                             head.get('user_feedback') if head else None,
+                                             open_blocker_ids=(delivery_quality or {}).get('open_blocker_ids'),
+                                             host_hooks=(delivery_quality or {}).get('host_hooks'))
     progress = views['progress']
     review_view = views['review']
     final_view = views['final']

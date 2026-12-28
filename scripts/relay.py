@@ -10,7 +10,7 @@ from pathlib import Path
 
 from dispatch_guard import concurrency_view, identifier, key, local, status
 from install import archive_root
-from protocol_lib import checklist, collaboration, quality, state, submit_gates, workbench_lifecycle
+from protocol_lib import checklist, collaboration, finding_gate, quality, state, submit_gates, workbench_lifecycle
 
 ANCHORS = ('PENDING.md', 'TASK_FLOW.json', 'HANDOFF.md', 'SESSION_LOG.md', 'CONTRACT.json', 'VERIFY.json')
 REVIEW_NOTE = '.protocol-state/relay-review.json'
@@ -771,7 +771,7 @@ def quality_candidate(base, data, work, agent, session, receiver, parent, draft,
         return {'phase':'building','review_count':0}
     if agent==plan['producer'] and receiver==plan['reviewer']:
         quality.require_current(base,data,work,agent,session,parent,'producer')
-        return quality.candidate(data,work,agent,session,parent,last,draft=draft)
+        return quality.candidate(data,work,agent,session,parent,last,draft=draft,base=base)
     if agent==plan['reviewer'] and receiver==plan['producer'] and quality.amended_candidate(data,last):
         return {'phase':'building','amended_from':parent,'review_count':last['quality'].get('review_count',0)}
     if agent==plan['reviewer'] and receiver is None:
@@ -849,6 +849,10 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
         if name=='assign':
             assigned=quality.assign(base,data,work,agent,session,ticket,request,past)
             return quality.role_fit.view(quality.fit(assigned))
+        if name=='review':
+            # GATE-01 pre-validation BEFORE assign/store and before any review write:
+            # open structured findings / unmapped report blockers exit non-zero without touching CURRENT.json or QUALITY.json.
+            finding_gate.pre_review_validate(base, work, data['plan'], request, None)
         if 'configuration' in request and name in ('self-check','review'):
             duty='producer' if name=='self-check' else 'reviewer'
             if data['plan'][duty]!=agent:
@@ -892,6 +896,7 @@ def quality_action(base, archive, name, work, agent, session, ticket, request):
             return {'state':'INDEPENDENT_CLOSURE_PASSED' if result.get('review_mode')=='closure' else 'INDEPENDENT_REVIEW_PASSED',
                     'review':result,
                     'next_guidance': '独立审核全部通过：继续执行 relay.py publish --review 提交用户终验，并在最终回复中向用户给出 owner_review_delivery.prompt 验收请求。'}
+        data = quality.load(base)
         res = return_to_producer(base,archive,work,head,past,data,result)
         return {**res, 'next_guidance': {
             'mandatory_final_reply': '最终回复末尾必须原样附上本返回 JSON 中 handoff_delivery.prompt 的完整代码块（给生产端的完整接手提示词），禁止只写审核结论。',
@@ -1051,6 +1056,8 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
         if not quality_data and (independent or last.get('quality')):
             raise ValueError('本协作任务须先执行 relay.py prepare。发布依赖生产自检和独立审核。')
         assurance = quality_candidate(base,quality_data,work,agent,session,receiver,parent,draft,last,old)
+        # GATE-01 pre-publish gate: ALL checks run before any snapshot/CURRENT.json/handoff receipt write.
+        finding_gate.verify_publish_preflight(base, work, quality_data, assurance, receiver)
         if assurance:
             progress_gate(base, work, draft, last, quality_data)
             prior_phase = ((last.get('quality') or {}).get('phase') if isinstance(last, dict) else None)
@@ -1143,6 +1150,7 @@ def publish(base, archive, project, task, work, agent, session, receiver, draft,
                 current_quality = quality_candidate(base,quality_data,work,agent,session,receiver,parent,draft,last,old)
                 if current_quality != assurance:
                     raise ValueError('归档期间审核证据已变化')
+                finding_gate.verify_publish_preflight(base, work, quality_data, current_quality, receiver)
             expected = {key:value for key,value in spec.items() if key not in ('release_review','workflow','round_result','pending_round_review','quality','delivery_brief','concurrency','handoff_check')}
             if saved != expected or concurrency_view(work) != spec.get('concurrency') or collected!=sources or review_plan(base,work,agent,session,receiver,draft,parent,last,quality_data) != (plan,round_result,pending_round):
                 raise ValueError('归档期间源文件或本轮验收记录发生变化，请按当前工作状态重试')

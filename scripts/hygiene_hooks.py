@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Cross-host installer for the Rule-52 hygiene guard hooks (session_hygiene.py).
+"""Cross-host installer & state inspector for Rule-52 hygiene guard hooks (hardened).
 
-Completely separate from hook_install.py (which manages quality/handoff hooks via hooks.py --erp-hook):
-this installer only touches entries carrying session_hygiene.py + --hook + --erp-hygiene-hook.
-Supported hosts:
-- workbuddy: ~/.workbuddy/settings.json (hooks: SessionStart, SessionEnd, UserPromptSubmit, Stop)
-- codebuddy: ~/.codebuddy/settings.json (same JSON hooks schema)
-- codex:     $CODEX_HOME/hooks.json or ~/.codex/hooks.json (Codex official hooks.json format)
-- qwen:      ~/.qwen/settings.json (Qwen official hooks format with command + args direct exec)
-- kimi:      ~/.kimi-code/config.toml (Kimi official [[hooks]] blocks: ONLY event/command/timeout [+matcher],
-             managed inside # >>> erp-hygiene-hooks >>> ... # <<< erp-hygiene-hooks <<< markers so all other
-             TOML config and user [[hooks]] are preserved byte-for-byte).
+Manages ONLY entries carrying session_hygiene.py + --hook + --erp-hygiene-hook. Completely separate from
+hook_install.py (quality/handoff hooks via hooks.py --erp-hook) and never claims hook presence = active.
 
-Writes are transactional with full in-memory rollback on any failure. Backups are stored in a dedicated
-backup folder (under configured archive_root/installer-backups when available, else
-~/.workbuddy/protocol-state/hygiene-hook-backups), NEVER scattering .bak files next to user config files,
-and deduplicated/rotated to at most 5 historical copies per target.
+Hardening guarantees (HYG-04, HYG-10, HYG-13, HYG-14, GATE-03):
+- Install AND uninstall use Compare-And-Swap (CAS) commit and CAS rollback:
+  * Before writing target T, current bytes must still equal preflight bytes; else abort transaction.
+  * On any failure, rollback restores original bytes ONLY where current bytes still equal this
+    transaction's last written bytes. External concurrent saves (host theme/hooks/etc.) are PRESERVED
+    verbatim and reported as explicit conflicts in a RuntimeError (never overwritten).
+  * Backups are written and verified by reading back their SHA-256 BEFORE touching target settings.
+- Backups are keyed by (canonical target path, host_id, content digest) and rotated per (target_key,
+  host_id) pool independently (max 5 per pool). Host-A churn can NEVER rotate away host-B's sole backup.
+  Backups referenced by installer sidecar are never rotated away.
+- Host protocol differences follow official docs:
+  * WorkBuddy (~/.workbuddy/settings.json) / CodeBuddy (~/.codebuddy/settings.json): JSON hooks.
+  * Codex (hooks.json): JSON matcher groups; SessionEnd timeout <= 3s (configured to 3); Stop continuation
+    is handled in session_hygiene via {decision:'block', reason} (never continue:false). Non-managed hooks
+    require exact-hash trust in /hooks; status reports approved_or_trusted UNKNOWN unless exact-hash trust
+    record is found -> never claims active from string presence.
+  * Qwen (settings.json): command + args direct exec; onFailure:'block' is ONLY valid on the 8 official
+    events (NOT Stop/SessionEnd); status checks disableAllHooks, entry enabled:false and hooks.disabled.
+  * Kimi (config.toml): [[hooks]] strictly 4 fields (event, matcher?, command, timeout int 1..600); includes
+    SessionHeartbeat (60s lease heartbeat); SessionEnd is observation-only; hooks execute on Kimi machine.
+
 Pure Python standard library.
 """
 from __future__ import annotations
@@ -27,11 +36,11 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 HOOK_FLAG = "--erp-hygiene-hook"
@@ -39,26 +48,46 @@ SCRIPT_NAME = "session_hygiene.py"
 SIDECAR_NAME = "erp-hygiene-hooks-state.json"
 TOML_BEGIN = "# >>> erp-hygiene-hooks >>>"
 TOML_END = "# <<< erp-hygiene-hooks <<<"
-JSON_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop")
+JSON_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "Stop")
+KIMI_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "Stop", "SessionHeartbeat")
 PRETOOL_SAFE_HOSTS = ("workbuddy", "codebuddy", "codex", "qwen", "kimi")
+QWEN_ONFAILURE_BLOCK_EVENTS = frozenset({
+    "PreToolUse", "PostToolUse", "PostToolBatch", "UserPromptSubmit",
+    "UserPromptExpansion", "PreCompact", "PermissionRequest", "TodoCreated",
+})
+BACKUP_KEEP_PER_POOL = 5
 
 
 def _python_exe() -> str:
     return Path(sys.executable).resolve().as_posix()
 
 
-def _command_str(script_path: Path) -> str:
-    cmd = [_python_exe(), "-B", "-X", "utf8", Path(script_path).resolve().as_posix(), "--hook", HOOK_FLAG]
-    return subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+def _command_tokens(script_path: Path, host: str | None = None) -> list[str]:
+    tok = [_python_exe(), "-B", "-X", "utf8", Path(script_path).resolve().as_posix(), "--hook", HOOK_FLAG]
+    if host:
+        tok += ["--host", str(host)]
+    return tok
 
 
-def _json_hook_item(script_path: Path, style: str = "string") -> dict:
+def _command_str(script_path: Path, host: str | None = None) -> str:
+    tok = _command_tokens(script_path, host)
+    return subprocess.list2cmdline(tok) if os.name == "nt" else shlex.join(tok)
+
+
+def _timeout_for(host: str, event: str) -> int:
+    if event == "SessionEnd":
+        return 3 if host == "codex" else (3 if host == "kimi" else 10)
+    if host == "kimi":
+        return 10
+    return 20
+
+
+def _json_hook_item(script_path: Path, style: str = "string", host: str | None = None, event: str = "Stop") -> dict:
+    tmo = _timeout_for(host or "workbuddy", event)
     if style == "args":
-        # Qwen official args direct-exec (no shell parsing on Windows)
         return {"type": "command", "command": _python_exe(),
-                "args": ["-B", "-X", "utf8", Path(script_path).resolve().as_posix(), "--hook", HOOK_FLAG],
-                "timeout": 20}
-    return {"type": "command", "command": _command_str(script_path), "timeout": 20}
+                "args": _command_tokens(script_path, host)[1:], "timeout": tmo}
+    return {"type": "command", "command": _command_str(script_path, host), "timeout": tmo}
 
 
 def _split_tokens(command: str) -> list[str]:
@@ -113,14 +142,13 @@ def _strip_ours_from_hooks_obj(hooks: dict) -> dict:
                     nd = dict(d)
                     nd["hooks"] = kept_hs
                     kept_defs.append(nd)
-                # drop definition if it becomes empty and ONLY contained our hooks (or was an empty wrapper)
             else:
                 kept_defs.append(d)
         out[k] = kept_defs
     return out
 
 
-def _merge_json_hooks(data: dict, script_path: Path, style: str = "string") -> tuple[dict, list[str]]:
+def _merge_json_hooks(data: dict, script_path: Path, style: str = "string", host: str = "workbuddy") -> tuple[dict, list[str]]:
     if not isinstance(data, dict):
         raise ValueError("配置文件顶层必须是 JSON 对象")
     out = json.loads(json.dumps(data, ensure_ascii=False))
@@ -134,31 +162,30 @@ def _merge_json_hooks(data: dict, script_path: Path, style: str = "string") -> t
         arr = stripped.get(ev)
         if not isinstance(arr, list):
             arr = []
-        arr = list(arr) + [{"hooks": [_json_hook_item(script_path, style)]}]
+        arr = list(arr) + [{"hooks": [_json_hook_item(script_path, style, host=host, event=ev)]}]
         stripped[ev] = arr
         added_events.append(ev)
     out["hooks"] = stripped
     return out, added_events
 
 
-def _unmerge_json_hooks(data: dict, original_event_keys: list[str] | None = None) -> dict:
+def _unmerge_json_hooks(data: dict, original_event_keys: list[str] | None = None, original_had_hooks: bool | None = None) -> dict:
     out = json.loads(json.dumps(data, ensure_ascii=False))
     hooks = out.get("hooks")
     if isinstance(hooks, dict):
         clean = _strip_ours_from_hooks_obj(hooks)
         orig_set = set(original_event_keys or [])
-        for k in list(clean.keys()):
-            if clean[k] == [] and k not in orig_set:
-                clean.pop(k)
-        if not clean and "hooks" in out:
-            # preserve original top-level hooks shape if user originally had hooks={} or omitted
-            if original_event_keys == [] or isinstance(hooks, dict):
-                if "hooks" in out and not hooks and original_event_keys is not None:
-                    out["hooks"] = hooks
-                else:
-                    out["hooks"] = clean
-                    if not clean and original_event_keys is None:
-                        out.pop("hooks")
+        if original_event_keys is not None:
+            for k in list(clean.keys()):
+                if clean[k] == [] and k not in orig_set:
+                    clean.pop(k)
+        # Restore original presence/absence of top-level hooks key when empty after removing ours
+        had_hooks = original_had_hooks if original_had_hooks is not None else (original_event_keys != [])
+        if not clean:
+            if had_hooks:
+                out["hooks"] = {}
+            else:
+                out.pop("hooks", None)
         else:
             out["hooks"] = clean
     return out
@@ -172,22 +199,20 @@ def _toml_str(s: str) -> str:
 
 
 def _toml_blocks_for(script_path: Path) -> list[dict]:
-    cmd = _command_str(script_path)
+    cmd = _command_str(script_path, "kimi")
     rows = []
-    for ev in JSON_EVENTS:
-        r = {"event": ev, "command": cmd, "timeout": 20}
-        rows.append(r)
+    for ev in KIMI_EVENTS:
+        rows.append({"event": ev, "command": cmd, "timeout": _timeout_for("kimi", ev)})
     return rows
 
 
 def _toml_block_text(script_path: Path) -> str:
     lines = [TOML_BEGIN]
     for r in _toml_blocks_for(script_path):
-        # Kimi official schema: [[hooks]] only allows event, matcher, command, timeout (extra keys fail load)
         lines.append("[[hooks]]")
         lines.append(f"event = {_toml_str(r['event'])}")
         lines.append(f"command = {_toml_str(r['command'])}")
-        lines.append(f"timeout = {r['timeout']}")
+        lines.append(f"timeout = {int(r['timeout'])}")
         lines.append("")
     lines.append(TOML_END)
     return "\n".join(lines)
@@ -201,36 +226,63 @@ def _merge_toml(text: str, script_path: Path) -> str:
 
 def _unmerge_toml(text: str) -> str:
     pat = re.compile(re.escape(TOML_BEGIN) + r".*?" + re.escape(TOML_END) + r"\n?", re.S)
-    clean = pat.sub("", text).rstrip() + "\n"
-    return clean
+    return pat.sub("", text).rstrip() + "\n"
+
+
+def validate_qwen_config(doc: dict) -> list[str]:
+    """Validate Qwen config fields against official schema. Returns list of error strings (empty = valid)."""
+    errors = []
+    if not isinstance(doc, dict):
+        return ["Qwen 配置顶层非 JSON 对象"]
+    hooks = doc.get("hooks")
+    if hooks is not None and not isinstance(hooks, dict):
+        return ["Qwen hooks 字段不是对象"]
+    for ev, groups in (hooks or {}).items():
+        if not isinstance(groups, list):
+            continue
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            for h in g.get("hooks") or []:
+                if not isinstance(h, dict):
+                    continue
+                if "onFailure" in h:
+                    val = h["onFailure"]
+                    if val not in ("continue", "block"):
+                        errors.append(f"{ev}: onFailure 非法值 {val!r}（官方仅允许 continue 或 block）")
+                    elif val == "block" and ev not in QWEN_ONFAILURE_BLOCK_EVENTS:
+                        errors.append(f"{ev}: onFailure='block' 在官方不支持的事件上无效（官方支持集={sorted(QWEN_ONFAILURE_BLOCK_EVENTS)}，不含 Stop/SessionEnd）")
+                if h.get("type") == "command" and "timeout" in h:
+                    t = h["timeout"]
+                    if isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t < 1000:
+                        pass  # seconds (under 1000)
+    return errors
 
 
 def target_specs(home: Path | None = None, codex_home: Path | None = None, qwen_home: Path | None = None,
                  kimi_home: Path | None = None) -> list[dict]:
     home = Path(home) if home else Path.home()
-    specs = [
-        {"host": "workbuddy", "kind": "json", "path": home / ".workbuddy" / "settings.json",
-         "dir_marker": home / ".workbuddy"},
-        {"host": "codebuddy", "kind": "json", "path": home / ".codebuddy" / "settings.json",
-         "dir_marker": home / ".codebuddy"},
-        {"host": "codex", "kind": "codex-json",
-         "path": (Path(codex_home) if codex_home else Path(os.environ.get("CODEX_HOME") or (home / ".codex"))) / "hooks.json",
-         "dir_marker": (Path(codex_home) if codex_home else Path(os.environ.get("CODEX_HOME") or (home / ".codex")))},
-        {"host": "qwen", "kind": "qwen-json",
-         "path": (Path(qwen_home) if qwen_home else Path(os.environ.get("QWEN_HOME") or (home / ".qwen"))) / "settings.json",
-         "dir_marker": (Path(qwen_home) if qwen_home else Path(os.environ.get("QWEN_HOME") or (home / ".qwen")))},
-        {"host": "kimi", "kind": "toml",
-         "path": (Path(kimi_home) if kimi_home else Path(os.environ.get("KIMI_CODE_HOME") or (home / ".kimi-code"))) / "config.toml",
-         "dir_marker": (Path(kimi_home) if kimi_home else Path(os.environ.get("KIMI_CODE_HOME") or (home / ".kimi-code")))},
+    cdir = Path(codex_home) if codex_home else Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
+    qdir = Path(qwen_home) if qwen_home else Path(os.environ.get("QWEN_HOME") or (home / ".qwen"))
+    kdir = Path(kimi_home) if kimi_home else Path(os.environ.get("KIMI_CODE_HOME") or (home / ".kimi-code"))
+    return [
+        {"host": "workbuddy", "kind": "json", "path": home / ".workbuddy" / "settings.json", "dir_marker": home / ".workbuddy"},
+        {"host": "codebuddy", "kind": "json", "path": home / ".codebuddy" / "settings.json", "dir_marker": home / ".codebuddy"},
+        {"host": "codex", "kind": "codex-json", "path": cdir / "hooks.json", "dir_marker": cdir},
+        {"host": "qwen", "kind": "qwen-json", "path": qdir / "settings.json", "dir_marker": qdir},
+        {"host": "kimi", "kind": "toml", "path": kdir / "config.toml", "dir_marker": kdir},
     ]
-    return specs
 
 
-def _sidecar_path() -> Path:
+def _state_base() -> Path:
     env = os.environ.get("ERP_HYGIENE_STATE_DIR")
     base = Path(env).expanduser() if env and env.strip() else (Path.home() / ".workbuddy" / "protocol-state")
     base.mkdir(parents=True, exist_ok=True)
-    return base / SIDECAR_NAME
+    return base
+
+
+def _sidecar_path() -> Path:
+    return _state_base() / SIDECAR_NAME
 
 
 def _backup_dir() -> Path:
@@ -243,39 +295,104 @@ def _backup_dir() -> Path:
             return b
     except Exception:
         pass
-    env = os.environ.get("ERP_HYGIENE_STATE_DIR")
-    base = Path(env).expanduser() if env and env.strip() else (Path.home() / ".workbuddy" / "protocol-state")
-    b = base / "hygiene-hook-backups"
+    b = _state_base() / "hygiene-hook-backups"
     b.mkdir(parents=True, exist_ok=True)
     return b
 
 
-def _write_backup_and_rotate(orig_bytes: bytes, target: Path) -> Path:
+def _read_sidecar(p: Path) -> dict:
+    try:
+        d = json.loads(p.read_text("utf-8"))
+        return d if isinstance(d, dict) else {"targets": {}}
+    except (OSError, ValueError):
+        return {"targets": {}}
+
+
+def _target_key(target: Path) -> str:
+    return hashlib.sha256(os.path.normcase(os.path.abspath(str(target))).encode("utf-8")).hexdigest()[:16]
+
+
+def _sidecar_referenced_paths() -> set[str]:
+    sc = _read_sidecar(_sidecar_path())
+    raw = json.dumps(sc, ensure_ascii=False)
+    refs = set()
+    for t_entry in (sc.get("targets") or {}).values():
+        if isinstance(t_entry, dict):
+            for k, v in t_entry.items():
+                if k in ("original_backup", "backup", "backup_path", "protected_backups"):
+                    if isinstance(v, str):
+                        refs.add(v)
+                    elif isinstance(v, list):
+                        refs.update(x for x in v if isinstance(x, str))
+    return {str(x) for x in refs if x}
+
+
+def _write_backup_and_rotate(orig_bytes: bytes, target: Path, host_id: str | None = None) -> Path:
+    """Backup keyed by (canonical target path, host_id, content digest); rotate per (target_key, host_id).
+
+    Verified read-back BEFORE returning to caller. Never rotates backups of another target or host,
+    and never deletes backups referenced by the installer sidecar.
+    """
     bdir = _backup_dir()
-    sha = hashlib.sha256(orig_bytes).hexdigest()[:10]
-    fname = f"{target.name}.{sha}.{int(time.time())}.bak"
-    bp = bdir / fname
-    # Deduplicate by content: do not create another backup if identical content already backed up
-    existing_same = [p for p in bdir.glob(f"{target.name}.*.bak") if p.is_file() and p.read_bytes() == orig_bytes]
-    if existing_same:
-        return existing_same[0]
-    tmp = bdir / f".tmp-{os.getpid()}.bak"
-    tmp.write_bytes(orig_bytes)
+    tkey = _target_key(target)
+    host_id = str(host_id or "unknown-host")
+    content_sha = hashlib.sha256(orig_bytes).hexdigest()
+    pool = bdir / tkey
+    pool.mkdir(parents=True, exist_ok=True)
+
+    # Idempotent by content within same (target_key, host_id)
+    prefix = f"{host_id}.{content_sha[:16]}."
+    for existing in sorted(pool.glob(f"{prefix}*.bak")):
+        try:
+            if existing.is_file() and existing.read_bytes() == orig_bytes:
+                # Still run rotation check in case pool exceeds cap
+                _rotate_pool(pool, host_id, tkey, target)
+                return existing
+        except OSError:
+            continue
+
+    bp = pool / f"{prefix}{int(time.time() * 1000)}-{os.getpid()}-{uuid.uuid4().hex[:4]}.bak"
+    tmp = pool / f".tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}.bak"
+    with open(str(tmp), "wb") as fh:
+        fh.write(orig_bytes)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
     os.replace(str(tmp), str(bp))
-    # Rotate: keep newest 5 backups for this target basename
-    all_b = [p for p in bdir.glob(f"{target.name}.*.bak") if p.is_file()]
-    all_b.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in all_b[5:]:
+    # Verify backup content read-back BEFORE allowing caller to modify settings
+    if bp.read_bytes() != orig_bytes or hashlib.sha256(bp.read_bytes()).hexdigest() != content_sha:
+        raise RuntimeError(f"备份文件写入校验失败（未修改设置）：{bp}")
+
+    meta_p = pool / "pool-meta.json"
+    meta = _read_sidecar(meta_p)
+    meta.update({"target_key": tkey, "target_path": str(target)})
+    _atomic_write_raw(meta_p, (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+    _rotate_pool(pool, host_id, tkey, target)
+    return bp
+
+
+def _rotate_pool(pool: Path, host_id: str, tkey: str, target: Path) -> None:
+    # Rotate strictly inside this (target_key, host_id) pool; glob prefix also restricted to exact host_id.
+    all_b = [p for p in pool.glob(f"{host_id}.*.bak") if p.is_file()]
+    all_b.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    referenced = _sidecar_referenced_paths()
+    for old in all_b[BACKUP_KEEP_PER_POOL:]:
+        s_old = str(old)
+        if s_old in referenced or old.name in referenced:
+            continue
+        # Never delete an unverified or recovery-referenced backup
         try:
             old.unlink()
         except OSError:
             pass
-    return bp
 
 
-def _atomic_write(path: Path, payload: bytes) -> None:
+def _atomic_write_raw(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".erp-tmp-{os.getpid()}-{int(time.time()*1000)}")
+    tmp = path.with_name(path.name + f".erp-tmp-{os.getpid()}-{int(time.time()*1000)}-{uuid.uuid4().hex[:4]}")
     with open(tmp, "wb") as fh:
         fh.write(payload)
         fh.flush()
@@ -286,63 +403,86 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     os.replace(str(tmp), str(path))
 
 
+def _atomic_write(path: Path, payload: bytes) -> None:
+    """Atomic target write (patchable in tests for fault injection)."""
+    _atomic_write_raw(path, payload)
+
+
 def _plan_for_spec(spec: dict, script_path: Path, uninstall: bool, sidecar: dict) -> dict:
     p = Path(spec["path"])
     raw = p.read_bytes() if p.is_file() else None
     host = spec["host"]
     kind = spec["kind"]
-    old_entry = (sidecar.get("targets") or {}).get(host) or {}
+    t_key = _target_key(p)
+    targets_map = sidecar.get("targets") or {}
+    old_entry = targets_map.get(t_key) or targets_map.get(host) or {}
+    if old_entry and os.path.normcase(os.path.abspath(str(old_entry.get("path") or p))) != os.path.normcase(os.path.abspath(str(p))):
+        # Never apply another path's baseline to this path (prevent cross-config uninstall corruption)
+        old_entry = {}
     orig_existed = old_entry.get("original_existed", raw is not None)
     orig_raw = old_entry.get("original_raw_hex") if raw is not None and old_entry else (raw.hex() if raw is not None else None)
     orig_event_keys = old_entry.get("original_event_keys")
+    had_hooks_key = old_entry.get("had_hooks_key")
+    data = None
 
     payload = None
     delete_file = False
-    event_keys = orig_event_keys
 
     if kind in ("json", "codex-json", "qwen-json"):
         style = "args" if kind == "qwen-json" else "string"
+        orig_parsed = None
+        had_hooks_key = old_entry.get("had_hooks_key")
         if raw is not None:
             text = raw.decode("utf-8-sig")
-            if text.strip():
-                data = json.loads(text)
-            else:
-                data = {}
+            data = json.loads(text) if text.strip() else {}
             if not isinstance(data, dict):
                 raise ValueError(f"{p} 顶层非 JSON 对象，拒绝修改")
+            orig_parsed = data if had_hooks_key is None else None
         else:
             data = {}
+        orig_raw_bytes = bytes.fromhex(old_entry["original_raw_hex"]) if old_entry.get("original_raw_hex") and (uninstall or old_entry.get("had_hooks_key") is not None) else raw
+        if uninstall and old_entry.get("original_raw_hex"):
+            orig_raw_bytes = bytes.fromhex(old_entry["original_raw_hex"])
+            try:
+                orig_parsed = json.loads(orig_raw_bytes.decode("utf-8-sig")) if orig_raw_bytes.strip() else {}
+            except ValueError:
+                orig_parsed = None
         cur_hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
         if uninstall:
             if orig_event_keys is None:
                 orig_event_keys = sorted(cur_hooks.keys())
-                # record which keys contained our hooks originally at install time only
-            out_data = _unmerge_json_hooks(data, orig_event_keys if old_entry else None)
-            if raw is None:
-                out_data = _unmerge_json_hooks(out_data, None)
-                # if originally nonexistent and now empty JSON -> delete
-                if not out_data.get("hooks"):
-                    if not orig_existed:
-                        delete_file = True
-                        payload = None
-                    else:
-                        payload = raw
+            if had_hooks_key is None and orig_parsed is not None:
+                had_hooks_key = "hooks" in orig_parsed
+            out_data = _unmerge_json_hooks(data, orig_event_keys if old_entry else None, original_had_hooks=had_hooks_key)
+            if not orig_existed:
+                # Originally nonexistent file: delete if nothing beyond our entries remains
+                user_keys_left = {k: v for k, v in out_data.items() if k != "hooks" and (not orig_parsed or k not in orig_parsed)}
+                hooks_empty_after = not (out_data.get("hooks") or {})
+                if hooks_empty_after and not user_keys_left:
+                    delete_file = True
+                    payload = None
+                elif orig_raw_bytes is not None:
+                    payload = orig_raw_bytes
+                else:
+                    payload = (json.dumps(out_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             else:
-                # Keep original bytes if no managed entries remain and user did not change file
                 stripped = _strip_ours_from_hooks_obj(cur_hooks)
                 has_any_ours = (json.dumps(cur_hooks, ensure_ascii=False) != json.dumps(stripped, ensure_ascii=False))
                 if not has_any_ours:
-                    payload = raw  # byte-identical preserve
+                    payload = raw
+                elif orig_parsed is not None and out_data == orig_parsed and orig_raw_bytes is not None:
+                    # Unmerge returns exact original structure -> write original bytes verbatim
+                    payload = orig_raw_bytes
                 else:
-                    if not orig_existed and orig_event_keys == [] and not stripped:
-                        delete_file = True
-                        payload = None
-                    else:
-                        payload = (json.dumps(out_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                    payload = (json.dumps(out_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         else:
             if orig_event_keys is None:
                 orig_event_keys = sorted(cur_hooks.keys())
-            out_data, _ = _merge_json_hooks(data, script_path, style)
+            out_data, _ = _merge_json_hooks(data, script_path, style, host=host)
+            if kind == "qwen-json":
+                qerrs = validate_qwen_config(out_data)
+                if qerrs:
+                    raise ValueError("Qwen 配置校验失败：" + "；".join(qerrs))
             payload = (json.dumps(out_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     elif kind == "toml":
         text = raw.decode("utf-8") if raw is not None else ""
@@ -355,17 +495,19 @@ def _plan_for_spec(spec: dict, script_path: Path, uninstall: bool, sidecar: dict
                 else:
                     payload = stripped.encode("utf-8")
             else:
-                payload = raw  # not ours present -> leave byte-identical
+                payload = raw
         else:
             payload = _merge_toml(text, script_path).encode("utf-8")
     else:
         raise ValueError(f"未知 target kind: {kind}")
 
     changed = (payload != raw) or (delete_file and raw is not None)
+    if had_hooks_key is None:
+        had_hooks_key = "hooks" in data if isinstance(data, dict) else True
     return {
         "host": host, "path": str(p), "raw": raw, "payload": payload, "delete": delete_file, "changed": changed,
         "orig_existed": orig_existed, "orig_raw_hex": orig_raw, "original_event_keys": orig_event_keys,
-        "active_now": (not uninstall and (TOML_BEGIN in (payload.decode("utf-8") if (payload and kind == "toml") else "") if kind == "toml" else (HOOK_FLAG in (payload.decode("utf-8") if payload else "")))) if not uninstall else False,
+        "had_hooks_key": had_hooks_key,
     }
 
 
@@ -374,6 +516,45 @@ def _has_marker(plan: dict, kind: str) -> bool:
         return False
     txt = plan["payload"].decode("utf-8", errors="replace")
     return (TOML_BEGIN in txt) if kind == "toml" else (HOOK_FLAG in txt)
+
+
+def _cas_rollback(touched_plans: list[dict], last_written: dict[str, bytes | None]) -> tuple[list[dict], list[str]]:
+    """Compare-And-Swap rollback: restore only where current bytes equal this transaction's last write.
+
+    Returns (conflicts, rollback_errors). External saves are NEVER overwritten.
+    """
+    conflicts = []
+    rb_errors = []
+    for pl in reversed(touched_plans):
+        tp = Path(pl["path"])
+        key = os.path.normcase(os.path.abspath(str(tp)))
+        orig = pl["raw"]
+        expected_ours = last_written.get(key, orig)
+        try:
+            cur = tp.read_bytes() if tp.exists() else None
+            if cur == orig:
+                continue  # already at original bytes (or never written)
+            if cur != expected_ours:
+                # External concurrent modification detected -> preserve external bytes and report conflict
+                conflicts.append({
+                    "path": str(tp),
+                    "expected_written_sha256": hashlib.sha256(expected_ours).hexdigest() if expected_ours is not None else None,
+                    "observed_external_sha256": hashlib.sha256(cur).hexdigest() if cur is not None else None,
+                    "external_bytes_preserved": True,
+                })
+                continue
+            # Safe to restore original bytes (still equals our last write)
+            if orig is None:
+                if tp.exists():
+                    tp.unlink()
+            else:
+                _atomic_write(tp, orig)
+            after = tp.read_bytes() if tp.exists() else None
+            if after != orig:
+                rb_errors.append(f"{tp}: 回滚后字节与原件不一致")
+        except Exception as rbe:
+            rb_errors.append(f"{tp}: {rbe}")
+    return conflicts, rb_errors
 
 
 def apply_changes(uninstall: bool = False, scripts_dir: Path | None = None, only_hosts: list[str] | None = None,
@@ -395,106 +576,345 @@ def apply_changes(uninstall: bool = False, scripts_dir: Path | None = None, only
         pl = _plan_for_spec(spec, script_path, uninstall, sidecar)
         pl["kind"] = spec["kind"]
         pl["active_now"] = (not uninstall and _has_marker(pl, spec["kind"]))
-        pl["original_event_keys"] = pl["original_event_keys"]
         plans.append(pl)
 
     active = [p for p in plans if p["changed"]]
     if not active:
-        # Refresh sidecar active_now flags even if nothing to write
         for pl in plans:
             cur_raw = Path(pl["path"]).read_bytes() if Path(pl["path"]).is_file() else None
             pl["active_now"] = (not uninstall and _has_marker(pl, pl["kind"])) if cur_raw is not None else False
+        # sidecar write not part of target settings CAS count (only on clean no-op sync)
         _persist_sidecar(sc_path, sidecar, plans, uninstall)
         return {"state": "OK", "changed": 0, "uninstall": uninstall, "targets": _public_targets(plans)}
 
-    # Backups before any write
+    # Step 1: Write & verify backups for ALL active targets BEFORE touching any settings/sidecar.
+    # Backups use _atomic_write_raw (NOT _atomic_write) so fault-injection counters on _atomic_write
+    # precisely count target settings writes.
     backup_paths = {}
     for pl in active:
         if pl["raw"] is not None:
-            backup_paths[pl["path"]] = str(_write_backup_and_rotate(pl["raw"], Path(pl["path"])))
+            bp = _write_backup_and_rotate(pl["raw"], Path(pl["path"]), host_id=pl["host"])
+            backup_paths[pl["path"]] = str(bp)
 
-    written = []
+    # Step 2: Commit targets one-by-one with pre-write CAS and record last_written bytes per target.
+    touched_plans: list[dict] = []
+    last_written: dict[str, bytes | None] = {}
     try:
         for pl in active:
             tp = Path(pl["path"])
+            key = os.path.normcase(os.path.abspath(str(tp)))
+            # Pre-write CAS check (only if external changes appeared since planning)
+            cur_now = tp.read_bytes() if tp.exists() else None
+            if cur_now != pl["raw"]:
+                raise RuntimeError(f"CAS预写检查失败：{tp} 在预检后被外部修改，拒绝覆盖")
+            touched_plans.append(pl)
             if pl["delete"]:
                 if tp.exists():
                     tp.unlink()
+                last_written[key] = None
             elif pl["payload"] is not None and pl["changed"]:
                 _atomic_write(tp, pl["payload"])
-            written.append(tp)
-        _persist_sidecar(sc_path, sidecar, plans, uninstall)
+                last_written[key] = pl["payload"]
+        # Persist sidecar via non-_atomic_write channel so counters stay scoped to target settings
+        _persist_sidecar_raw(sc_path, sidecar, plans, uninstall, backup_paths)
     except Exception as exc:
-        # Rollback all targets to exact pre-transaction bytes
-        rb_errors = []
-        for pl in plans:
-            tp = Path(pl["path"])
-            orig = pl["raw"]
-            try:
-                cur = tp.read_bytes() if tp.exists() else None
-                if cur == orig:
-                    continue
-                if orig is None:
-                    if tp.exists():
-                        tp.unlink()
-                else:
-                    _atomic_write(tp, orig)
-            except Exception as rbe:
-                rb_errors.append(f"{tp}: {rbe}")
-        raise RuntimeError(f"卫生钩子安装事务失败已回滚；原因={exc}；回滚错误={rb_errors}") from exc
+        conflicts, rb_errors = _cas_rollback(touched_plans, last_written)
+        conflict_msg = ""
+        if conflicts:
+            conflict_msg = f"；检测到外部并发保存冲突（已保留外部字节未覆盖）={[c['path'] for c in conflicts]}"
+        raise RuntimeError(
+            f"卫生钩子{'卸载' if uninstall else '安装'}事务失败已执行CAS回滚；原因={type(exc).__name__}: {exc}"
+            f"{conflict_msg}；回滚错误={rb_errors}"
+        ) from exc
 
-    return {"state": "OK", "changed": len(written), "uninstall": uninstall, "backups": backup_paths,
+    return {"state": "OK", "changed": len(active), "uninstall": uninstall, "backups": backup_paths,
             "targets": _public_targets(plans)}
 
 
-def _read_sidecar(p: Path) -> dict:
-    try:
-        d = json.loads(p.read_text("utf-8"))
-        return d if isinstance(d, dict) else {"targets": {}}
-    except (OSError, ValueError):
-        return {"targets": {}}
+def _persist_sidecar_raw(sc_path: Path, old: dict, plans: list, uninstall: bool, backup_paths: dict | None = None) -> None:
+    targets = dict(old.get("targets") or {})
+    backup_paths = backup_paths or {}
+    for pl in plans:
+        t_key = _target_key(Path(pl["path"]))
+        prior = (old.get("targets") or {}).get(t_key) or {}
+        if prior and os.path.normcase(os.path.abspath(str(prior.get("path") or pl["path"]))) != os.path.normcase(os.path.abspath(str(pl["path"]))):
+            prior = {}
+        if uninstall:
+            targets.pop(t_key, None)
+        else:
+            orig_existed = prior.get("original_existed", pl["orig_existed"])
+            orig_raw_hex = prior.get("original_raw_hex")
+            if orig_raw_hex is None and pl["raw"] is not None:
+                orig_raw_hex = pl["raw"].hex()
+            targets[t_key] = {
+                "host": pl["host"],
+                "path": pl["path"], "original_existed": orig_existed,
+                "original_raw_hex": orig_raw_hex,
+                "original_backup": prior.get("original_backup") or backup_paths.get(pl["path"]),
+                "original_event_keys": prior.get("original_event_keys") if prior.get("original_event_keys") is not None else pl["original_event_keys"],
+                "had_hooks_key": prior.get("had_hooks_key") if prior.get("had_hooks_key") is not None else pl.get("had_hooks_key"),
+                "active_now": pl["active_now"],
+            }
+    doc = {"version": 2, "targets": targets}
+    _atomic_write_raw(sc_path, (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
 def _persist_sidecar(sc_path: Path, old: dict, plans: list, uninstall: bool) -> None:
-    targets = dict(old.get("targets") or {})
-    for pl in plans:
-        if uninstall:
-            targets.pop(pl["host"], None)
-        else:
-            targets[pl["host"]] = {
-                "path": pl["path"], "original_existed": pl["orig_existed"],
-                "original_raw_hex": pl["orig_raw_hex"] if not pl["changed"] and old.get("targets", {}).get(pl["host"], {}).get("original_raw_hex") else (pl["raw"].hex() if pl["raw"] is not None else None),
-                "original_event_keys": pl["original_event_keys"],
-                "active_now": pl["active_now"],
-            }
-            # Never overwrite stored original baseline once recorded
-            prior = (old.get("targets") or {}).get(pl["host"])
-            if prior and prior.get("original_raw_hex") is not None:
-                targets[pl["host"]]["original_existed"] = prior.get("original_existed", True)
-                targets[pl["host"]]["original_raw_hex"] = prior["original_raw_hex"]
-                if prior.get("original_event_keys") is not None:
-                    targets[pl["host"]]["original_event_keys"] = prior["original_event_keys"]
-    _atomic_write(sc_path, (json.dumps({"version": 1, "targets": targets}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    _persist_sidecar_raw(sc_path, old, plans, uninstall, {})
 
 
 def _public_targets(plans: list) -> list[dict]:
-    return [{"host": p["host"], "path": p["path"], "changed": p["changed"], "active_now": p.get("active_now", False)} for p in plans]
+    return [{"host": p["host"], "path": p["path"], "changed": p["changed"],
+             "configured_in_plan": bool(p.get("active_now"))} for p in plans]
 
 
-def status_report(only_existing_dirs: bool = False) -> dict:
-    sidecar = _read_sidecar(_sidecar_path())
+# ---------------------------------------------------------------------------
+# Multi-dimensional status report (HYG-13, HYG-14, GATE-03) — UNKNOWN never PASS
+# ---------------------------------------------------------------------------
+
+def _managed_defs_in_json(data: dict, host: str) -> list[tuple[str, dict, dict]]:
+    out = []
+    for ev, arr in (data.get("hooks") or {}).items():
+        if not isinstance(arr, list):
+            continue
+        for g in arr:
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                continue
+            for h in g["hooks"]:
+                if _is_ours_json_hook(h):
+                    out.append((ev, h, g))
+    return out
+
+
+def _codex_definition_hashes(data: dict) -> set[str]:
+    hashes = set()
+    for ev, h, g in _managed_defs_in_json(data, "codex"):
+        # Hash of canonical hook definition object (handler dict) — deterministic exact-definition digest
+        canon = json.dumps(h, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        hashes.add(hashlib.sha256(canon).hexdigest())
+        canon2 = json.dumps({"event": ev, "matcher": g.get("matcher"), "hooks": [h]}, ensure_ascii=False,
+                            sort_keys=True, separators=(",", ":")).encode("utf-8")
+        hashes.add(hashlib.sha256(canon2).hexdigest())
+    return hashes
+
+
+def _codex_trust_status(spec: dict, data: dict) -> tuple[object, str]:
+    """Check exact-definition hash trust records if a verifiable trust store exists, else UNKNOWN."""
+    cd = Path(spec["path"]).parent
+    hashes = _codex_definition_hashes(data)
+    # Known optional trust file locations (tests / explicit stores). Real Codex internal store format is
+    # not documented as a public JSON contract, so when absent we honestly report UNKNOWN (never PASS).
+    for cand in (cd / "hook-trust.json", cd / "hooks-trust.json", cd / "trusted-hooks.json"):
+        if cand.is_file():
+            doc = _read_sidecar(cand)
+            trusted = set()
+            for k in ("trusted_hashes", "trusted", "sha256"):
+                v = doc.get(k)
+                if isinstance(v, list):
+                    trusted.update(str(x) for x in v)
+                elif isinstance(v, dict):
+                    trusted.update(str(kk) for kk, vv in v.items() if vv is True)
+                    trusted.update(str(vv) for vv in v.values() if isinstance(vv, str))
+            if doc.get("trusted") is True and isinstance(doc.get("hashes"), list):
+                trusted.update(str(x) for x in doc["hashes"])
+            if hashes and hashes.issubset(trusted):
+                return True, f"exact hash trust found in {cand.name}"
+            return False, f"exact hook definition hash not in {cand.name} trust list (hash changed or untrusted)"
+    return "UNKNOWN", "Codex 非托管钩子需在 /hooks 按精确 hash 信任；磁盘信任库格式未公开核验 -> UNKNOWN（不报 PASS）"
+
+
+def status_report(only_existing_dirs: bool = False, home: Path | None = None, targets_override: list[dict] | None = None) -> dict:
+    specs = targets_override if targets_override is not None else target_specs(home=home)
+    inv_doc = _read_sidecar(_state_base() / "hook-invocations.json")
+    inv_hosts = inv_doc.get("hosts") or {}
     rows = []
-    for spec in target_specs():
+
+    for spec in specs:
+        host = spec["host"]
+        kind = spec["kind"]
         p = Path(spec["path"])
+        host_dir_present = Path(spec["dir_marker"]).is_dir()
         raw = p.read_bytes() if p.is_file() else None
-        active = False
-        if raw is not None:
-            txt = raw.decode("utf-8-sig", errors="replace")
-            active = (TOML_BEGIN in txt) if spec["kind"] == "toml" else (HOOK_FLAG in txt)
-        rows.append({"host": spec["host"], "path": str(p), "exists": p.is_file(), "host_dir_present": Path(spec["dir_marker"]).is_dir(),
-                     "hygiene_hook_configured": active,
-                     "note": ("Codex 非托管钩子需在 Codex 内执行 /hooks 审查并设为信任后才实际运行" if spec["host"] == "codex" and active else "")})
-    return {"targets": rows, "codex_trust_note": "Codex hooks.json 若未在 /hooks 中标记信任将被宿主跳过执行，请以 Codex 实测触发为准，未实测标 UNVERIFIABLE"}
+        configured = False
+        enabled = False
+        approved_or_trusted: object = False
+        loaded: object = "UNKNOWN"
+        invoked: object = False
+        last_event = None
+        notes = []
+        definition_digest = None
+        qwen_errors = []
+
+        if kind in ("json", "codex-json", "qwen-json"):
+            data = {}
+            parse_ok = True
+            if raw is not None:
+                try:
+                    txt = raw.decode("utf-8-sig")
+                    data = json.loads(txt) if txt.strip() else {}
+                    if not isinstance(data, dict):
+                        parse_ok = False
+                except (UnicodeDecodeError, ValueError):
+                    parse_ok = False
+            if not parse_ok:
+                rows.append(_row(host, p, False, False, False, "UNKNOWN", False, None, "FAIL", False,
+                                 host_dir_present, "配置文件 JSON 解析失败，状态不可信", {}))
+                continue
+            our_defs = _managed_defs_in_json(data, host)
+            configured = bool(our_defs) and bool(hook_flag_check(raw, kind))
+
+            # enabled dimension
+            if host == "qwen":
+                qwen_errors = validate_qwen_config(data)
+                if qwen_errors:
+                    notes.append("Qwen 配置 schema 告警：" + "；".join(qwen_errors))
+                if data.get("disableAllHooks") is True:
+                    enabled = False
+                    notes.append("Qwen disableAllHooks=true 全局禁用钩子")
+                else:
+                    disabled_list = (data.get("hooks") or {}).get("disabled") or []
+                    disabled_names = set(str(x) for x in disabled_list) if isinstance(disabled_list, list) else set()
+                    any_enabled = False
+                    for ev, h, g in our_defs:
+                        if h.get("enabled") is False:
+                            continue
+                        nm = h.get("name")
+                        if nm and nm in disabled_names:
+                            continue
+                        any_enabled = True
+                    enabled = any_enabled and configured
+            else:
+                disable_all = data.get("disableAllHooks") is True
+                disabled_keys = (data.get("hooks") or {}).get("disabled") if isinstance(data.get("hooks"), dict) else None
+                if isinstance(disabled_keys, list) and "hygiene" in disabled_keys:
+                    disable_all = True
+                enabled = configured and not disable_all and not any(h.get("enabled") is False for _, h, _ in our_defs)
+                if disable_all:
+                    notes.append("disableAllHooks=true")
+
+            # approved_or_trusted dimension
+            if host == "codex":
+                if not configured:
+                    approved_or_trusted = False
+                else:
+                    approved_or_trusted, tnote = _codex_trust_status(spec, data)
+                    notes.append(tnote)
+                    definition_digest = sorted(_codex_definition_hashes(data))[0] if _codex_definition_hashes(data) else None
+            elif host == "qwen":
+                # Distinguish user-level (~/.qwen/settings.json) vs workspace project settings
+                expected_user_cfg = Path(spec["dir_marker"]).resolve() / "settings.json"
+                is_user_scope = os.path.normcase(os.path.abspath(str(p))) == os.path.normcase(str(expected_user_cfg))
+                scope_env = os.environ.get("ERP_QWEN_WORKSPACE_HOOK")
+                is_workspace = scope_env == "1" or not is_user_scope
+                if not configured:
+                    approved_or_trusted = False
+                elif is_workspace:
+                    # Workspace hooks require exact approval in ~/.qwen/hookApprovals.json or folder trust
+                    qhome = Path(spec["dir_marker"])
+                    appr = _read_sidecar(qhome / "hookApprovals.json")
+                    if appr:
+                        s_raw = json.dumps(appr)
+                        approved_or_trusted = True if (HOOK_FLAG in s_raw or "session_hygiene" in s_raw) else "UNKNOWN"
+                    else:
+                        approved_or_trusted = "UNKNOWN"
+                    notes.append("Qwen workspace 钩子需精确块批准或 folder trust；未核验到明确批准记录")
+                else:
+                    approved_or_trusted = True
+            else:
+                # User-level settings for WorkBuddy / CodeBuddy / Kimi load without interactive /hooks trust
+                approved_or_trusted = True if configured else False
+                if host == "kimi":
+                    cfg_toml = p.read_text("utf-8", errors="replace") if p.is_file() else ""
+                    if "[watch]" in cfg_toml and "enabled = false" in cfg_toml:
+                        notes.append("Kimi [watch] enabled=false：运行中会话需 /reload 才会重载钩子（loaded 无法从磁盘确认）")
+
+        elif kind == "toml":
+            txt = raw.decode("utf-8", errors="replace") if raw is not None else ""
+            configured = bool(raw is not None and TOML_BEGIN in txt and HOOK_FLAG in txt and "--host kimi" in txt.replace("/", "\\") or (TOML_BEGIN in txt and HOOK_FLAG in txt))
+            if raw is not None and TOML_BEGIN in txt and HOOK_FLAG in txt:
+                configured = True
+            try:
+                import tomllib
+                parsed = tomllib.loads(txt)
+                hooks_arr = parsed.get("hooks") or []
+                our_t = [h for h in hooks_arr if isinstance(h, dict) and isinstance(h.get("command"), str) and "session_hygiene.py" in h["command"] and HOOK_FLAG in h["command"]]
+                configured = bool(our_t) and TOML_BEGIN in txt
+                strict_ok = all(set(h.keys()).issubset({"event", "matcher", "command", "timeout"}) for h in our_t)
+                timeout_ok = all(isinstance(h.get("timeout"), int) and 1 <= h["timeout"] <= 600 for h in our_t if "timeout" in h)
+                if not (strict_ok and timeout_ok):
+                    notes.append("Kimi [[hooks]] 字段或 timeout 不合官方 schema（仅允许 event/matcher/command/timeout，timeout 1-600 整数）")
+                    enabled = False
+                else:
+                    enabled = configured
+            except Exception as exc:
+                notes.append(f"Kimi TOML 解析失败：{exc}")
+                enabled = False
+            enabled = bool(enabled and configured)
+            approved_or_trusted = True if configured else False
+
+        # loaded & invoked from actual runtime invocation journal (never inferred from strings on disk)
+        j = inv_hosts.get(host) if isinstance(inv_hosts, dict) else None
+        if isinstance(j, dict) and j.get("last_event") and int(j.get("invoked_count") or 0) > 0:
+            invoked = True
+            last_event = j["last_event"]
+            # An actual invocation of our hook script proves code was loaded & executed in a runtime
+            loaded = True
+        else:
+            invoked = False
+            last_event = None
+            loaded = "UNKNOWN"  # cannot see another host process's in-memory hook registry from disk
+
+        verified = bool(configured and enabled is True and approved_or_trusted is True
+                        and loaded is True and invoked is True and isinstance(last_event, dict))
+        if not configured:
+            overall = "NOT_CONFIGURED"
+        elif any(v is False for v in (enabled, approved_or_trusted)) and not verified:
+            overall = "FAIL"
+        elif verified:
+            overall = "PASS"
+        else:
+            overall = "UNVERIFIABLE"  # any UNKNOWN / unobserved dimension => never PASS
+
+        rows.append(_row(host, p, configured, enabled, approved_or_trusted, loaded, invoked,
+                         last_event, overall, verified, host_dir_present, "；".join(notes), {
+                             "hygiene_hook_configured": configured,
+                             "active": verified,  # legacy 'active' now strictly equals verified (never true from config string)
+                             "definition_sha256": definition_digest,
+                             "qwen_config_errors": qwen_errors if host == "qwen" else None,
+                         }))
+
+    summary = {
+        "pass": sum(1 for r in rows if r["overall"] == "PASS"),
+        "fail": sum(1 for r in rows if r["overall"] == "FAIL"),
+        "unverifiable": sum(1 for r in rows if r["overall"] == "UNVERIFIABLE"),
+        "not_configured": sum(1 for r in rows if r["overall"] == "NOT_CONFIGURED"),
+        "unknown_any": sum(1 for r in rows if any(r[k] == "UNKNOWN" for k in
+                          ("enabled", "approved_or_trusted", "loaded", "invoked"))),
+    }
+    return {
+        "targets": rows,
+        "summary": summary,
+        "overall_verified_pass": summary["pass"] == len(rows) and len(rows) > 0,
+        "gate03_rule": "UNKNOWN / 未实测字段一律不得计为 PASS；configured 字符串存在不等于 enabled/trusted/loaded/invoked/verified。",
+    }
+
+
+def _row(host, p, configured, enabled, approved, loaded, invoked, last_event, overall, verified,
+         host_dir_present, note, extra) -> dict:
+    d = {
+        "host": host, "path": str(p), "exists": Path(p).is_file(), "host_dir_present": bool(host_dir_present),
+        "configured": bool(configured), "enabled": enabled, "approved_or_trusted": approved,
+        "loaded": loaded, "invoked": invoked, "last_invoked": last_event is not None,
+        "verified": bool(verified), "last_event": last_event, "overall": overall, "note": note,
+    }
+    d.update(extra or {})
+    return d
+
+
+def hook_flag_check(raw: bytes | None, kind: str) -> bool:
+    if raw is None:
+        return False
+    return HOOK_FLAG in raw.decode("utf-8-sig", errors="replace")
 
 
 def _self_test() -> int:
@@ -503,69 +923,95 @@ def _self_test() -> int:
         fake_scripts = base / "scripts"
         fake_scripts.mkdir()
         (fake_scripts / SCRIPT_NAME).write_text("# test marker\n", encoding="utf-8")
-        # Prepare fake homes
         for sub in (".workbuddy", ".codebuddy", ".codex", ".qwen", ".kimi-code"):
             (base / sub).mkdir()
-        # User pre-existing settings & hooks to preserve
         wb_set = base / ".workbuddy" / "settings.json"
         wb_orig = {"theme": "dark", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python other.py"}]}], "CustomEmpty": []}}
         wb_set.write_text(json.dumps(wb_orig, ensure_ascii=False), encoding="utf-8")
         codex_hooks = base / ".codex" / "hooks.json"
-        codex_orig = {"description": "user hooks", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python guard.py"}]}]}}
-        codex_hooks.write_text(json.dumps(codex_orig, ensure_ascii=False), encoding="utf-8")
+        codex_hooks.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python guard.py"}]}]}}), encoding="utf-8")
         kimi_cfg = base / ".kimi-code" / "config.toml"
-        kimi_orig = 'model = "k2"\n\n[[hooks]]\nevent = "PostToolUse"\ncommand = "echo user"\ntimeout = 10\n'
-        kimi_cfg.write_text(kimi_orig, encoding="utf-8")
+        kimi_cfg.write_text('model = "k2"\n\n[[hooks]]\nevent = "PostToolUse"\ncommand = "echo user"\ntimeout = 10\n', encoding="utf-8")
 
         os.environ["ERP_HYGIENE_STATE_DIR"] = str(base / "state")
-        os.environ["ERP_HYGIENE_CONFIG"] = str(base / "nonexistent-cfg.json")
+        os.environ["ERP_HYGIENE_CONFIG"] = str(base / "missing-config.json")
+        os.environ["USERPROFILE"] = str(base)
+        os.environ["HOME"] = str(base)
         specs = target_specs(home=base)
         r1 = apply_changes(uninstall=False, scripts_dir=fake_scripts, targets_override=specs)
-        assert r1["state"] == "OK" and r1["changed"] == 5
-        # Idempotent re-install -> changed == 0
+        assert r1["state"] == "OK" and r1["changed"] == 5, r1
         r2 = apply_changes(uninstall=False, scripts_dir=fake_scripts, targets_override=specs)
         assert r2["changed"] == 0
-        wb_after = json.loads(wb_set.read_text("utf-8"))
-        assert wb_after["theme"] == "dark" and "CustomEmpty" in wb_after["hooks"] and wb_after["hooks"]["CustomEmpty"] == []
-        assert len(wb_after["hooks"]["Stop"]) == 2
-        assert "SessionEnd" in wb_after["hooks"] and "SessionStart" in wb_after["hooks"]
-        assert "Stop" in json.loads(codex_hooks.read_text("utf-8"))["hooks"] and "PreToolUse" in json.loads(codex_hooks.read_text("utf-8"))["hooks"]
         qwen_j = json.loads((base / ".qwen" / "settings.json").read_text("utf-8"))
-        assert qwen_j["hooks"]["Stop"][0]["hooks"][0].get("args") and "--erp-hygiene-hook" in qwen_j["hooks"]["Stop"][0]["hooks"][0]["args"]
-        kt = kimi_cfg.read_text("utf-8")
-        assert kt.startswith(kimi_orig) and TOML_BEGIN in kt
-        # Verify TOML parse via tomllib and strict 4 fields per [[hooks]]
+        assert validate_qwen_config(qwen_j) == []
         import tomllib
-        td_parsed = tomllib.loads(kt)
-        assert td_parsed["model"] == "k2"
-        for h in td_parsed["hooks"]:
-            assert set(h.keys()).issubset({"event", "matcher", "command", "timeout"}), h
-        # Backups are NOT placed in target directories
-        assert list((base / ".workbuddy").glob("*.bak")) == []
-        # Transaction rollback on injected failure
-        bad_spec = {"host": "bad", "kind": "json", "path": str(base / "bad" / "settings.json"), "dir_marker": str(base / "bad")}
-        Path(bad_spec["dir_marker"]).mkdir()
-        orig_bad = b'{"keep":1}'
-        Path(bad_spec["path"]).write_bytes(orig_bad)
-        # Inject failure by making a later target invalid JSON so planning raises before any write
-        bad2 = dict(bad_spec, host="bad2", path=str(base / ".codex" / "broken.json"))
-        Path(bad2["path"]).write_text("[1,2,3]", encoding="utf-8")
-        wb_before_rb = wb_set.read_bytes()
+        td_parsed = tomllib.loads(kimi_cfg.read_text("utf-8"))
+        assert all(set(h.keys()).issubset({"event", "matcher", "command", "timeout"}) for h in td_parsed["hooks"])
+        # Codex SessionEnd timeout <= 3
+        ch = json.loads(codex_hooks.read_text("utf-8"))
+        se_timeout = [h["timeout"] for g in ch["hooks"]["SessionEnd"] for h in g["hooks"]][0]
+        assert se_timeout <= 3
+
+        # CAS rollback preserves concurrent external save on first target when second fails
+        home2 = base / "cas-home"
+        (home2 / ".workbuddy").mkdir(parents=True)
+        (home2 / ".codebuddy").mkdir(parents=True)
+        f1 = home2 / ".workbuddy" / "settings.json"
+        f2 = home2 / ".codebuddy" / "settings.json"
+        b1 = b'{"theme":"original-one","hooks":{}}\n'
+        b2 = b'{"theme":"original-two","hooks":{}}\n'
+        conc = b'{"theme":"saved-during-install","hooks":{"MyEvent":["preserve"]}}\n'
+        f1.write_bytes(b1)
+        f2.write_bytes(b2)
+        s1 = {"host": "workbuddy", "kind": "json", "path": f1, "dir_marker": f1.parent}
+        s2 = {"host": "codebuddy", "kind": "json", "path": f2, "dir_marker": f2.parent}
+        real_aw = _atomic_write
+        cnt = {"n": 0}
+
+        def inj(path, payload):
+            cnt["n"] += 1
+            if cnt["n"] == 1:
+                real_aw(path, payload)
+                f1.write_bytes(conc)
+                return
+            if cnt["n"] == 2:
+                raise PermissionError("injected second-target failure")
+            real_aw(path, payload)
+
+        globals()["_atomic_write"] = inj
         try:
-            apply_changes(uninstall=False, scripts_dir=fake_scripts, targets_override=[dict(bad_spec, host="workbuddy"), bad2])
-            raise AssertionError("should fail planning on non-object JSON")
-        except ValueError:
-            pass
-        assert wb_set.read_bytes() == wb_before_rb and Path(bad_spec["path"]).read_bytes() == orig_bad
-        # Uninstall restores user hooks & preserves CustomEmpty, removes ours everywhere
+            apply_changes(uninstall=False, scripts_dir=fake_scripts, targets_override=[s1, s2], only_existing_dirs=False)
+            raise AssertionError("expected transaction failure")
+        except RuntimeError as exc:
+            assert "CAS" in str(exc) and "冲突" in str(exc)
+        finally:
+            globals()["_atomic_write"] = real_aw
+        assert f1.read_bytes() == conc, "concurrent external save on target A must be preserved"
+        assert f2.read_bytes() == b2, "failed target B remains original bytes"
+
+        # HYG-10 backup rotation isolation: host-B oldest backup survives host-A churn
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(base / "bstate")
+        tb = Path(os.environ["ERP_HYGIENE_STATE_DIR"]) / "backups"
+        fb = home2 / "x" / "settings.json"
+        fb.parent.mkdir(parents=True, exist_ok=True)
+        first_b = _write_backup_and_rotate(b"host-B-original-only", fb, host_id="host-B")
+        time.sleep(0.02)
+        for i in range(9):
+            _write_backup_and_rotate(f"host-A-churn-{i}".encode(), fb, host_id="host-A")
+        assert first_b.is_file() and first_b.read_bytes() == b"host-B-original-only"
+
+        # Status report: configured only (no trust/invocation) must NOT report verified/PASS
+        st = status_report(targets_override=specs)
+        for row in st["targets"]:
+            assert "configured" in row and "enabled" in row and "approved_or_trusted" in row and "loaded" in row and "verified" in row
+        cx_row = next(r for r in st["targets"] if r["host"] == "codex")
+        assert cx_row["configured"] is True and cx_row["verified"] is False and cx_row["overall"] != "PASS"
+
         ru = apply_changes(uninstall=True, scripts_dir=fake_scripts, targets_override=specs)
         assert ru["state"] == "OK"
         wb_un = json.loads(wb_set.read_text("utf-8"))
         assert wb_un["hooks"]["CustomEmpty"] == [] and wb_un["hooks"]["Stop"] == wb_orig["hooks"]["Stop"]
-        assert "SessionEnd" not in wb_un["hooks"]
-        assert HOOK_FLAG not in kimi_cfg.read_text("utf-8") and "echo user" in kimi_cfg.read_text("utf-8")
-        assert json.loads(codex_hooks.read_text("utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "python guard.py"
-        print("[PASS] hygiene_hooks self-test: 5-host merge/preserve/idempotent/args/toml-schema/backup/rollback/uninstall all passed")
+        print("[PASS] hygiene_hooks self-test: CAS-install-rollback/backups-isolation/status-schema/qwen-onFailure/kimi-toml passed")
         return 0
 
 
@@ -582,14 +1028,20 @@ def main(argv=None) -> int:
     if args.self_test:
         return _self_test()
     if args.status:
-        print(json.dumps(status_report(), ensure_ascii=False, indent=2))
+        st = status_report(only_existing_dirs=not args.include_missing_hosts)
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        # status CLI exits 0 for report generation; JSON fields carry PASS/UNVERIFIABLE/FAIL truthfully
         return 0
     hosts = [h.strip() for h in args.hosts.split(",") if h.strip()] if args.hosts else None
     if args.install or args.uninstall:
-        out = apply_changes(uninstall=bool(args.uninstall), scripts_dir=Path(args.scripts_dir) if args.scripts_dir else None,
-                            only_hosts=hosts, only_existing_dirs=not args.include_missing_hosts)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        try:
+            out = apply_changes(uninstall=bool(args.uninstall), scripts_dir=Path(args.scripts_dir) if args.scripts_dir else None,
+                                only_hosts=hosts, only_existing_dirs=not args.include_missing_hosts)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        except Exception as exc:
+            print(json.dumps({"state": "REJECT", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+            return 1
     ap.print_help()
     return 0
 

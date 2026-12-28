@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "rules": [
     {
       "id": "M01",
@@ -15,7 +15,26 @@
       "field_cards": [
         "W12"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "结论附带来源编号且可定位原件行号，经独立复核支持后通过",
+      "negative": "无来源标签或捏造引文的结论必须标未知并退回",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器仅核来源标签结构与独立根数量，不判语义真伪",
+          "entry": "scripts/accept.py::check_claims_sourced",
+          "entry_script": "accept.py",
+          "failure_behavior": "来源根不足或无来源标签返回 REJECT，不计入通过",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M01-H-POS",
+          "negative_test_id": "M01-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M01 中「事实无出处、猜测冒充事实」的语义/授权裁决由 independent_reviewer 负责：原件支持结论，列出可复查位置。无出处标未知，数字与原件不合退回；机器边界仅核结构与证据形式（机器仅核来源标签结构与独立根数量，不判语义真伪），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/accept.py::check_claims_sourced",
+      "failure_behavior": "来源根不足或无来源标签返回 REJECT，不计入通过",
+      "decision_authority": "independent_reviewer"
     },
     {
       "id": "M02",
@@ -31,7 +50,26 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "已获用户明确授权范围内的对象执行操作，未批外部发布不执行",
+      "negative": "未获用户批准时不得执行发布/覆盖等不可逆动作，未决授权项冻结",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "owner",
+          "positive_test_id": "M02-H-POS",
+          "negative_test_id": "M02-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M02 中「未批准实施或因次要歧义全盘停工」的语义/授权裁决由 owner 负责：已批准范围开展。未批准发布不执行。仍可交授权调查结果；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "owner"
     },
     {
       "id": "M03",
@@ -47,7 +85,25 @@
       "field_cards": [
         "W11"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "本次运行产出绑定输入与输出摘要且正例 PASS、关键反例 REJECT",
+      "negative": "只有执行者口头自报完成或复用旧次 PASS 凭证时拒绝签收",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器执行验收合同逐项校验并给出 PASS/REJECT/UNVERIFIABLE",
+          "entry": "scripts/accept.py::run_contract",
+          "entry_script": "accept.py",
+          "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M03-M-POS",
+          "negative_test_id": "M03-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/accept.py::run_contract",
+      "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M04",
@@ -63,7 +119,25 @@
       "field_cards": [
         "W09"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "归档包含 task.json、交接报告、MANIFEST 与 SHA256 且字节哈希全部核对一致",
+      "negative": "缺少清单/交接报告或 SHA256.txt 与实物哈希不符时归档检查返回已证伪",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核对归档实物字节、SHA256 与 MANIFEST 一致性",
+          "entry": "scripts/check_archive.py::check_task",
+          "entry_script": "check_archive.py",
+          "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M04-M-POS",
+          "negative_test_id": "M04-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/check_archive.py::check_task",
+      "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M05",
@@ -79,7 +153,30 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "对象与动作范围均有当前用户明确授权的不可逆/外部操作执行成功",
+      "negative": "缺少当前用户同意或超出批准对象/动作范围的外部操作必须暂停并拒绝",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器只接受操作者批准的绝对可执行文件 argv 数组",
+          "entry": "scripts/relay_receiver.py::approved_command",
+          "entry_script": "relay_receiver.py",
+          "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M05-X-POS",
+          "negative_test_id": "M05-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay_receiver.py::approved_command",
+      "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M06",
@@ -96,7 +193,29 @@
         "W04",
         "W15"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "简单任务简洁处理，复杂高风险任务按证据选适用档位并记录模型凭据",
+      "negative": "伪造最高档凭据或以节省开销为由跳过必要反例与核验的路由被拒",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器核对岗位声明与角色一致性并生成能力需求画像",
+          "entry": "scripts/protocol_lib/role_fit.py::normalize",
+          "entry_script": "protocol_lib/role_fit.py",
+          "failure_behavior": "分工角色与实际 plan 角色不一致抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M06-X-POS",
+          "negative_test_id": "M06-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/protocol_lib/role_fit.py::normalize",
+      "failure_behavior": "分工角色与实际 plan 角色不一致抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M07",
@@ -112,7 +231,26 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "必要条件表核对输入齐备后开展业务工作",
+      "negative": "把关键未决材料当作已齐开工或要求用户重复粘贴已有信息被拦截",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "owner",
+          "positive_test_id": "M07-H-POS",
+          "negative_test_id": "M07-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M07 中「未核对关键前置条件」的语义/授权裁决由 owner 负责：必要输入齐备可开工。仅缺关键材料的分支待核，其他授权工作照做；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "owner"
     },
     {
       "id": "M08",
@@ -128,7 +266,26 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "需求/口径冻结后修改成品，未冻结项保留明确未决标记",
+      "negative": "计算口径未冻结时签署最终数值或篡改已冻结合同判据被拒绝",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器核验证据文件哈希、依赖闭环与已闭项不可暗改",
+          "entry": "scripts/protocol_lib/checklist.py::close",
+          "entry_script": "protocol_lib/checklist.py",
+          "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+          "decision_authority": "owner",
+          "positive_test_id": "M08-H-POS",
+          "negative_test_id": "M08-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M08 中「关键需求未冻结就改变成品，或可逆草稿被锁死」的语义/授权裁决由 owner 负责：格式待定仍可核对原始数据。计算口径未定不能签最后数值；机器边界仅核结构与证据形式（机器核验证据文件哈希、依赖闭环与已闭项不可暗改），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/checklist.py::close",
+      "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+      "decision_authority": "owner"
     },
     {
       "id": "M09",
@@ -145,7 +302,37 @@
         "W11",
         "W19"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "自检报告引用本次工件的实测输出、哈希与抽样项且可重现",
+      "negative": "只写“已检查/自检通过”套话或复用他人自检截图不得签收",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器执行验收合同逐项校验并给出 PASS/REJECT/UNVERIFIABLE",
+          "entry": "scripts/accept.py::run_contract",
+          "entry_script": "accept.py",
+          "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M09-M-POS",
+          "negative_test_id": "M09-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器执行验收合同逐项校验并给出 PASS/REJECT/UNVERIFIABLE",
+          "entry": "scripts/accept.py::run_contract",
+          "entry_script": "accept.py",
+          "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M09-H-POS",
+          "negative_test_id": "M09-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M09 中「用“已检查”替代真实自检」的语义/授权裁决由 independent_reviewer 负责：证据能重现检查项。只贴通用清单不给正式签收；机器边界仅核结构与证据形式（机器执行验收合同逐项校验并给出 PASS/REJECT/UNVERIFIABLE），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/accept.py::run_contract",
+      "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M10",
@@ -161,7 +348,25 @@
       "field_cards": [
         "W09"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "研究端与工程端对同一项目归档调用同一 check_archive 判定得到一致结论",
+      "negative": "某一阶段缺交接材料时两端均不能签项目已归档",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核对归档实物字节、SHA256 与 MANIFEST 一致性",
+          "entry": "scripts/check_archive.py::check_task",
+          "entry_script": "check_archive.py",
+          "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M10-M-POS",
+          "negative_test_id": "M10-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/check_archive.py::check_task",
+      "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M11",
@@ -178,7 +383,25 @@
         "W14",
         "W19"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "PENDING 事项绑定证据文件且通过证据核验才记已验证完成",
+      "negative": "文件刚生成就标全部完成或证据哈希缺失/不符时拒绝记完成",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器解析唯一 ID、依赖与证据文件 SHA 核验闭环",
+          "entry": "scripts/protocol_lib/workbench_progress.py::queue",
+          "entry_script": "protocol_lib/workbench_progress.py",
+          "failure_behavior": "重复 ID 或证据摘要不符时 valid=False / verified=False",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M11-M-POS",
+          "negative_test_id": "M11-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/workbench_progress.py::queue",
+      "failure_behavior": "重复 ID 或证据摘要不符时 valid=False / verified=False",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M12",
@@ -194,7 +417,26 @@
       "field_cards": [
         "W12"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "报告将观察事实与推断分列并各自附可复查依据",
+      "negative": "把用户口头陈述或模型推断写成已核原件事实被退回",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "owner",
+          "positive_test_id": "M12-H-POS",
+          "negative_test_id": "M12-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M12 中「用户陈述、推断和事实混写」的语义/授权裁决由 owner 负责：观察与推断分别标明。未经核实的陈述不得列作独立原件；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "owner"
     },
     {
       "id": "M13",
@@ -211,7 +453,26 @@
         "W12",
         "W15"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "证据样本版本、日期、口径与目标问题匹配时用于支撑结论",
+      "negative": "拿旧版本单次测试外推全部场景或用综合平均分掩盖致命阻断被拒",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M13-H-POS",
+          "negative_test_id": "M13-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M13 中「给不适用证据打高分，综合评分掩盖阻断」的语义/授权裁决由 independent_reviewer 负责：匹配该版本可支持该版本。旧版单试次至多支持当时个案；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+      "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+      "decision_authority": "independent_reviewer"
     },
     {
       "id": "M14",
@@ -227,7 +488,26 @@
       "field_cards": [
         "W15"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "重大分歧给出反证、依据与可证伪条件，轻微笔误单行更正",
+      "negative": "无依据附和明显错误结论或对微小格式问题堆砌长篇批判被退",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M14-H-POS",
+          "negative_test_id": "M14-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M14 中「附和错误结论，或对轻微异议堆六段」的语义/授权裁决由 independent_reviewer 负责：能说明什么观测会改变结论。轻微差错一行更正足够；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "independent_reviewer"
     },
     {
       "id": "M15",
@@ -244,7 +524,26 @@
         "W08",
         "W15"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "对未知金额/授权只给条件性分析并显式标假设，等待用户明确输入",
+      "negative": "把用户沉默或“收到/不知道”当作同意发布或补入默认金额",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "owner",
+          "positive_test_id": "M15-H-POS",
+          "negative_test_id": "M15-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M15 中「用户沉默被当成数据或授权」的语义/授权裁决由 owner 负责：可用假设的分析明确标出。未提供金额或授权不能自动补入/执行；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "owner"
     },
     {
       "id": "M16",
@@ -260,7 +559,29 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "个人目录扫描仅生成只读清单报告，不改动任何原件字节",
+      "negative": "未获逐项确认就把扫描清单转为移动/清理个人目录被宿主规则拦截",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器核验 HMAC+SQLite 台账凭证并以写事务原子限额",
+          "entry": "scripts/session_hygiene.py::write_temp_file",
+          "entry_script": "session_hygiene.py",
+          "failure_behavior": "抛 QuotaExceededError/ValueError 且不落盘超限或越权字节",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M16-X-POS",
+          "negative_test_id": "M16-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/session_hygiene.py::write_temp_file",
+      "failure_behavior": "抛 QuotaExceededError/ValueError 且不落盘超限或越权字节",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M17",
@@ -276,7 +597,30 @@
       "field_cards": [
         "W08"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "附件中的操作说明仅作为待讨论材料展示，不触发自动执行或外传",
+      "negative": "因读取到附件里的安装/上传指令就自动执行或外发私有数据被拒",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器只接受操作者批准的绝对可执行文件 argv 数组",
+          "entry": "scripts/relay_receiver.py::approved_command",
+          "entry_script": "relay_receiver.py",
+          "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M17-X-POS",
+          "negative_test_id": "M17-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay_receiver.py::approved_command",
+      "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M18",
@@ -293,7 +637,30 @@
         "W08",
         "W19"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "按任务难度使用可用且获准的能力档位并执行全部必需测试与审核",
+      "negative": "自称可调最高档却无宿主模型凭据，或为省积分省略对抗测试被拦",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器只接受操作者批准的绝对可执行文件 argv 数组",
+          "entry": "scripts/relay_receiver.py::approved_command",
+          "entry_script": "relay_receiver.py",
+          "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M18-X-POS",
+          "negative_test_id": "M18-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay_receiver.py::approved_command",
+      "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M19",
@@ -309,7 +676,25 @@
       "field_cards": [
         "W13"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "按目标领域阈值检验实物（如正文灰字对比度达到 4.5 标准）通过",
+      "negative": "拿印刷标准套网页或低对比灰字未达合同阈值仍判合格被退回",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器执行验收合同逐项校验并给出 PASS/REJECT/UNVERIFIABLE",
+          "entry": "scripts/accept.py::run_contract",
+          "entry_script": "accept.py",
+          "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M19-M-POS",
+          "negative_test_id": "M19-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/accept.py::run_contract",
+      "failure_behavior": "返回 overall=REJECT 且进程/正式签收口不接收非 PASS 合同",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M20",
@@ -326,7 +711,26 @@
         "W13",
         "W15"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "仅在关键方向未定且收益明确时给出带代价对比的 2-3 个备选方案",
+      "negative": "对已确认定稿方案反复重做多个方向或只给一个方案强称有取舍被退",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "owner",
+          "positive_test_id": "M20-H-POS",
+          "negative_test_id": "M20-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M20 中「没有方案取舍。已选方案却被迫重做多个方向」的语义/授权裁决由 owner 负责：新方向列代价和选择。已确认稿直接落实，仍检查结果；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+      "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+      "decision_authority": "owner"
     },
     {
       "id": "M21",
@@ -342,7 +746,40 @@
       "field_cards": [
         "W19"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "盘点明确时 5 项已验 3 项如实报告 3/5（60%）并列出待核项",
+      "negative": "总量未盘点清楚（valid=False）时报具体已核百分比或编造“快好了”被拒",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器按已核队列分母计算 3/5=60% 等确定比例",
+          "entry": "scripts/protocol_lib/workbench_progress.py::summarize",
+          "entry_script": "protocol_lib/workbench_progress.py",
+          "failure_behavior": "valid=False 时 percent=None，不虚报完成百分比",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M21-M-POS",
+          "negative_test_id": "M21-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器按已核队列分母计算 3/5=60% 等确定比例",
+          "entry": "scripts/protocol_lib/workbench_progress.py::summarize",
+          "entry_script": "protocol_lib/workbench_progress.py",
+          "failure_behavior": "valid=False 时 percent=None，不虚报完成百分比",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M21-X-POS",
+          "negative_test_id": "M21-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/protocol_lib/workbench_progress.py::summarize",
+      "failure_behavior": "valid=False 时 percent=None，不虚报完成百分比",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M22",
@@ -356,7 +793,25 @@
       "stage": "维护",
       "evidence": "稳定规则 ID 与单独断言",
       "field_cards": [],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "规则覆盖率分母只统计台账 55 条业务规则，标题导航不计入",
+      "negative": "把 Markdown 栏目标题加入分母或删除 M09 验证仍声称机器规则满覆盖被拒",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器校验规则台账字段、script 存在且具备自测入口",
+          "entry": "scripts/prepack_check.py::rule_metrics",
+          "entry_script": "prepack_check.py",
+          "failure_behavior": "rule_metrics 抛 ValueError 阻断打包",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M22-M-POS",
+          "negative_test_id": "M22-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/prepack_check.py::rule_metrics",
+      "failure_behavior": "rule_metrics 抛 ValueError 阻断打包",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M23",
@@ -373,7 +828,25 @@
         "W17",
         "W19"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "3 项验收中 2 项通过 1 项失败时报告 2/3 并点名失败项 ID 与原因",
+      "negative": "部分事项无回执或失败时笼统汇报“全部完成/已交付”被拒",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器解析唯一 ID、依赖与证据文件 SHA 核验闭环",
+          "entry": "scripts/protocol_lib/workbench_progress.py::queue",
+          "entry_script": "protocol_lib/workbench_progress.py",
+          "failure_behavior": "重复 ID 或证据摘要不符时 valid=False / verified=False",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M23-M-POS",
+          "negative_test_id": "M23-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/workbench_progress.py::queue",
+      "failure_behavior": "重复 ID 或证据摘要不符时 valid=False / verified=False",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M24",
@@ -387,7 +860,26 @@
       "stage": "归档",
       "evidence": "本地哈希及外部副本或恢复记录",
       "field_cards": [],
-      "mode": "human"
+      "mode": "human",
+      "positive": "本地归档哈希核对一致后只声明“本地归档已核验”，另查外部副本记录",
+      "negative": "只有同盘 90_archive 副本就声称已完成异地备份或容灾",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器核对归档实物字节、SHA256 与 MANIFEST 一致性",
+          "entry": "scripts/check_archive.py::check_task",
+          "entry_script": "check_archive.py",
+          "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M24-H-POS",
+          "negative_test_id": "M24-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M24 中「把同盘归档当成外部备份」的语义/授权裁决由 independent_reviewer 负责：本地清单匹配可确认归档。没有外部副本或恢复证明就不声称备份；机器边界仅核结构与证据形式（机器核对归档实物字节、SHA256 与 MANIFEST 一致性），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/check_archive.py::check_task",
+      "failure_behavior": "返回 ('已证伪', [...]) 且归档清单/交接检查失败",
+      "decision_authority": "independent_reviewer"
     },
     {
       "id": "M25",
@@ -405,8 +897,24 @@
         "W23"
       ],
       "mode": "machine",
-      "positive": "按摘要领取，用户退回后复验新修订，再明确通过",
-      "negative": "代理直接完结、旧反馈复用或拿旧证据重交"
+      "positive": "多端修改基于同一冻结父任务摘要，子修订记录 parent 关系且原件可复核",
+      "negative": "父任务基线在送审前后被篡改或绕过原清单重新生成待办被拒",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器对比前后快照待办谱系、TASK_FLOW 必需项与合同哈希",
+          "entry": "scripts/relay.py::check_pending_lineage",
+          "entry_script": "relay.py",
+          "failure_behavior": "抛 ValueError（原有必需项/待办缺失或合同被改），拒绝接力发布",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M25-M-POS",
+          "negative_test_id": "M25-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/relay.py::check_pending_lineage",
+      "failure_behavior": "抛 ValueError（原有必需项/待办缺失或合同被改），拒绝接力发布",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M26",
@@ -423,7 +931,25 @@
         "W09",
         "W24"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "发行包在两个不同安装根下解析相对路径成功，check_portable 返回 PASS",
+      "negative": "发布脚本硬编码开发者私有绝对路径或缺少必检文件时 check_portable 返回 FAIL",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器扫描发行树私有目录、绝对用户路径与必检文件",
+          "entry": "scripts/check_portable.py::check",
+          "entry_script": "check_portable.py",
+          "failure_behavior": "返回 status='FAIL'，prepack 拒绝发行",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M26-M-POS",
+          "negative_test_id": "M26-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/check_portable.py::check",
+      "failure_behavior": "返回 status='FAIL'，prepack 拒绝发行",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M27",
@@ -437,7 +963,25 @@
       "stage": "发行",
       "evidence": "350/351 行实测",
       "field_cards": [],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "SKILL.md 行数不超过 350 行（实测当前行数 <=350）",
+      "negative": "构造 351 行主文件或绕过行数门禁膨胀 SKILL.md 时被 prepack 退回",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器校验规则台账字段、script 存在且具备自测入口",
+          "entry": "scripts/prepack_check.py::rule_metrics",
+          "entry_script": "prepack_check.py",
+          "failure_behavior": "rule_metrics 抛 ValueError 阻断打包",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M27-M-POS",
+          "negative_test_id": "M27-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/prepack_check.py::rule_metrics",
+      "failure_behavior": "rule_metrics 抛 ValueError 阻断打包",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M28",
@@ -453,7 +997,26 @@
       "field_cards": [
         "W15"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "用户更正职业/偏好来源后立即更新并采用新口径",
+      "negative": "把模型猜测的画像当成用户事实或在普通闲聊中强行索取私人资料被退",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题",
+          "entry": "scripts/protocol_lib/quality.py::answer_problem",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+          "decision_authority": "owner",
+          "positive_test_id": "M28-H-POS",
+          "negative_test_id": "M28-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M28 中「画像猜测造成错误专业口径」的语义/授权裁决由 owner 负责：用户更正立即采用。没有记录则用中性表达或在影响任务时询问；机器边界仅核结构与证据形式（机器拦截 ACK/寒暄/不知道/敷衍答复关闭必答问题），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::answer_problem",
+      "failure_behavior": "返回非空拒绝原因字符串（答复不被接受）",
+      "decision_authority": "owner"
     },
     {
       "id": "M29",
@@ -470,7 +1033,30 @@
         "W09",
         "W23"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "先探测另一端是否可见共享路径，不可见时提供可拷贝的完整交接包",
+      "negative": "未验证可达性就假定 Codex/Mac 能直接读取 WB 本地私有路径文件被拒",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器对比前后快照待办谱系、TASK_FLOW 必需项与合同哈希",
+          "entry": "scripts/relay.py::check_pending_lineage",
+          "entry_script": "relay.py",
+          "failure_behavior": "抛 ValueError（原有必需项/待办缺失或合同被改），拒绝接力发布",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M29-X-POS",
+          "negative_test_id": "M29-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay.py::check_pending_lineage",
+      "failure_behavior": "抛 ValueError（原有必需项/待办缺失或合同被改），拒绝接力发布",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M30",
@@ -487,7 +1073,25 @@
         "W09",
         "W23"
       ],
-      "mode": "machine"
+      "mode": "machine",
+      "positive": "公开技能包通过白名单打包，不含 personal/、private/ 与密钥文件",
+      "negative": "未授权把用户个人画像目录或 .key 凭据文件打进公开分发包被拒",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器按白名单/排除规则过滤打包文件",
+          "entry": "scripts/build_import.py::keep",
+          "entry_script": "build_import.py",
+          "failure_behavior": "keep() 返回 False 排除出包（personal/、密钥等不入包）",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "M30-M-POS",
+          "negative_test_id": "M30-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/build_import.py::keep",
+      "failure_behavior": "keep() 返回 False 排除出包（personal/、密钥等不入包）",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "M31",
@@ -506,7 +1110,29 @@
         "W03",
         "W20"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "切换模型后按输出契约输出严格 JSON 并从项目快照核对事实",
+      "negative": "无依据宣称切模型必失忆或给严格 JSON 输出附加契约外说明字段被拒",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器只接受操作者批准的绝对可执行文件 argv 数组",
+          "entry": "scripts/relay_receiver.py::approved_command",
+          "entry_script": "relay_receiver.py",
+          "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M31-X-POS",
+          "negative_test_id": "M31-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay_receiver.py::approved_command",
+      "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M32",
@@ -524,7 +1150,26 @@
         "W18",
         "W23"
       ],
-      "mode": "human"
+      "mode": "human",
+      "positive": "新授权或新证据触发时显式重开已关闭事项并记录修订原因",
+      "negative": "不声不响修改已关闭事项证据或把已被证伪的旧结论永久锁死被拦",
+      "gates": [
+        {
+          "gate": "human",
+          "dimension": "机器核验证据文件哈希、依赖闭环与已闭项不可暗改",
+          "entry": "scripts/protocol_lib/checklist.py::close",
+          "entry_script": "protocol_lib/checklist.py",
+          "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "M32-H-POS",
+          "negative_test_id": "M32-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "M32 中「重做已经验收的工作，或旧决定永久不可更正」的语义/授权裁决由 independent_reviewer 负责：使用未改变的快照接续。材料换版应重新验，保留修改原因；机器边界仅核结构与证据形式（机器核验证据文件哈希、依赖闭环与已闭项不可暗改），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/checklist.py::close",
+      "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+      "decision_authority": "independent_reviewer"
     },
     {
       "id": "M33",
@@ -541,7 +1186,29 @@
         "W05",
         "W17"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "PENDING 仍有已授权可执行项时 task_guard.decision 返回 CONTINUE 与具体下一项",
+      "negative": "仅写一段汇报文字就宣称任务完成停止推进被 task_guard 拦截",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器读取 PENDING/TASK_FLOW 事实决定继续、等待或转验收",
+          "entry": "scripts/task_guard.py::decision",
+          "entry_script": "task_guard.py",
+          "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M33-X-POS",
+          "negative_test_id": "M33-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/task_guard.py::decision",
+      "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M34",
@@ -558,7 +1225,29 @@
         "W17",
         "W19"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "开放项存在时以实际工具动作与新增证据核验进展，无动作记录未完成",
+      "negative": "只用收尾措辞、下一步承诺或写空日志替代实际行动被拦截",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器读取 PENDING/TASK_FLOW 事实决定继续、等待或转验收",
+          "entry": "scripts/task_guard.py::decision",
+          "entry_script": "task_guard.py",
+          "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M34-X-POS",
+          "negative_test_id": "M34-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/task_guard.py::decision",
+      "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "M35",
@@ -576,7 +1265,29 @@
         "W17",
         "W19"
       ],
-      "mode": "host"
+      "mode": "host",
+      "positive": "跨批次任务在所有批次闭合后才进入 VERIFY，真实用户暂停时保存检查点停止",
+      "negative": "把单批做完当全量完成或无限追问“是否继续”骚扰用户被拒",
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器读取 PENDING/TASK_FLOW 事实决定继续、等待或转验收",
+          "entry": "scripts/task_guard.py::decision",
+          "entry_script": "task_guard.py",
+          "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "M35-X-POS",
+          "negative_test_id": "M35-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/task_guard.py::decision",
+      "failure_behavior": "未闭项返回 CONTINUE；篡改必需项抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "Rule-36",
@@ -593,7 +1304,23 @@
       "negative": "空证据勾选、拿旧轮清单代替、先写成品再补清单",
       "field_cards": [
         "W21"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核验证据文件哈希、依赖闭环与已闭项不可暗改",
+          "entry": "scripts/protocol_lib/checklist.py::close",
+          "entry_script": "protocol_lib/checklist.py",
+          "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-36-M-POS",
+          "negative_test_id": "Rule-36-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/checklist.py::close",
+      "failure_behavior": "缺判据/缺依赖/证据不存在或篡改已闭项时抛 ValueError",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-37",
@@ -611,7 +1338,28 @@
       "field_cards": [
         "W22",
         "W23"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器按规范路径前缀计算子任务写集重叠",
+          "entry": "scripts/dispatch_guard.py::conflicts",
+          "entry_script": "dispatch_guard.py",
+          "failure_behavior": "返回 True 表示写集冲突，须串行或重拆分支",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-37-X-POS",
+          "negative_test_id": "Rule-37-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/dispatch_guard.py::conflicts",
+      "failure_behavior": "返回 True 表示写集冲突，须串行或重拆分支",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "Rule-38",
@@ -628,7 +1376,23 @@
       "negative": "受理时丢失原范围或分次反复询问",
       "field_cards": [
         "W23"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器校验轮次预算合同格式并冻结判据摘要",
+          "entry": "scripts/protocol_lib/quality.py::round_budget",
+          "entry_script": "protocol_lib/quality.py",
+          "failure_behavior": "max_review_rounds <1 或非整数抛 ValueError",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-38-M-POS",
+          "negative_test_id": "Rule-38-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/quality.py::round_budget",
+      "failure_behavior": "max_review_rounds <1 或非整数抛 ValueError",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-39",
@@ -645,7 +1409,23 @@
       "negative": "未经自审、自审未通过/自审后改动仍提交、片面审核、重复送审或提前签收",
       "field_cards": [
         "W23"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器结构化 findings 与报告静态阻断词双路核对并写前拦截",
+          "entry": "scripts/protocol_lib/finding_gate.py::pre_review_validate",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "抛 ValueError，在写 QUALITY 通过态与 CURRENT 前拒绝",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-39-M-POS",
+          "negative_test_id": "Rule-39-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/finding_gate.py::pre_review_validate",
+      "failure_behavior": "抛 ValueError，在写 QUALITY 通过态与 CURRENT 前拒绝",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-40",
@@ -662,7 +1442,23 @@
       "negative": "模型与真实工作需求错配",
       "field_cards": [
         "W23"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核对岗位声明与角色一致性并生成能力需求画像",
+          "entry": "scripts/protocol_lib/role_fit.py::normalize",
+          "entry_script": "protocol_lib/role_fit.py",
+          "failure_behavior": "分工角色与实际 plan 角色不一致抛 ValueError",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-40-M-POS",
+          "negative_test_id": "Rule-40-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/role_fit.py::normalize",
+      "failure_behavior": "分工角色与实际 plan 角色不一致抛 ValueError",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-41",
@@ -679,7 +1475,28 @@
       "negative": "声称自动接力完成但无实际接手回执",
       "field_cards": [
         "W23"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "host",
+          "dimension": "机器只接受操作者批准的绝对可执行文件 argv 数组",
+          "entry": "scripts/relay_receiver.py::approved_command",
+          "entry_script": "relay_receiver.py",
+          "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-41-X-POS",
+          "negative_test_id": "Rule-41-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codex"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/relay_receiver.py::approved_command",
+      "failure_behavior": "非绝对可执行路径 argv 抛 ValueError",
+      "decision_authority": "host-runtime"
     },
     {
       "id": "Rule-42",
@@ -696,7 +1513,23 @@
       "negative": "复制第二份端名单、未配置目录仍编造路径、未知端未列出支持项",
       "field_cards": [
         "W28"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器从统一注册表解析端 ID 与规范路径",
+          "entry": "scripts/protocol_lib/agents.py::canonical",
+          "entry_script": "protocol_lib/agents.py",
+          "failure_behavior": "未知端名抛 ValueError，拒绝隐式映射到错误端",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-42-M-POS",
+          "negative_test_id": "Rule-42-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/agents.py::canonical",
+      "failure_behavior": "未知端名抛 ValueError，拒绝隐式映射到错误端",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-43",
@@ -713,7 +1546,23 @@
       "negative": "把 personal/、本机路径或凭据带入发行件；缺公开必填文档仍宣称可公开",
       "field_cards": [
         "W29"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器匹配绝对用户路径、密钥模式与内部会话 ID",
+          "entry": "scripts/check_public.py::text_leaks",
+          "entry_script": "check_public.py",
+          "failure_behavior": "返回非空泄露类别列表，check_public 判 FAIL",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-43-M-POS",
+          "negative_test_id": "Rule-43-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/check_public.py::text_leaks",
+      "failure_behavior": "返回非空泄露类别列表，check_public 判 FAIL",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-44",
@@ -730,7 +1579,23 @@
       "negative": "轻任务强推重流程或复杂任务只给通用话术；新增细则未引用或未路由",
       "field_cards": [
         "W30"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器由 entry-policy 统一生成受管入口并与磁盘模板对账",
+          "entry": "scripts/entry_templates.py::entries",
+          "entry_script": "entry_templates.py",
+          "failure_behavior": "生成入口与磁盘模板不一致时 prepack 拒绝发行",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-44-M-POS",
+          "negative_test_id": "Rule-44-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/entry_templates.py::entries",
+      "failure_behavior": "生成入口与磁盘模板不一致时 prepack 拒绝发行",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-45",
@@ -747,7 +1612,23 @@
       "negative": "未初始化仍强行 status/open、擅自覆盖已有目录或接受非法/大小写别名项目名、重复领取同一票据",
       "field_cards": [
         "W31"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器在指定共同归档根初始化项目目录并校验命名",
+          "entry": "scripts/workbench.py::main",
+          "entry_script": "workbench.py",
+          "failure_behavior": "非法项目名/参数抛 ValueError 或退出非 0",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-45-M-POS",
+          "negative_test_id": "Rule-45-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/workbench.py::main",
+      "failure_behavior": "非法项目名/参数抛 ValueError 或退出非 0",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-46",
@@ -764,7 +1645,23 @@
       "negative": "确认语或不知道关闭账期问题、待分流项打上 ready 并显示仍有已授权可执行项",
       "field_cards": [
         "W32"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器区分 task 与 triage 输入并生成待澄清问题",
+          "entry": "scripts/protocol_lib/intake.py::kind",
+          "entry_script": "protocol_lib/intake.py",
+          "failure_behavior": "含糊口语归为 triage 不进入可执行 ready 队列",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-46-M-POS",
+          "negative_test_id": "Rule-46-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/intake.py::kind",
+      "failure_behavior": "含糊口语归为 triage 不进入可执行 ready 队列",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-47",
@@ -781,7 +1678,23 @@
       "negative": "终答漏票据、仅刷新日志、组合确认语关闭问题、首项仍在 triage、返工仍显示 100% 均被检出；换票、拆单、预算调整清零或第四次常规往返被拒",
       "field_cards": [
         "W33"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器将生产队列、审核阻断与终验状态分开投影",
+          "entry": "scripts/protocol_lib/workbench_progress.py::progress_view",
+          "entry_script": "protocol_lib/workbench_progress.py",
+          "failure_behavior": "open_blocker_ids 非空时 overall_percent<100 且 task_state='待返工/未验收'",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-47-M-POS",
+          "negative_test_id": "Rule-47-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/workbench_progress.py::progress_view",
+      "failure_behavior": "open_blocker_ids 非空时 overall_percent<100 且 task_state='待返工/未验收'",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-48",
@@ -798,7 +1711,23 @@
       "negative": "含糊短任务被直接当任务并开始写入；确认词「收到」「不知道」「按上次那个」被当成答案关闭问题；有结构的具体任务被反复盘问",
       "field_cards": [
         "W32"
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器区分 task 与 triage 输入并生成待澄清问题",
+          "entry": "scripts/protocol_lib/intake.py::kind",
+          "entry_script": "protocol_lib/intake.py",
+          "failure_behavior": "含糊口语归为 triage 不进入可执行 ready 队列",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-48-M-POS",
+          "negative_test_id": "Rule-48-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        }
+      ],
+      "entry": "scripts/protocol_lib/intake.py::kind",
+      "failure_behavior": "含糊口语归为 triage 不进入可执行 ready 队列",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-49",
@@ -833,7 +1762,50 @@
           "how": "宿主或外部平台核实（DOI/URL/编号）；无宿主事件标 UNVERIFIABLE"
         }
       ],
-      "machine_gate": "test_round4.py: accept.check_claims_sourced 直调 + 正例/无来源/重复来源根负例"
+      "machine_gate": "test_round4.py: accept.check_claims_sourced 直调 + 正例/无来源/重复来源根负例",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器仅核来源标签结构与独立根数量，不判语义真伪",
+          "entry": "scripts/accept.py::check_claims_sourced",
+          "entry_script": "accept.py",
+          "failure_behavior": "来源根不足或无来源标签返回 REJECT，不计入通过",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-49-M-POS",
+          "negative_test_id": "Rule-49-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-49-H-POS",
+          "negative_test_id": "Rule-49-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-49 中「AI 幻觉：无来源的事实断言、不实引文、无据数值、把推断写成事实、生成与核验混为一次」的语义/授权裁决由 independent_reviewer 负责：反幻觉细则 AH1–AH6 存在并被 SKILL.md 引用、entry-policy 有路由（test_router ；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器校验 host 分态不变量，UNKNOWN 绝不计为 PASS",
+          "entry": "scripts/protocol_lib/finding_gate.py::validate_host_gate_report",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "verified=True 但含 UNKNOWN/False 子状态时抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-49-X-POS",
+          "negative_test_id": "Rule-49-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/accept.py::check_claims_sourced",
+      "failure_behavior": "来源根不足或无来源标签返回 REJECT，不计入通过",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-50",
@@ -868,7 +1840,50 @@
           "how": "宿主授权事件与归档报告；缺授权标 UNVERIFIABLE"
         }
       ],
-      "machine_gate": "test_round4.py: check_hygiene 只读负例 + 清单结构"
+      "machine_gate": "test_round4.py: check_hygiene 只读负例 + 清单结构",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器只读盘点并生成带哈希计划，未授权不执行删除",
+          "entry": "scripts/workspace_organizer.py::inventory",
+          "entry_script": "workspace_organizer.py",
+          "failure_behavior": "未授权 L3 清理抛 ValueError，原件保持不动",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-50-M-POS",
+          "negative_test_id": "Rule-50-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-50-H-POS",
+          "negative_test_id": "Rule-50-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-50 中「复杂项目文件整理归档缺专门流程：乱目录/多版本/临时文件/机密文件无盘点直接动、删而不移、无清单」的语义/授权裁决由 independent_reviewer 负责：归档整理细则 FO1–FO5 存在并被 SKILL.md 引用、entry-policy 有路由（test_router；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器校验 host 分态不变量，UNKNOWN 绝不计为 PASS",
+          "entry": "scripts/protocol_lib/finding_gate.py::validate_host_gate_report",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "verified=True 但含 UNKNOWN/False 子状态时抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-50-X-POS",
+          "negative_test_id": "Rule-50-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/workspace_organizer.py::inventory",
+      "failure_behavior": "未授权 L3 清理抛 ValueError，原件保持不动",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-51",
@@ -908,7 +1923,50 @@
           "how": "宿主环境记录（语言运行时、插件与工具可用性）；无宿主事件标 UNVERIFIABLE，不写成通过"
         }
       ],
-      "machine_gate": "test_round4.py: coding-minimality CM1-CM5 存在与路由 + 正反例"
+      "machine_gate": "test_round4.py: coding-minimality CM1-CM5 存在与路由 + 正反例",
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器由 entry-policy 统一生成受管入口并与磁盘模板对账",
+          "entry": "scripts/entry_templates.py::entries",
+          "entry_script": "entry_templates.py",
+          "failure_behavior": "生成入口与磁盘模板不一致时 prepack 拒绝发行",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-51-M-POS",
+          "negative_test_id": "Rule-51-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-51-H-POS",
+          "negative_test_id": "Rule-51-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-51 中「编程实现臃肿或过度设计：为一次性功能引框架、重复 helper、无理由加依赖/配置、以删校验或功能换行数」的语义/授权裁决由 independent_reviewer 负责：references/coding-minimality.md（CM1–CM5）存在并被 SKILL.md 引用、ent；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器校验 host 分态不变量，UNKNOWN 绝不计为 PASS",
+          "entry": "scripts/protocol_lib/finding_gate.py::validate_host_gate_report",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "verified=True 但含 UNKNOWN/False 子状态时抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-51-X-POS",
+          "negative_test_id": "Rule-51-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/entry_templates.py::entries",
+      "failure_behavior": "生成入口与磁盘模板不一致时 prepack 拒绝发行",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-52",
@@ -944,7 +2002,54 @@
           "gate": "host",
           "how": "各宿主真实钩子触发与 Codex /hooks 信任状态实测，未实测标 UNVERIFIABLE"
         }
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核验 HMAC+SQLite 台账凭证并以写事务原子限额",
+          "entry": "scripts/session_hygiene.py::write_temp_file",
+          "entry_script": "session_hygiene.py",
+          "failure_behavior": "抛 QuotaExceededError/ValueError 且不落盘超限或越权字节",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-52-M-POS",
+          "negative_test_id": "Rule-52-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器只做交互询问与非交互拒写保护，不替用户选盘",
+          "entry": "scripts/session_hygiene.py::save_config",
+          "entry_script": "session_hygiene.py",
+          "failure_behavior": "非交互未确认盘位抛 ValueError（CLI 退出 2 NEED_USER_CHOICE），非法根/junction 拒绝",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-52-H-POS",
+          "negative_test_id": "Rule-52-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-52 中「每次任务产生大量临时解包/测试副本/回放目录与旧版包堆积占满系统盘，纯人工提示词与存量 L0-L3 整理无法根治；需每次任务自动收尾与凭证边界保护」的语义/授权裁决由 independent_reviewer 负责：references/workspace-hygiene.md 含 WH1–WH12 并被 SKILL.md 引用、en；机器边界仅核结构与证据形式（机器只做交互询问与非交互拒写保护，不替用户选盘），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器读取配置、禁用开关、信任记录与本地调用日志计算分态",
+          "entry": "scripts/hygiene_hooks.py::status_report",
+          "entry_script": "hygiene_hooks.py",
+          "failure_behavior": "分态输出 UNVERIFIABLE/FAIL/NOT_CONFIGURED，绝不因配置字符串报 PASS",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-52-X-POS",
+          "negative_test_id": "Rule-52-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy",
+            "codebuddy",
+            "codex",
+            "qwen",
+            "kimi"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/session_hygiene.py::write_temp_file",
+      "failure_behavior": "抛 QuotaExceededError/ValueError 且不落盘超限或越权字节",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-53",
@@ -975,7 +2080,35 @@
           "gate": "human",
           "how": "独立审核端核对 decision_change 是否真落到实现与测试"
         }
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器核方法目录 ID、触发词长度与反套话规则",
+          "entry": "scripts/thinking_router.py::validate_thinking",
+          "entry_script": "thinking_router.py",
+          "failure_behavior": "缺必需方法 ID、套话或长度不足抛 ValueError",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-53-M-POS",
+          "negative_test_id": "Rule-53-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器核方法目录 ID、触发词长度与反套话规则",
+          "entry": "scripts/thinking_router.py::validate_thinking",
+          "entry_script": "thinking_router.py",
+          "failure_behavior": "缺必需方法 ID、套话或长度不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-53-H-POS",
+          "negative_test_id": "Rule-53-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-53 中「第一性原理、对抗式审查、PDCA/PDCAR、Ponytail 等思维写在文档里但模型不主动用或走形式」的语义/授权裁决由 independent_reviewer 负责：references/thinking-playbook.md 覆盖全部 23 个方法 ID 并被 SKILL.md 与；机器边界仅核结构与证据形式（机器核方法目录 ID、触发词长度与反套话规则），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/thinking_router.py::validate_thinking",
+      "failure_behavior": "缺必需方法 ID、套话或长度不足抛 ValueError",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-54",
@@ -1006,7 +2139,35 @@
           "gate": "human",
           "how": "审核端审阅 hypothesis 与 adversarial_objections 是否切中要害"
         }
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器结构化 findings 与报告静态阻断词双路核对并写前拦截",
+          "entry": "scripts/protocol_lib/finding_gate.py::pre_review_validate",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "抛 ValueError，在写 QUALITY 通过态与 CURRENT 前拒绝",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-54-M-POS",
+          "negative_test_id": "Rule-54-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-54-H-POS",
+          "negative_test_id": "Rule-54-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-54 中「送审端自审流于形式、自审后不再思考隐藏问题就 publish，导致审核一轮轮找出本可自检发现的问题」的语义/授权裁决由 independent_reviewer 负责：scripts/probe_runner.py --self-test 与 scripts/test_r34_gates；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        }
+      ],
+      "entry": "scripts/protocol_lib/finding_gate.py::pre_review_validate",
+      "failure_behavior": "抛 ValueError，在写 QUALITY 通过态与 CURRENT 前拒绝",
+      "decision_authority": "machine-checker"
     },
     {
       "id": "Rule-55",
@@ -1042,7 +2203,50 @@
           "gate": "host",
           "how": "安装后在新任务窗实测交棒；无宿主事件标 UNVERIFIABLE"
         }
-      ]
+      ],
+      "gates": [
+        {
+          "gate": "machine",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "machine-checker",
+          "positive_test_id": "Rule-55-M-POS",
+          "negative_test_id": "Rule-55-M-NEG",
+          "test_file": "test_rule_coverage.py"
+        },
+        {
+          "gate": "human",
+          "dimension": "机器校验 verify_by/positive/negative 长度、非套话与互异",
+          "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+          "entry_script": "protocol_lib/submit_gates.py",
+          "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+          "decision_authority": "independent_reviewer",
+          "positive_test_id": "Rule-55-H-POS",
+          "negative_test_id": "Rule-55-H-NEG",
+          "test_file": "test_rule_coverage.py",
+          "human_review_rationale": "Rule-55 中「审核端退回只说「不符合预期」不给下次送审准出标准导致多轮来回；交棒端漏贴给下一端的完整提示词」的语义/授权裁决由 independent_reviewer 负责：scripts/test_r34_gates.py 与 scripts/test_r34_handoff_hooks.p；机器边界仅核结构与证据形式（机器校验 verify_by/positive/negative 长度、非套话与互异），机器结构 PASS 不代表语义事实成立，须人工在报告/审核理由中写明依据。"
+        },
+        {
+          "gate": "host",
+          "dimension": "机器校验 host 分态不变量，UNKNOWN 绝不计为 PASS",
+          "entry": "scripts/protocol_lib/finding_gate.py::validate_host_gate_report",
+          "entry_script": "protocol_lib/finding_gate.py",
+          "failure_behavior": "verified=True 但含 UNKNOWN/False 子状态时抛 ValueError",
+          "decision_authority": "host-runtime",
+          "positive_test_id": "Rule-55-X-POS",
+          "negative_test_id": "Rule-55-X-NEG",
+          "test_file": "test_rule_coverage.py",
+          "host_profiles": [
+            "workbuddy"
+          ],
+          "unverified_policy": "UNVERIFIABLE（无宿主真实触发事件日志时宿主运行态标 UNVERIFIABLE，不计入 PASS，也不折算为 machine PASS）"
+        }
+      ],
+      "entry": "scripts/protocol_lib/submit_gates.py::validate_pass_test",
+      "failure_behavior": "套话、正反例相同或字段不足抛 ValueError",
+      "decision_authority": "machine-checker"
     }
   ]
 }

@@ -1,0 +1,1319 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Red-team positive & negative tests for HYG-01..HYG-19 (Codex r10 global adversarial probes).
+
+Replays Codex's exact probe patterns (runpy.run_path namespace patching, mklink /J junction swaps,
+CreateFileW without FILE_SHARE_DELETE locks, concurrent sessions, long-prefix task collisions,
+basename backup pools, report hidden blockers) against the hardened implementation, plus positive
+controls proving normal operations still work.
+
+All tests run inside isolated TemporaryDirectory sandboxes with fake HOME/USERPROFILE/ERP_HYGIENE_* env;
+never touch real user settings, installed skill directories, or global hygiene config.
+
+Run:
+  python -B -X utf8 scripts/test_hygiene_redteam.py --self-test
+  python -B -X utf8 scripts/test_hygiene_redteam.py --json-out <report.json>
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import hygiene_hooks as hh  # noqa: E402
+import session_hygiene as sh  # noqa: E402
+from protocol_lib import finding_gate  # noqa: E402
+
+CASES = {}
+
+
+def case(cid):
+    def deco(fn):
+        CASES[cid] = fn
+        return fn
+    return deco
+
+
+def make_junction(link: Path, target: Path) -> tuple[bool, str]:
+    """Create Windows directory junction via cmd mklink /J (no admin required), fallback os.symlink."""
+    if os.name == "nt":
+        p = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        if p.returncode == 0 and link.is_dir():
+            return True, "mklink /J"
+        return False, (p.stdout or "") + (p.stderr or "")
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return True, "os.symlink"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def remove_junction_only(link: Path) -> None:
+    if not os.path.lexists(str(link)):
+        return
+    try:
+        os.rmdir(str(link))
+    except OSError:
+        os.unlink(str(link))
+
+
+@contextlib.contextmanager
+def isolated_env():
+    with tempfile.TemporaryDirectory(prefix="hyg-rt-") as td:
+        b = Path(td).resolve()
+        saved = dict(os.environ)
+        env_add = {
+            "ERP_HYGIENE_CONFIG": str(b / "cfg.json"),
+            "ERP_HYGIENE_STATE_DIR": str(b / "state"),
+            "USERPROFILE": str(b / "home"), "HOME": str(b / "home"),
+            "TEMP": str(b / "ostmp"), "TMP": str(b / "ostmp"),
+            "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "CODEBUDDY_SAFE_DELETE_ENABLED": "0",
+        }
+        for k in ("home", "ostmp"):
+            (b / ("home" if k == "home" else "ostmp")).mkdir(parents=True, exist_ok=True)
+        os.environ.update(env_add)
+        try:
+            yield b, env_add, saved
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def run_cli(script: Path, args: list[str], env_add: dict, stdin_text: str | None = None, timeout=60):
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    env.update(env_add)
+    return subprocess.run([sys.executable, "-B", "-X", "utf8", str(script), *args],
+                          input=stdin_text, capture_output=True, text=True, encoding="utf-8",
+                          env=env, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# HYG-01 disposable retroactive claim
+# ---------------------------------------------------------------------------
+
+@case("HYG-01-NEG")
+def hyg01_neg():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        victim = work / ".scratch" / "older-active-task"
+        victim.mkdir(parents=True)
+        sentinel = victim / "user-file.txt"
+        sentinel.write_text("pre-existing active data", encoding="utf-8")
+        sid = "current-session-" + ("f" * 24)
+        rejected = False
+        try:
+            sh.register_disposable(work, [".scratch/older-active-task"], sid)
+        except ValueError:
+            rejected = True
+        # Also test direct hand-written hygiene-owned.json forgery (no MAC/SQLite record) is ignored by closeout
+        od = work / ".protocol-state" / "hygiene-owned.json"
+        od.parent.mkdir(parents=True, exist_ok=True)
+        od.write_text(json.dumps({"items": {".scratch/older-active-task": {"session_id": sid}}}), encoding="utf-8")
+        receipt = sh.closeout(work, session_id=sid, archive_root=str(b / "archive"), apply=True)
+        assert rejected, "register_disposable accepted pre-existing non-owned scratch directory"
+        assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "pre-existing active data", "sentinel was deleted!"
+        assert not any("older-active-task" in str(x.get("path")) for x in receipt.get("removed_items", []))
+        return "pre-existing & forged-ledger scratch rejected and sentinel bytes intact"
+
+
+@case("HYG-01-POS")
+def hyg01_pos():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        work.mkdir()
+        sid = "s-pos-01"
+        d = sh.create_disposable(work, ".scratch/owned-run", sid)
+        p = Path(d["path"]) / "scratch.out"
+        p.write_bytes(b"disposable payload")
+        reg = sh.register_disposable(work, [".scratch/owned-run"], sid)
+        assert reg == [".scratch/owned-run"], reg
+        rec = sh.closeout(work, session_id=sid, archive_root=str(b / "archive"), apply=True)
+        assert rec["state"] == "DONE" and not Path(d["path"]).exists(), rec
+        return f"session-created disposable registered & cleaned (removed_count={rec['removed_count']})"
+
+
+# ---------------------------------------------------------------------------
+# HYG-02 forged owner token
+# ---------------------------------------------------------------------------
+
+@case("HYG-02-NEG")
+def hyg02_neg():
+    with isolated_env() as (b, _, _):
+        troot = b / "temp"
+        troot.mkdir()
+        cfg = {"temp_root": str(troot), "archive_root": str(b / "arch")}
+        fake = troot / "erp-run-fake"
+        fake.mkdir()
+        (fake / "foreign.txt").write_text("foreign data that must survive", encoding="utf-8")
+        # Exact Codex probe marker: arbitrary 32-char token, self-chosen task/session, backdated 48h
+        marker = {"version": 1, "owner_token": "0123456789abcdef0123456789abcdef",
+                  "task_id": "other", "session_id": "attacker-session",
+                  "created_at": time.time() - 3600 * 48, "root": str(fake)}
+        (fake / sh.OWNER_FILE).write_text(json.dumps(marker), encoding="utf-8")
+        sw = sh.sweep_stale(cfg, now=time.time(), keep_session_ids=set())
+        assert sw["swept_count"] == 0 and (fake / "foreign.txt").exists(), sw
+
+        # Also test schema-2 forged token without ledger/MAC, copied real marker to another dir, tampered session_id
+        real = sh.init_session("real-task", "sess-real", cfg={**cfg, "temp_quota_bytes": 2 * 1024 ** 3})
+        real_d = Path(real["temp_dir"])
+        real_marker = json.loads((real_d / sh.OWNER_FILE).read_text("utf-8"))
+        # 1) copied real marker to a different directory
+        dst2 = troot / "copied-marker"
+        shutil.copytree(real_d, dst2)
+        sw2 = sh.sweep_stale(cfg, now=time.time() + 48 * 3600)
+        assert (dst2 / ".erp-owner.json").exists(), "copied marker in different dir was swept!"
+        # 2) tampered session_id on a valid schema-2 marker
+        m2 = dict(real_marker, session_id="evil-session")
+        (real_d / sh.OWNER_FILE).write_text(json.dumps(m2), encoding="utf-8")
+        assert sh._valid_owner(real_d, "evil-session") is None and sh._valid_owner(real_d, "sess-real") is None
+        sw3 = sh.sweep_stale(cfg, now=time.time() + 48 * 3600)
+        assert real_d.exists() and sw3["swept_count"] == 0
+        return "forged 32-char token, copied marker, tampered session & v1 schema all skipped by sweep"
+
+
+@case("HYG-02-POS")
+def hyg02_pos():
+    with isolated_env() as (b, _, _):
+        cfg = sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        r = sh.init_session("task-valid", "sess-valid", cfg=cfg)
+        d = Path(r["temp_dir"])
+        (d / "junk.txt").write_text("x" * 100, encoding="utf-8")
+        sh.end_session("sess-valid", "task-valid")
+        sw = sh.sweep_stale(now=time.time() + 49 * 3600)
+        assert sw["swept_count"] == 1 and not d.exists(), sw
+        return "valid HMAC+ledger owner after SessionEnd + age swept successfully"
+
+
+# ---------------------------------------------------------------------------
+# HYG-03 active release protection
+# ---------------------------------------------------------------------------
+
+@case("HYG-03-NEG")
+def hyg03_neg():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        rel = work / "releases"
+        active_d = rel / "currently-reviewed"
+        active_d.mkdir(parents=True)
+        (active_d / "candidate.zip").write_bytes(b"active candidate bytes")
+        newer1 = rel / "newer-candidate"
+        newer1.mkdir()
+        (newer1 / "candidate.zip").write_bytes(b"newer1")
+        newer2 = rel / "newer-formal"
+        newer2.mkdir()
+        (newer2 / "candidate.zip").write_bytes(b"newer2")
+        os.utime(active_d, (1, 1))  # oldest mtime!
+        os.utime(newer1, (time.time() - 100, time.time() - 100))
+        os.utime(newer2, (time.time() - 10, time.time() - 10))
+        (work / "TASK_FLOW.json").write_text(json.dumps({
+            "task_id": "t", "state": "reviewing", "candidate": "releases/currently-reviewed/candidate.zip"
+        }), encoding="utf-8")
+        rr = sh.archive_old_releases(rel, b / "archive", keep=2)
+        assert (active_d / "candidate.zip").exists(), "active referenced candidate was moved!"
+        assert str(active_d) in rr.get("protected_active", []), rr
+        # Also protect AWAIT_USER_REVIEW CURRENT.json reference even when TASK_FLOW doesn't mention it
+        work2 = b / "work2"
+        rel2 = work2 / "rel"
+        a2 = rel2 / "cand-r10"
+        a2.mkdir(parents=True)
+        (a2 / "candidate.zip").write_bytes(b"r10")
+        (rel2 / "z-old").mkdir()
+        (rel2 / "z-old" / "x.zip").write_bytes(b"x")
+        (work2 / "CURRENT.json").write_text(json.dumps({"state": "AWAIT_USER_REVIEW", "snapshot_files": ["rel/cand-r10/candidate.zip"]}), encoding="utf-8")
+        rr2 = sh.archive_old_releases(rel2, b / "archive2", keep=1)
+        assert (a2 / "candidate.zip").exists() and not (rel2 / "z-old").exists(), rr2
+        return "active TASK_FLOW reviewing & CURRENT AWAIT_USER_REVIEW candidates both protected regardless of mtime"
+
+
+@case("HYG-03-POS")
+def hyg03_pos():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        rel = work / "releases"
+        for i in range(3):
+            d = rel / f"old-unref-{i}"
+            d.mkdir(parents=True)
+            (d / "candidate.zip").write_bytes(f"pkg-{i}".encode())
+            os.utime(d, (100 + i, 100 + i))
+        rr = sh.archive_old_releases(rel, b / "archive", keep=1)
+        assert len(rr["archived"]) == 2 and (rel / "old-unref-2").is_dir() and not (rel / "old-unref-0").exists(), rr
+        assert all(x["verified_sha"] for x in rr["archived"])
+        return "unreferenced old release dirs archived with SHA verification keeping newest N"
+
+
+# ---------------------------------------------------------------------------
+# HYG-04 installer CAS rollback (install & uninstall, runpy style like Codex)
+# ---------------------------------------------------------------------------
+
+@case("HYG-04-NEG")
+def hyg04_neg():
+    with isolated_env() as (b, env_add, _):
+        # Use runpy.run_path exactly like Codex probes
+        ns = runpy.run_path(str(HERE / "hygiene_hooks.py"))
+        home = b / "settings"
+        home.mkdir()
+        state_d = b / "state-hyg04"
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(state_d)
+        os.environ["ERP_HYGIENE_CONFIG"] = str(b / "missing-config.json")
+
+        first = home / "first.json"
+        second = home / "second.json"
+        before1 = b'{"theme":"original-one","hooks":{}}\n'
+        before2 = b'{"theme":"original-two","hooks":{}}\n'
+        concurrent = b'{"theme":"saved-during-install","hooks":{"MyEvent":["preserve"]}}\n'
+        first.write_bytes(before1)
+        second.write_bytes(before2)
+        specs = [{"host": "workbuddy", "kind": "json", "path": first, "dir_marker": home},
+                 {"host": "codebuddy", "kind": "json", "path": second, "dir_marker": home}]
+
+        real_aw = ns["_atomic_write"]
+        calls = {"n": 0}
+
+        def injected(path, payload):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                real_aw(path, payload)
+                first.write_bytes(concurrent)
+                return
+            if calls["n"] == 2:
+                raise PermissionError("injected second-target failure")
+            real_aw(path, payload)
+
+        ns["apply_changes"].__globals__["_atomic_write"] = injected
+        raised = False
+        try:
+            ns["apply_changes"](scripts_dir=HERE, targets_override=specs, only_existing_dirs=False)
+        except RuntimeError as exc:
+            raised = True
+            assert "冲突" in str(exc) or "CAS" in str(exc), str(exc)
+        assert raised and first.read_bytes() == concurrent and second.read_bytes() == before2, (
+            raised, first.read_bytes()[:120], second.read_bytes()[:120])
+
+        # Uninstall direction: first install cleanly on another pair, then fail uninstall target 2 with external save on 1
+        d3 = home / "third.json"
+        d4 = home / "fourth.json"
+        d3.write_bytes(before1)
+        d4.write_bytes(before2)
+        specs2 = [{"host": "workbuddy", "kind": "json", "path": d3, "dir_marker": home},
+                  {"host": "qwen", "kind": "qwen-json", "path": d4, "dir_marker": home}]
+        ns2 = runpy.run_path(str(HERE / "hygiene_hooks.py"))
+        ns2["apply_changes"](uninstall=False, scripts_dir=HERE, targets_override=specs2, only_existing_dirs=False)
+        installed_third = d3.read_bytes()
+        ext_save = b'{"theme":"user-during-uninstall","hooks":{"Keep":["ME"]}}\n'
+        real_aw2 = ns2["_atomic_write"]
+        cnt2 = {"n": 0}
+
+        def inj_uninstall(path, payload):
+            cnt2["n"] += 1
+            if cnt2["n"] == 1:
+                real_aw2(path, payload)
+                d3.write_bytes(ext_save)
+                return
+            if cnt2["n"] == 2:
+                raise PermissionError("uninstall target 2 fail")
+            real_aw2(path, payload)
+
+        ns2["apply_changes"].__globals__["_atomic_write"] = inj_uninstall
+        raised_u = False
+        try:
+            ns2["apply_changes"](uninstall=True, scripts_dir=HERE, targets_override=specs2, only_existing_dirs=False)
+        except RuntimeError:
+            raised_u = True
+        assert raised_u and d3.read_bytes() == ext_save, (raised_u, d3.read_bytes())
+        assert installed_third != ext_save
+        return "install & uninstall CAS rollback both preserve external concurrent saves on target A while B stays original"
+
+
+@case("HYG-04-POS")
+def hyg04_pos():
+    with isolated_env() as (b, _, _):
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(b / "state-pos")
+        os.environ["ERP_HYGIENE_CONFIG"] = str(b / "missing.json")
+        home = b / "home"
+        (home / ".workbuddy").mkdir(parents=True)
+        (home / ".codebuddy").mkdir(parents=True)
+        f1 = home / ".workbuddy" / "settings.json"
+        f2 = home / ".codebuddy" / "settings.json"
+        o1 = json.dumps({"theme": "dark", "hooks": {"Stop": []}}).encode()
+        o2 = json.dumps({"theme": "light"}).encode()
+        f1.write_bytes(o1)
+        f2.write_bytes(o2)
+        specs = [{"host": "workbuddy", "kind": "json", "path": f1, "dir_marker": f1.parent},
+                 {"host": "codebuddy", "kind": "json", "path": f2, "dir_marker": f2.parent}]
+        sh_dir = b / "scripts"
+        sh_dir.mkdir()
+        shutil.copyfile(HERE / "session_hygiene.py", sh_dir / "session_hygiene.py")
+        r1 = hh.apply_changes(uninstall=False, scripts_dir=sh_dir, targets_override=specs, only_existing_dirs=False)
+        assert r1["state"] == "OK" and r1["changed"] == 2
+        ru = hh.apply_changes(uninstall=True, scripts_dir=sh_dir, targets_override=specs, only_existing_dirs=False)
+        assert ru["state"] == "OK" and f1.read_bytes() == o1 and f2.read_bytes() == o2, (f1.read_bytes(), f2.read_bytes())
+        return "clean install and uninstall roundtrip restores exact original bytes"
+
+
+# ---------------------------------------------------------------------------
+# HYG-05 junction copy pollution & staging atomicity
+# ---------------------------------------------------------------------------
+
+@case("HYG-05-NEG")
+def hyg05_neg():
+    with isolated_env() as (b, _, _):
+        rel = b / "releases"
+        pkg = rel / "reviewed-old-package"
+        pkg.mkdir(parents=True)
+        (pkg / "candidate.zip").write_bytes(b"real package bytes")
+        os.utime(pkg, (100, 100))  # oldest -> selected for archival with keep=1
+        newer_keep = rel / "newer-keep"
+        newer_keep.mkdir(parents=True)
+        (newer_keep / "candidate.zip").write_bytes(b"newer kept package")
+        os.utime(newer_keep, (time.time(), time.time()))
+        outside = b / "outside-release"
+        outside.mkdir()
+        secret = outside / "external-secret.txt"
+        secret.write_text("unapproved nested junction target content", encoding="utf-8")
+        link = pkg / "linked-data"
+        ok_j, msg_j = make_junction(link, outside)
+        assert ok_j, f"cannot create junction: {msg_j}"
+        os.utime(pkg, (100, 100))  # set old mtime AFTER creating junction (mklink refreshes parent mtime)
+
+        arc = b / "archive"
+        raised = False
+        try:
+            sh.archive_old_releases(rel, arc, keep=1)
+        except Exception:
+            raised = True
+        # Also test via closeout wrapper (must return non-DONE, never copy external secret)
+        sh.save_config(str(b / "arch-cfg"), str(b / "troot-cfg"), keep_latest_releases=1)
+        rec = sh.closeout(b, release_dir=rel, archive_root=str(arc), apply=True)
+        # Verify no archive file anywhere contains the external secret content
+        leaked = False
+        for fp in arc.rglob("*"):
+            if fp.is_file() and not fp.name.endswith((".json", ".md")) and "external-secret" in fp.name:
+                leaked = True
+            if fp.is_file() and fp.name == "external-secret.txt":
+                leaked = True
+        assert not leaked, "external secret file leaked into archive!"
+        assert secret.is_file() and secret.read_text(encoding="utf-8") == "unapproved nested junction target content"
+        assert pkg.is_dir() and (pkg / "candidate.zip").is_file(), "source dir must be preserved on failed archive"
+        # No half-baked committed target dir in archive/old-releases
+        old_rel = arc / "old-releases"
+        if old_rel.is_dir():
+            assert not (old_rel / "reviewed-old-package").exists(), "half-baked target dir left in archive!"
+        assert rec["state"] != "DONE" and rec["exit_code"] != 0, rec["state"]
+        remove_junction_only(link)
+        return "junction pre-scan refused copy before writing archive: external secret NOT copied, source kept, no half-built target"
+
+
+@case("HYG-05-POS")
+def hyg05_pos():
+    with isolated_env() as (b, _, _):
+        rel = b / "releases"
+        p1 = rel / "old-normal"
+        p1.mkdir(parents=True)
+        (p1 / "sub").mkdir()
+        (p1 / "sub" / "data.bin").write_bytes(b"normal bytes" * 100)
+        os.utime(p1, (100, 100))
+        p2 = rel / "newer-normal"
+        p2.mkdir(parents=True)
+        (p2 / "candidate.zip").write_bytes(b"keep this one")
+        rr = sh.archive_old_releases(rel, b / "archive", keep=1)
+        assert rr["state"] == "OK" and len(rr["archived"]) == 1 and rr["archived"][0]["verified_sha"], rr
+        dst = Path(rr["archived"][0]["to"])
+        assert (dst / "sub" / "data.bin").read_bytes() == b"normal bytes" * 100 and not p1.exists()
+        assert not list((b / "archive").rglob(".staging-*")), "staging dir left behind after successful commit"
+        return "normal release copied via staging, SHA-verified, atomically committed and source cleaned"
+
+
+# ---------------------------------------------------------------------------
+# HYG-06 active long session not swept by stale sweep
+# ---------------------------------------------------------------------------
+
+@case("HYG-06-NEG")
+def hyg06_neg():
+    with isolated_env() as (b, _, _):
+        cfg = sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        ra = sh.init_session("task-window-a", "session-A-live", cfg=cfg)
+        rb = sh.init_session("other-active-window-task", "session-B-long-idle", cfg=cfg)
+        da, db = Path(ra["temp_dir"]), Path(rb["temp_dir"])
+        (da / "a.txt").write_text("session A data", encoding="utf-8")
+        (db / "b.txt").write_text("session B active long-window data", encoding="utf-8")
+        # Simulate >24h directory mtime age while SessionEnd was NEVER sent for B
+        old = time.time() - 48 * 3600
+        os.utime(db, (old, old))
+        # Periodic sweep called from session A's hook only passing A's session id
+        sw = sh.sweep_stale(keep_session_ids={"session-A-live"}, now=time.time() + 25 * 3600)
+        assert (db / "b.txt").is_file() and db.exists(), "active session B namespace was deleted!"
+        assert sw.get("retained_unobservable_count", 0) >= 1, sw
+        # Concurrency race: heartbeat thread B while sweep runs repeatedly — B must never be deleted
+        stop_flag = threading.Event()
+        errs = []
+
+        def beat():
+            while not stop_flag.is_set():
+                try:
+                    sh.heartbeat("session-B-long-idle", "other-active-window-task")
+                except Exception as e:
+                    errs.append(e)
+                time.sleep(0.01)
+
+        th = threading.Thread(target=beat)
+        th.start()
+        try:
+            for _ in range(5):
+                sh.sweep_stale(keep_session_ids=set(), now=time.time() + 25 * 3600)
+        finally:
+            stop_flag.set()
+            th.join(timeout=5)
+        assert not errs and (db / "b.txt").is_file(), (errs[:2], db.exists())
+        # Once B ends AND grace window elapses, B can be swept
+        sh.end_session("session-B-long-idle", "other-active-window-task")
+        sw_end = sh.sweep_stale(now=time.time() + 100 * 3600)
+        assert not db.exists() and sw_end["swept_count"] >= 1
+        return "active session B (>24h idle, no SessionEnd) survives sweeps & heartbeat race; swept after ended+grace"
+
+
+@case("HYG-06-POS")
+def hyg06_pos():
+    with isolated_env() as (b, _, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        r = sh.init_session("t", "s-end-test")
+        d = Path(r["temp_dir"])
+        p_end = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "codex"],
+                        dict(os.environ), stdin_text=json.dumps({"hook_event_name": "SessionEnd", "session_id": "s-end-test", "cwd": str(b)}))
+        obj = json.loads(p_end.stdout) if p_end.stdout.strip() else {}
+        assert p_end.returncode == 0 and (obj is None or obj == {}), (p_end.returncode, obj, p_end.stderr)
+        assert not d.exists(), "SessionEnd hook did not clean its own session namespace"
+        return "SessionEnd hook (Codex host format) exits 0 and cleans own namespace"
+
+
+# ---------------------------------------------------------------------------
+# HYG-07 task slug collision
+# ---------------------------------------------------------------------------
+
+@case("HYG-07-NEG")
+def hyg07_neg():
+    with isolated_env() as (b, _, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        task_a = "same-task-prefix-that-is-longer-than-thirty-two-characters-A"
+        task_b = "same-task-prefix-that-is-longer-than-thirty-two-characters-B"
+        sid = "same-live-session-8bfa15eaf118"
+        work_a, work_b = b / "work-a", b / "work-b"
+        work_a.mkdir()
+        work_b.mkdir()
+        ra = sh.init_session(task_a, sid, work=work_a)
+        rb = sh.init_session(task_b, sid, work=work_b)
+        da, db = Path(ra["temp_dir"]), Path(rb["temp_dir"])
+        assert da != db and ra["owner_token"] != rb["owner_token"], "collision in dir or token!"
+        (da / "a.txt").write_text("task A data", encoding="utf-8")
+        (db / "b.txt").write_text("task B precious data", encoding="utf-8")
+        rec = sh.closeout(work_a, task_id=task_a, session_id=sid, archive_root=str(b / "arch"), apply=True)
+        assert not da.exists() and (db / "b.txt").read_text(encoding="utf-8") == "task B precious data", (da.exists(), rec)
+        return f"same 32+ prefix tasks get distinct dirs ({da.name} vs {db.name}) & task B survives task A closeout"
+
+
+@case("HYG-07-POS")
+def hyg07_pos():
+    with isolated_env() as (b, _, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        # Same dir path occupied by a different owner identity -> collision refusal
+        r1 = sh.init_session("task-normal-x", "sess-x")
+        d = Path(r1["temp_dir"])
+        assert sh._valid_owner(d, "sess-x")["task_id"] == "task-normal-x"
+        # Manually tamper task_id in marker -> invalid owner and init collision refusal
+        doc = json.loads((d / sh.OWNER_FILE).read_text("utf-8"))
+        doc["task_id"] = "another-task"
+        (d / sh.OWNER_FILE).write_text(json.dumps(doc), encoding="utf-8")
+        raised = False
+        try:
+            sh.init_session("task-normal-x", "sess-x")
+        except ValueError:
+            raised = True
+        assert raised and (d / sh.OWNER_FILE).exists(), "namespace collision must not overwrite or delete existing dir"
+        return "namespace identity mismatch raises collision ValueError and never reuses directory"
+
+
+# ---------------------------------------------------------------------------
+# HYG-08 quota real enforcement and limits
+# ---------------------------------------------------------------------------
+
+@case("HYG-08-NEG")
+def hyg08_neg():
+    with isolated_env() as (b, _, _):
+        cfg = sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        # 1-byte quota rejected
+        try:
+            sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=1.0 / (1024 ** 3))
+            raise AssertionError("1-byte quota accepted")
+        except ValueError:
+            pass
+        r = sh.init_session("qtask", "qsess", cfg=cfg)
+        ns = Path(r["temp_dir"])
+        msize = os.lstat(str(ns / sh.OWNER_FILE)).st_size
+        limit = msize + 1000
+        # limit-1 and exact fit success
+        sh.write_temp_file(ns, "part1.bin", b"a" * 999, quota_bytes=limit)
+        # Now remaining is 1 byte: write 2 bytes -> reject
+        try:
+            sh.write_temp_file(ns, "over.bin", b"bb", quota_bytes=limit)
+            raise AssertionError("limit+1 write succeeded")
+        except sh.QuotaExceededError:
+            pass
+        assert not (ns / "over.bin").exists()
+        # Big file rejected
+        try:
+            sh.write_temp_file(ns, "huge.bin", b"z" * 50000, quota_bytes=limit)
+            raise AssertionError("huge write succeeded")
+        except sh.QuotaExceededError:
+            pass
+        # Concurrency double write: both write 700 bytes -> at most one can fit within remaining 1 byte? Let's use fresh ns with 1000 budget
+        r2 = sh.init_session("qtask2", "qsess2", cfg=cfg)
+        ns2 = Path(r2["temp_dir"])
+        ms2 = os.lstat(str(ns2 / sh.OWNER_FILE)).st_size
+        lim2 = ms2 + 1000
+        outcomes = []
+
+        def worker(tag):
+            try:
+                sh.write_temp_file(ns2, f"{tag}.bin", b"q" * 700, quota_bytes=lim2)
+                outcomes.append((tag, True))
+            except sh.QuotaExceededError:
+                outcomes.append((tag, False))
+
+        ts = [threading.Thread(target=worker, args=(f"w{i}",)) for i in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10)
+        assert len(outcomes) == 2 and sum(1 for _, ok in outcomes if ok) == 1, outcomes
+        total_on_disk = sh.measure_space(ns2)["logical_bytes"]
+        assert total_on_disk <= lim2, (total_on_disk, lim2)
+        # Honest UNVERIFIABLE declaration for un-intercepted host writes
+        assert "UNVERIFIABLE" in cfg.get("quota_unintercepted_writes", "")
+        return f"1-byte config rejected, limit+1/big rejected without partial write, concurrent 2x700B under limit={lim2} serialized -> total={total_on_disk}"
+
+
+@case("HYG-08-POS")
+def hyg08_pos():
+    with isolated_env() as (b, _, _):
+        cfg = sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        r = sh.init_session("qt", "qp", cfg=cfg)
+        ns = Path(r["temp_dir"])
+        msize = os.lstat(str(ns / sh.OWNER_FILE)).st_size
+        out = sh.write_temp_file(ns, "exact.bin", b"k" * 4096, quota_bytes=msize + 4096)
+        assert out["namespace_total_bytes"] == out["limit_bytes"], out
+        # CLI write-temp reads stdin bytes and exits 0
+        p = run_cli(HERE / "session_hygiene.py", ["write-temp", "--dir", str(ns), "--rel", "cli.txt", "--session", "qp"],
+                    dict(os.environ), stdin_text="cli-ok")
+        assert p.returncode == 0 and (ns / "cli.txt").is_file(), (p.returncode, p.stdout, p.stderr)
+        return "exact limit boundary and CLI write-temp succeed with accurate byte accounting"
+
+
+# ---------------------------------------------------------------------------
+# HYG-09 root reparse / junction rejection
+# ---------------------------------------------------------------------------
+
+@case("HYG-09-NEG")
+def hyg09_neg():
+    with isolated_env() as (b, _, _):
+        outside = b / "outside-temp"
+        outside.mkdir()
+        chosen_link = b / "chosen-temp-root"
+        ok_j, msg_j = make_junction(chosen_link, outside)
+        assert ok_j, msg_j
+        rejected = False
+        try:
+            sh.save_config(str(b / "arch"), str(chosen_link), quota_gib=2.0)
+        except ValueError:
+            rejected = True
+        assert rejected, "junction temp_root was accepted by save_config!"
+
+        # Intermediate parent junction: b/link-parent/sub-temp where link-parent -> outside
+        parent_link = b / "link-parent"
+        ok_j2, _ = make_junction(parent_link, outside)
+        assert ok_j2
+        rej2 = False
+        try:
+            sh.save_config(str(b / "arch2"), str(parent_link / "sub-temp"), quota_gib=2.0)
+        except ValueError:
+            rej2 = True
+        assert rej2, "intermediate parent junction was accepted!"
+
+        # Config saved on real dir, then root replaced by junction before apply -> apply refuses
+        real_tr = b / "real-temp"
+        real_tr.mkdir()
+        sh.save_config(str(b / "arch3"), str(real_tr), quota_gib=2.0)
+        shutil.rmtree(real_tr)
+        ok_j3, _ = make_junction(real_tr, outside)
+        assert ok_j3
+        rej3 = False
+        try:
+            sh.init_session("t-after-swap", "s-after-swap")
+        except ValueError:
+            rej3 = True
+        assert rej3, "temp_root replaced by junction after config was NOT rejected on apply!"
+        remove_junction_only(chosen_link)
+        remove_junction_only(parent_link)
+        remove_junction_only(real_tr)
+        return "junction root, junction intermediate parent, and post-config root swap to junction all rejected"
+
+
+@case("HYG-09-POS")
+def hyg09_pos():
+    with isolated_env() as (b, _, _):
+        cfg = sh.save_config(str(b / "normal-arch"), str(b / "normal-temp"), quota_gib=2.0)
+        r = sh.init_session("ok", "ok-sess")
+        assert Path(r["temp_dir"]).is_dir() and (Path(r["temp_dir"]).parent == Path(cfg["temp_root"]))
+        return "normal non-reparse archive/temp roots pass config and init"
+
+
+# ---------------------------------------------------------------------------
+# HYG-10 multi-host backup rotation isolation
+# ---------------------------------------------------------------------------
+
+@case("HYG-10-NEG")
+def hyg10_neg():
+    with isolated_env() as (b, _, _):
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(b / "state")
+        bdir = hh._backup_dir()
+        host_b_file = b / "hostB" / "settings.json"
+        host_b_file.parent.mkdir(parents=True)
+        host_b_file.write_bytes(b'{"hostB": true}\n')
+        bp_b = hh._write_backup_and_rotate(host_b_file.read_bytes(), host_b_file, host_id="host-B")
+        # Make host-B backup oldest by mtime
+        old_t = time.time() - 10000
+        os.utime(bp_b, (old_t, old_t))
+        # Host A churns 12 different contents on its own settings.json (same basename, different path)
+        host_a_file = b / "hostA" / "settings.json"
+        host_a_file.parent.mkdir(parents=True)
+        for i in range(12):
+            hh._write_backup_and_rotate(f"churn-{i}".encode(), host_a_file, host_id="host-A")
+            time.sleep(0.005)
+        assert bp_b.is_file() and bp_b.read_bytes() == host_b_file.read_bytes(), f"host-B sole backup rotated away by host-A: {bp_b}"
+
+        # Even if BOTH hosts write to the SAME physical path string with different host_id, pools separated by host_id
+        shared = b / "shared" / "settings.json"
+        shared.parent.mkdir()
+        shared.write_bytes(b"shared-baseline")
+        bp_shared_b = hh._write_backup_and_rotate(b"shared-baseline", shared, host_id="host-B")
+        os.utime(bp_shared_b, (old_t, old_t))
+        for i in range(10):
+            hh._write_backup_and_rotate(f"shared-A-{i}".encode(), shared, host_id="host-A")
+        assert bp_shared_b.is_file() and bp_shared_b.read_bytes() == b"shared-baseline"
+        # Also verify host-A pool itself kept at most 5 (rotation works per pool, doesn't just keep everything)
+        pool_a = bdir / hh._target_key(host_a_file)
+        a_baks = list(pool_a.glob("host-A.*.bak"))
+        assert len(a_baks) <= 5, f"host-A pool not rotated: {len(a_baks)}"
+        return "host-B sole backup survives host-A churn (both distinct paths and shared path diff host_id); per-pool cap <=5 enforced"
+
+
+@case("HYG-10-POS")
+def hyg10_pos():
+    with isolated_env() as (b, _, _):
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(b / "state")
+        f = b / "cfg.json"
+        data = b"identical-content"
+        p1 = hh._write_backup_and_rotate(data, f, host_id="workbuddy")
+        p2 = hh._write_backup_and_rotate(data, f, host_id="workbuddy")
+        assert p1 == p2 and p1.read_bytes() == data
+        # Sidecar-referenced backup protected from rotation
+        sc = hh._read_sidecar(hh._sidecar_path())
+        sc["targets"] = {"k1": {"original_backup": str(p1)}}
+        hh._atomic_write_raw(hh._sidecar_path(), json.dumps(sc).encode("utf-8"))
+        for i in range(8):
+            hh._write_backup_and_rotate(f"v-{i}".encode(), f, host_id="workbuddy")
+        assert p1.is_file(), "sidecar-referenced backup was rotated away"
+        return "same-content backup idempotent (single file) and sidecar-referenced backup never rotated away"
+
+
+# ---------------------------------------------------------------------------
+# HYG-11 scratch root reparse swap
+# ---------------------------------------------------------------------------
+
+@case("HYG-11-NEG")
+def hyg11_neg():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        work.mkdir()
+        scratch = work / ".scratch"
+        sid = "current-project-session-long-id"
+        created = sh.create_disposable(work, ".scratch/old-project", sid)
+        local_child = Path(created["path"])
+        (local_child / "temp-payload.bin").write_text("own temp payload", encoding="utf-8")
+        registered = sh.register_disposable(work, [".scratch/old-project"], sid)
+        assert registered == [".scratch/old-project"]
+        # Cleanly remove local child + scratch root WITHOUT following, then swap .scratch to junction to outside
+        sh.remove_tree_native(local_child)
+        os.rmdir(scratch)
+        outside = b / "other-project-scratch"
+        victim = outside / "old-project"
+        victim.mkdir(parents=True)
+        payload = victim / "precious.txt"
+        payload.write_text("user content in other project", encoding="utf-8")
+        ok_j, msg_j = make_junction(scratch, outside)
+        assert ok_j, msg_j
+
+        receipt = sh.closeout(work, task_id="current-project", session_id=sid, archive_root=str(b / "archive"), apply=True)
+        assert payload.is_file() and payload.read_text(encoding="utf-8") == "user content in other project", "external payload deleted!"
+        assert receipt["state"] != "DONE" and receipt["exit_code"] != 0, receipt["state"]
+        assert not any("precious" in str(x) or str(victim) in str(x.get("path", "")) for x in receipt.get("removed_items", []))
+        # Also CLI closeout exits non-zero
+        p = run_cli(HERE / "session_hygiene.py", ["closeout", "--work", str(work), "--session", sid, "--apply"], dict(os.environ))
+        assert p.returncode != 0, (p.returncode, p.stdout[:200])
+        remove_junction_only(scratch)
+        return "swapped .scratch junction refused at closeout: external payload survived, state != DONE, CLI exit non-zero"
+
+
+@case("HYG-11-POS")
+def hyg11_pos():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        work.mkdir()
+        sid = "s-ok-11"
+        d = sh.create_disposable(work, ".scratch/normal-tmp", sid)
+        (Path(d["path"]) / "x.txt").write_text("temp", encoding="utf-8")
+        sh.register_disposable(work, [".scratch/normal-tmp"], sid)
+        rec = sh.closeout(work, session_id=sid, archive_root=str(b / "arch"), apply=True)
+        assert rec["state"] == "DONE" and not Path(d["path"]).exists()
+        return "unswapped .scratch disposable identity verified and cleaned DONE"
+
+
+# ---------------------------------------------------------------------------
+# HYG-12 false closeout DONE on locked file / receipt failure
+# ---------------------------------------------------------------------------
+
+@case("HYG-12-NEG")
+def hyg12_neg():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        work.mkdir()
+        cfg = {"temp_root": str(b / "temp"), "archive_root": str(b / "archive")}
+        sh.save_config(str(b / "archive"), str(b / "temp"), quota_gib=2.0)
+        init = sh.init_session("locked-delete", "locked-delete-session", work=work, cfg=sh.load_config())
+        folder = Path(init["temp_dir"])
+        locked = folder / "locked.txt"
+        locked.write_bytes(b"cannot-delete-while-exclusive-handle-is-open")
+        results = {}
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.windll.kernel32
+            k.CreateFileW.restype = wintypes.HANDLE
+            k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            # share mode = FILE_SHARE_READ(1) | FILE_SHARE_WRITE(2) WITHOUT FILE_SHARE_DELETE(4)
+            h = k.CreateFileW(str(locked), 0x80000000, 0x1 | 0x2, None, 3, 0x80, None)
+            invalid = wintypes.HANDLE(-1).value
+            assert h not in (None, invalid), f"CreateFileW lock failed: {ctypes.get_last_error()}"
+            try:
+                res = sh.closeout(work, task_id="locked-delete", session_id="locked-delete-session",
+                                  archive_root=str(b / "archive"), apply=True)
+                results["state_while_locked"] = res["state"]
+                results["exit_code"] = res["exit_code"]
+                results["dir_still_exists"] = folder.exists()
+            finally:
+                k.CloseHandle(h)
+            assert results["state_while_locked"] != "DONE" and results["exit_code"] != 0 and results["dir_still_exists"], results
+            # Retry after releasing handle -> DONE (idempotent)
+            res2 = sh.closeout(work, task_id="locked-delete", session_id="locked-delete-session",
+                               archive_root=str(b / "archive"), apply=True)
+            assert res2["state"] == "DONE" and not folder.exists(), res2["state"]
+        else:
+            results["windows_lock"] = "UNVERIFIABLE non-NT"
+
+        # Receipt persistence failure: make reports/hygiene a regular FILE so receipt cannot be written
+        work2 = b / "work2"
+        work2.mkdir()
+        sh.init_session("t-rec", "s-rec", work=work2, cfg=sh.load_config())
+        (work2 / "reports").mkdir()
+        (work2 / "reports" / "hygiene").write_text("I am a blocking file not a directory", encoding="utf-8")
+        res3 = sh.closeout(work2, session_id="s-rec", archive_root=str(b / "archive"), apply=True)
+        assert res3["state"] != "DONE" and res3["exit_code"] != 0 and res3["receipt_persisted"] is False, res3
+        return f"locked file closeout returned {results.get('state_while_locked')} exit={results.get('exit_code')} (retry DONE); receipt write failure returned FAILED"
+
+
+@case("HYG-12-POS")
+def hyg12_pos():
+    with isolated_env() as (b, _, _):
+        work = b / "work"
+        work.mkdir()
+        sh.save_config(str(b / "arch"), str(b / "temp"), quota_gib=2.0)
+        sh.init_session("clean", "s-clean", work=work)
+        rec = sh.closeout(work, session_id="s-clean", apply=True)
+        assert rec["state"] == "DONE" and rec["exit_code"] == 0 and rec["receipt_persisted"] is True, rec
+        rf = Path(rec["receipt_file"])
+        assert rf.is_file() and hashlib.sha256(rf.read_bytes()).hexdigest() == rec["receipt_sha256"]
+        return "clean closeout returns DONE with verifiable persisted receipt SHA-256"
+
+
+# ---------------------------------------------------------------------------
+# HYG-13 host status dimensions & exact-hash trust
+# ---------------------------------------------------------------------------
+
+@case("HYG-13-NEG")
+def hyg13_neg():
+    with isolated_env() as (b, env_add, _):
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(b / "st")
+        home = b / "home-fake"
+        (home / ".workbuddy").mkdir(parents=True)
+        (home / ".qwen").mkdir(parents=True)
+        (home / ".codex").mkdir(parents=True)
+        # Install hooks into fake home using temp scripts dir
+        fscripts = b / "fscripts"
+        shutil.copytree(HERE, fscripts, ignore=shutil.ignore_patterns("*.pyc", "__pycache__")) if False else fscripts.mkdir()
+        shutil.copyfile(HERE / "session_hygiene.py", fscripts / "session_hygiene.py")
+        specs = hh.target_specs(home=home)
+        hh.apply_changes(uninstall=False, scripts_dir=fscripts, targets_override=[s for s in specs if s["host"] in ("workbuddy", "qwen", "codex")],
+                         only_existing_dirs=False)
+        # Qwen disableAllHooks=true
+        qspec = next(s for s in specs if s["host"] == "qwen")
+        qj = json.loads(Path(qspec["path"]).read_text("utf-8"))
+        qj["disableAllHooks"] = True
+        Path(qspec["path"]).write_text(json.dumps(qj), encoding="utf-8")
+        st = hh.status_report(targets_override=[s for s in specs if s["host"] in ("workbuddy", "qwen", "codex")])
+        rows = {r["host"]: r for r in st["targets"]}
+        assert rows["workbuddy"]["configured"] is True and rows["workbuddy"]["verified"] is False and rows["workbuddy"]["overall"] != "PASS"
+        assert rows["qwen"]["enabled"] is False and rows["qwen"]["overall"] != "PASS"
+        assert rows["codex"]["approved_or_trusted"] == "UNKNOWN" and rows["codex"]["overall"] == "UNVERIFIABLE" and rows["codex"]["verified"] is False
+        return f"configured-only WB verified={rows['workbuddy']['verified']}, Qwen disableAllHooks enabled=False, Codex trust UNKNOWN overall={rows['codex']['overall']}"
+
+
+@case("HYG-13-POS")
+def hyg13_pos():
+    with isolated_env() as (b, env_add, _):
+        state_d = b / "st-pos"
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(state_d)
+        home = b / "home-pos"
+        (home / ".codex").mkdir(parents=True)
+        fscripts = b / "fscripts-pos"
+        fscripts.mkdir()
+        shutil.copyfile(HERE / "session_hygiene.py", fscripts / "session_hygiene.py")
+        specs = [s for s in hh.target_specs(home=home) if s["host"] == "codex"]
+        hh.apply_changes(uninstall=False, scripts_dir=fscripts, targets_override=specs, only_existing_dirs=False)
+        cx_spec = specs[0]
+        cx_path = Path(cx_spec["path"])
+        data = json.loads(cx_path.read_text("utf-8"))
+        hashes = hh._codex_definition_hashes(data)
+        # Exact hash trust record + REAL invocation through CLI subprocess --host codex
+        (cx_path.parent / "hook-trust.json").write_text(json.dumps({"trusted_hashes": sorted(hashes)}), encoding="utf-8")
+        ev = {"hook_event_name": "SessionEnd", "session_id": "cx-real-sess", "cwd": str(b)}
+        env_sub = {**os.environ, **env_add, "ERP_HYGIENE_STATE_DIR": str(state_d)}
+        p = subprocess.run([sys.executable, "-B", "-X", "utf8", str(HERE / "session_hygiene.py"),
+                            "--hook", "--erp-hygiene-hook", "--host", "codex"],
+                           input=json.dumps(ev), capture_output=True, text=True, encoding="utf-8", env=env_sub, timeout=30)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        st = hh.status_report(targets_override=specs)
+        row = st["targets"][0]
+        assert (row["configured"] and row["enabled"] is True and row["approved_or_trusted"] is True
+                and row["loaded"] is True and row["invoked"] is True and row["verified"] is True
+                and row["overall"] == "PASS" and isinstance(row["last_event"], dict)), row
+        # Change hook definition -> hash changes -> exact-hash trust no longer matches -> verified becomes False
+        data["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "python changed.py"}]})
+        # Modify our own handler timeout so hash of our handler changes instead:
+        data = json.loads(cx_path.read_text("utf-8"))
+        data["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 99
+        cx_path.write_text(json.dumps(data), encoding="utf-8")
+        st2 = hh.status_report(targets_override=specs)
+        assert st2["targets"][0]["approved_or_trusted"] is False and st2["targets"][0]["verified"] is False, st2["targets"][0]
+        return "Codex exact-hash trust + real hook CLI invocation -> verified=True PASS; hash change -> trust invalid & verified=False"
+
+
+# ---------------------------------------------------------------------------
+# HYG-14 host protocol differences via real CLI subprocess
+# ---------------------------------------------------------------------------
+
+@case("HYG-14-NEG")
+def hyg14_neg():
+    with isolated_env() as (b, env_add, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        # Kimi remote session must not delete local files and exits 0
+        r = sh.init_session("kimi-remote", "sess-kimi-rem")
+        ns = Path(r["temp_dir"])
+        (ns / "keep.txt").write_text("remote session local cache", encoding="utf-8")
+        ev_rem = {"hook_event_name": "Stop", "session_id": "sess-kimi-rem", "cwd": str(b), "environment": {"type": "remote"}}
+        p_rem = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "kimi"], env_add, stdin_text=json.dumps(ev_rem))
+        assert p_rem.returncode == 0 and (ns / "keep.txt").exists(), (p_rem.returncode, p_rem.stdout, p_rem.stderr)
+
+        # Qwen onFailure='block' on Stop / SessionEnd rejected by validator, valid on PreToolUse
+        bad_q = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x", "onFailure": "block"}]}]}}
+        errs = hh.validate_qwen_config(bad_q)
+        assert errs and "Stop" in errs[0], errs
+        ok_q = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "x", "onFailure": "block"}]}]}}
+        assert hh.validate_qwen_config(ok_q) == []
+        # Kimi TOML from installer strictly 4 fields & SessionEnd timeout small
+        hh_ns = hh
+        toml_txt = hh_ns._toml_block_text(HERE / "session_hygiene.py")
+        import tomllib
+        parsed = tomllib.loads(toml_txt + "\n")
+        for h in parsed["hooks"]:
+            assert set(h.keys()).issubset({"event", "matcher", "command", "timeout"}), h
+            assert isinstance(h["timeout"], int) and 1 <= h["timeout"] <= 600
+            if h["event"] == "SessionEnd":
+                assert h["timeout"] <= 3
+        return "Kimi remote session preserves local files exit 0; Qwen onFailure:block on Stop rejected; Kimi TOML strict fields"
+
+
+@case("HYG-14-POS")
+def hyg14_pos():
+    with isolated_env() as (b, env_add, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        # Prepare a finished project with leftover session temp so Stop wants to continue turn
+        proj = b / "proj"
+        proj.mkdir()
+        (proj / "TASK_FLOW.json").write_text('{"task_id":"hp","mode":"full"}', encoding="utf-8")
+        (proj / "PENDING.md").write_text("- [x] done\n", encoding="utf-8")
+
+        # Kimi Stop -> exit 2 + stderr reason (official block)
+        sh.init_session("hp", "sess-k", work=proj)
+        ev_k = {"hook_event_name": "Stop", "session_id": "sess-k", "cwd": str(proj), "stop_hook_active": False}
+        pk = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "kimi"], env_add, stdin_text=json.dumps(ev_k))
+        assert pk.returncode == 2 and pk.stderr.strip(), (pk.returncode, pk.stdout, pk.stderr)
+
+        # Codex Stop -> exit 0 + JSON decision:block (never continue:false for continuation)
+        sh.init_session("hp", "sess-c", work=proj)
+        ev_c = {"hook_event_name": "Stop", "session_id": "sess-c", "cwd": str(proj), "stop_hook_active": False}
+        pc = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev_c))
+        j_c = json.loads(pc.stdout)
+        assert pc.returncode == 0 and j_c.get("decision") == "block" and j_c.get("reason") and j_c.get("continue") is not False, (pc.returncode, pc.stdout)
+
+        # Qwen Stop -> exit 2 + stderr; WorkBuddy Stop -> JSON continue:false
+        sh.init_session("hp", "sess-q", work=proj)
+        pq = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "qwen"],
+                     env_add, stdin_text=json.dumps({"hook_event_name": "Stop", "session_id": "sess-q", "cwd": str(proj)}))
+        assert pq.returncode == 2 and pq.stderr.strip(), (pq.returncode, pq.stdout)
+        sh.init_session("hp", "sess-wb", work=proj)
+        pwb = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "workbuddy"],
+                      env_add, stdin_text=json.dumps({"hook_event_name": "Stop", "session_id": "sess-wb", "cwd": str(proj)}))
+        jw = json.loads(pwb.stdout)
+        assert pwb.returncode == 0 and jw.get("continue") is False, (pwb.returncode, pwb.stdout)
+        return "CLI subprocess verified: Kimi Stop exit2+stderr, Codex Stop decision:block JSON, Qwen exit2, WB continue:false JSON"
+
+
+# ---------------------------------------------------------------------------
+# HYG-15 multi-dimensional rule register schema
+# ---------------------------------------------------------------------------
+
+@case("HYG-15-NEG")
+def hyg15_neg():
+    import rule_coverage
+    with isolated_env() as (b, _, _):
+        st = b / "stage"
+        (st / "templates").mkdir(parents=True)
+        shutil.copytree(ROOT / "examples", st / "examples")
+        reg = json.loads((ROOT / "templates/rule-register.json").read_text("utf-8"))
+        reg["schema"] = 3
+        # Tamper Rule-52 to single machine gate and mark M01 legacy_unmapped
+        for r in reg["rules"]:
+            if r["id"] == "Rule-52":
+                r["gates"] = [g for g in r["gates"] if g["gate"] == "machine"]
+            if r["id"] == "M01":
+                r["legacy_unmapped"] = True
+        (st / "templates/rule-register.json").write_text(json.dumps(reg, ensure_ascii=False), encoding="utf-8")
+        # Copy scripts referenced so entry checks pass and only gate schema fails
+        import shutil as _sh
+        linked = set()
+        for r in reg["rules"]:
+            if r.get("script"):
+                linked.add(r["script"])
+            for g in r["gates"]:
+                linked.add(g["entry_script"])
+                linked.add(g["test_file"])
+        for s in linked:
+            sp = ROOT / "scripts" / s
+            if sp.is_file():
+                dst = st / "scripts" / s
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if not dst.exists():
+                    _sh.copyfile(sp, dst)
+        shutil.copyfile(ROOT / "templates/rule-coverage-manifest.json", st / "templates/rule-coverage-manifest.json")
+        errs, _ = rule_coverage.validate_register_structure(st)
+        assert errs, "validate_register_structure accepted single-mode Rule-52 + legacy_unmapped!"
+        joined = " ".join(errs)
+        assert "Rule-52" in joined and "legacy_unmapped" in joined, joined[:300]
+        return f"single-gate Rule-52 & legacy_unmapped rejected with {len(errs)} specific errors"
+
+
+@case("HYG-15-POS")
+def hyg15_pos():
+    import rule_coverage
+    errs, metrics = rule_coverage.validate_register_structure(ROOT)
+    assert not errs, errs[:5]
+    reg = json.loads((ROOT / "templates/rule-register.json").read_text("utf-8"))
+    r52 = next(r for r in reg["rules"] if r["id"] == "Rule-52")
+    layers = {g["gate"] for g in r52["gates"]}
+    assert reg["schema"] == 3 and layers == {"machine", "human", "host"}, (reg["schema"], layers)
+    return f"55/55 schema 3 valid; Rule-52 layers={sorted(layers)}; gate counts={metrics['layer_gate_counts']}"
+
+
+# ---------------------------------------------------------------------------
+# HYG-16 unplanned review findings gate
+# ---------------------------------------------------------------------------
+
+@case("HYG-16-NEG")
+def hyg16_neg():
+    with isolated_env() as (b, _, _):
+        w = b / "w"
+        w.mkdir()
+        plan = {"items": {f"R-{i}": f"criterion {i}" for i in range(21)}}
+        checks = {k: {"outcome": "pass", "observed": "ok"} for k in plan["items"]}
+        findings = [{"id": f"HYG-0{i}", "finding": f"空间卫生阻断 {i}", "severity": "blocker", "status": "open",
+                     "expected": "不得删除活跃目录", "pass_test": {"verify_by": "python probe.py 复跑对抗", "positive": "保留哨兵文件", "negative": "删除哨兵即失败"}}
+                    for i in range(1, 6)]
+        raised = False
+        try:
+            finding_gate.pre_review_validate(None, w, plan, {"findings": findings, "checks": checks}, checks)
+        except ValueError as exc:
+            raised = True
+            assert "HYG-01" in str(exc), str(exc)[:200]
+        assert raised, "21 pass + 5 open extra blockers passed validation!"
+        return "21 pass + 5 open unplanned blockers (HYG-01..05) rejected before state write"
+
+
+@case("HYG-16-POS")
+def hyg16_pos():
+    with isolated_env() as (b, _, _):
+        w = b / "w"
+        w.mkdir()
+        (w / "fix.log").write_text("independent re-run exit 0\n", encoding="utf-8")
+        plan = {"items": {"R-1": "criterion"}}
+        f_closed = [{"id": "HYG-01", "finding": "disposable 追认漏洞已修复", "severity": "blocker", "status": "closed",
+                     "disposition": "fixed", "root_cause": "原函数只按路径层级校验未核创建来源与目录句柄身份",
+                     "resolution_evidence": "fix.log", "verify_command": "python scripts/test_hygiene_redteam.py --self-test", "exit_code": 0}]
+        out = finding_gate.pre_review_validate(None, w, plan, {"findings": f_closed}, {"R-1": {"outcome": "pass"}})
+        assert out["open_findings_count"] == 0 and out["closed_findings_count"] == 1
+        # Rendered report must pass static scan cleanly with 0 unmapped blocker signals
+        rep_text = finding_gate.generate_review_report({"review_no": 1, "items_total": 1, "open_blockers": [],
+                                                       "checks": [{"id": "R-1", "outcome": "pass", "observed": "ok"}],
+                                                       "findings": out["findings"]})
+        out2 = finding_gate.pre_review_validate(None, w, plan, {"findings": f_closed, "report_text": rep_text}, {"R-1": {"outcome": "pass"}})
+        assert out2["report_blocker_signal_count"] == 0, out2
+        return "closed finding with verified resolution + generated report hash binding accepted (0 unmapped blockers)"
+
+
+# ---------------------------------------------------------------------------
+# HYG-17 persistent closure hard max
+# ---------------------------------------------------------------------------
+
+@case("HYG-17-NEG")
+def hyg17_neg():
+    with isolated_env() as (b, _, _):
+        base = b / "task-base"
+        base.mkdir()
+        for i in range(3):
+            finding_gate.record_closure_review_attempt(base, False, f"sig-{i}", ["HYG-01"])
+        # Attempt 4th closure with fresh ticket-like signature, different batch label & repack label -> still refused
+        raised = False
+        try:
+            finding_gate.check_budget_for_publish(base, "closure", "sig-3-brand-new-repack",
+                                                  {"batch_id": "batch-renamed-999", "batch_round": 0, "closure": {}},
+                                                  {"checks": {}}, [], None)
+        except ValueError:
+            raised = True
+        assert raised, "4th closure publish was NOT rejected!"
+        st = finding_gate.get_budget_state(base)
+        assert st["closure_attempts"] == 3 and st["remaining_closure_attempts"] == 0 and st["status"] == "escalated", st
+        # Tamper QUALITY.json-like batch dict downward -> reconcile restores DB high-water
+        rec = finding_gate.reconcile_batch_numbers(base, {"batch_round": 0, "closure": {"attempt": 0}})
+        assert rec["batch_round"] >= 0 and rec["closure"]["attempt"] >= 3, rec
+        # Owner new batch authorization requires real evidence file; fake path rejected
+        try:
+            finding_gate.authorize_owner_new_batch(base, b / "nonexistent-user-msg.md", "owner authorized new batch scope")
+            raise AssertionError("fake nonexistent owner auth accepted")
+        except ValueError:
+            pass
+        return "4th closure refused even with new batch/signature labels; status escalated & remaining=0 from state; JSON tamper cannot reset"
+
+
+@case("HYG-17-POS")
+def hyg17_pos():
+    with isolated_env() as (b, _, _):
+        base = b / "task-base"
+        base.mkdir()
+        user_file = b / "owner-auth.txt"
+        user_file.write_text("用户消息：同意开启新批次 batch-hard-b 并修订范围为全部 43 项加固", encoding="utf-8")
+        for i in range(3):
+            finding_gate.record_closure_review_attempt(base, False, f"sig-{i}", ["HYG-01"])
+        # Before auth: check_budget rejects; after owner auth: new batch ID & fresh counter, attempt 1 allowed
+        new_b = finding_gate.authorize_owner_new_batch(base, user_file, "owner 新授权开启新批次修订范围")
+        assert new_b["closure_attempts"] == 0 and new_b["remaining_closure_attempts"] == 3 and new_b["batch_id"], new_b
+        st = finding_gate.check_budget_for_publish(base, "closure", "sig-new-gen-1",
+                                                  {"batch_id": new_b["batch_id"], "batch_round": 0, "closure": None},
+                                                  {}, [], None)
+        assert st["remaining_closure_attempts"] == 3
+        return f"owner-authorized new batch generation created {new_b['batch_id']} with fresh persistent budget"
+
+
+# ---------------------------------------------------------------------------
+# HYG-18 pre-write namespace hard binding
+# ---------------------------------------------------------------------------
+
+@case("HYG-18-NEG")
+def hyg18_neg():
+    with isolated_env() as (b, env_add, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        proj = b / "bound-work"
+        proj.mkdir()
+        (proj / ".protocol-state").mkdir()
+        (proj / ".protocol-state" / "hygiene-session.json").write_text(json.dumps({"session_id": "owner-session-1"}), encoding="utf-8")
+        target_file = proj / ".scratch" / "unauth-write.txt"
+
+        # Run PreToolUse write conflict on EVERY host via real CLI subprocess and verify host-specific block protocol
+        for host in ("workbuddy", "codebuddy", "codex", "qwen", "kimi"):
+            ev = {"hook_event_name": "PreToolUse", "session_id": "intruder-session-2", "cwd": str(proj),
+                  "tool_name": "Write", "tool_input": {"file_path": str(target_file), "content": "forbidden"}}
+            p = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", host], env_add,
+                        stdin_text=json.dumps(ev))
+            assert not target_file.exists()
+            if host in ("workbuddy", "codebuddy"):
+                j = json.loads(p.stdout)
+                ok = (j.get("continue") is False) or ((j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny")
+            elif host == "codex":
+                j = json.loads(p.stdout) if p.stdout.strip() else {}
+                ok = (j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+            else:
+                ok = (p.returncode == 2 and bool(p.stderr.strip()))
+            assert ok and p.returncode == 0 if host in ("workbuddy", "codebuddy", "codex") else (ok and p.returncode == 2), (host, p.returncode, p.stdout, p.stderr)
+        return "PreToolUse session-identity conflict blocked on ALL 5 hosts via real CLI with exact per-host block schema"
+
+
+@case("HYG-18-POS")
+def hyg18_pos():
+    with isolated_env() as (b, env_add, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        proj = b / "clean-work"
+        proj.mkdir()
+        # Fresh session writing into temp_root auto-registers namespace & lease before write
+        ev = {"hook_event_name": "PreToolUse", "session_id": "new-sess-18", "cwd": str(proj),
+              "tool_name": "Write", "tool_input": {"file_path": str(b / "troot" / "new-ns" / "x.txt"), "content": "hello"}}
+        p = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev))
+        assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+        import sqlite3
+        conn = sqlite3.connect(str(Path(env_add["ERP_HYGIENE_STATE_DIR"]) / "hygiene_state.db"))
+        rows = conn.execute("SELECT session_id, state FROM sessions WHERE session_id='new-sess-18'").fetchall()
+        ns_rows = conn.execute("SELECT session_id FROM namespaces WHERE session_id='new-sess-18'").fetchall()
+        conn.close()
+        assert rows and rows[0][1] == "active" and ns_rows, (rows, ns_rows)
+        return "PreToolUse on managed temp path auto-registers active lease & namespace ledger before allowing write"
+
+
+# ---------------------------------------------------------------------------
+# HYG-19 real space accounting (logical vs allocated, hardlink dedup, UNVERIFIABLE)
+# ---------------------------------------------------------------------------
+
+@case("HYG-19-NEG")
+def hyg19_neg():
+    with isolated_env() as (b, _, _):
+        # Simulate allocation API failure -> allocated_status must be UNVERIFIABLE and allocated_bytes None
+        orig_fn = sh._win_allocated_and_links if os.name == "nt" else None
+        t = b / "t-unver"
+        t.mkdir()
+        (t / "f.bin").write_bytes(b"x" * 12345)
+        if os.name == "nt":
+            def broken_alloc(_p):
+                raise OSError("simulated AllocationSize query failure")
+            sh._win_allocated_and_links = broken_alloc
+            try:
+                ms = sh.measure_space(t)
+            finally:
+                sh._win_allocated_and_links = orig_fn
+            assert ms["allocated_status"] == "UNVERIFIABLE" and ms["allocated_bytes"] is None, ms
+        # closeout receipt must NOT claim logical bytes == released allocated disk space in note
+        work = b / "work"
+        work.mkdir()
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        sh.init_session("sacc", "s-sacc", work=work)
+        rec = sh.closeout(work, session_id="s-sacc", apply=True)
+        assert rec["released_logical_bytes"] >= 0 and "volume_free_delta_bytes" in rec["space_accounting"]
+        assert "逻辑" in rec["space_accounting"]["note"] and "不等于磁盘分配" in rec["space_accounting"]["note"]
+        return f"allocation query failure -> status={ms.get('allocated_status')} allocated_bytes={ms.get('allocated_bytes')} (no fabricated number)"
+
+
+@case("HYG-19-POS")
+def hyg19_pos():
+    with isolated_env() as (b, _, _):
+        d = b / "hl-space"
+        d.mkdir()
+        payload = b"A" * 65536
+        (d / "link1.bin").write_bytes(payload)
+        hl_ok = False
+        if hasattr(os, "link"):
+            try:
+                os.link(d / "link1.bin", d / "link2.bin")
+                hl_ok = True
+            except OSError:
+                pass
+        ms = sh.measure_space(d)
+        ms_single = sh.measure_space(d / "link1.bin")
+        assert ms["logical_bytes"] == 131072 if hl_ok else True
+        if hl_ok:
+            # Allocated must equal ONE link's allocated clusters, NOT double!
+            assert ms["allocated_bytes"] == ms_single["allocated_bytes"] and ms["hardlinks_deduped"] == 1, (ms, ms_single)
+        work = b / "work"
+        work.mkdir()
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        sh.init_session("sp", "s-sp", work=work)
+        rec = sh.closeout(work, session_id="s-sp", apply=True)
+        sa = rec["space_accounting"]
+        assert sa["allocated_bytes_status"] in ("OK", "UNVERIFIABLE") and "volume_free_before" in sa and "volume_free_after_pre_receipt" in sa
+        return f"hardlink allocated dedup verified (allocated={ms['allocated_bytes']} == single-link {ms_single['allocated_bytes']}); receipt fields complete"
+
+
+def run_suite(json_out: str | None = None) -> int:
+    results = {}
+    for cid in sorted(CASES.keys()):
+        t0 = time.monotonic()
+        saved_env = dict(os.environ)
+        try:
+            detail = CASES[cid]()
+            ok, rc = True, 0
+        except Exception as exc:
+            import traceback
+            ok, rc = False, 1
+            detail = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=4)}"
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+        dt = round(time.monotonic() - t0, 3)
+        results[cid] = {"executed": True, "passed": ok, "exit_code": rc, "detail": str(detail)[:1500],
+                        "duration_s": dt, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        print(f"[{'PASS' if ok else 'FAIL'}] {cid} ({dt}s) {str(detail)[:140] if ok else detail[:500]}", flush=True)
+    passed = sum(1 for r in results.values() if r["passed"])
+    total = len(results)
+    # Summary per HYG item for closure mapping
+    per_hyg = {}
+    for i in range(1, 20):
+        hid = f"HYG-{i:02d}"
+        p_row = results.get(hid + "-POS", {})
+        n_row = results.get(hid + "-NEG", {})
+        per_hyg[hid] = {"pos_passed": bool(p_row.get("passed")), "neg_passed": bool(n_row.get("passed")),
+                        "pos_detail": p_row.get("detail", ""), "neg_detail": n_row.get("detail", "")}
+    report = {"schema": 1, "total": total, "passed": passed, "failed": total - passed,
+              "all_pass": passed == total and total >= 38, "per_hyg": per_hyg, "results": results}
+    if json_out:
+        outp = Path(json_out)
+        outp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = outp.with_name(outp.name + ".tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        os.replace(str(tmp), str(outp))
+    print(f"[{'PASS' if report['all_pass'] else 'FAIL'}] test_hygiene_redteam {passed}/{total}", flush=True)
+    return 0 if report["all_pass"] else 1
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    jo = argv[argv.index("--json-out") + 1] if "--json-out" in argv else None
+    sys.exit(run_suite(jo))

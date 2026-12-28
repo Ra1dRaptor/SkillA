@@ -151,10 +151,12 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 生产端 `relay.py self-check` 全量复验并绑定本次文件，再 `publish --to`；返工轮必须在交接 `completed` 写明新变化，业务成品与上一轮相同且无新凭据的送审会被拒绝。审核端从原件逐项独立查证，一次 `review` 录入全部判据结果和所有查实、会影响放行的事项；同缺陷业务无变化时进入当前生产端诊断，不增加人工接棒。
 - 完整再送审契约：审核退回生成结构化契约（判据项 + 稳定子问题 ID + 对象/原失败入口/冻结实测/精确预期/验证方法/正反例/受影响同件复验）。self-check 与 publish 在同一候选摘要上用冻结入口重算当前成品；原样重报、只改无关字段/重命名/重打包、漏一项或同件只修一条、假证据一律拒绝；自报 after 不代替实测。
 - 动态角色由任务风险、成品、能力、权限与独立性自动判定并保存（producer/reviewer/coordinator/specialists/receiver/owner + selection_mode/selection_reason/role_evidence）；任一 Agent 可担任任一角色，不按名称固定分工；终验属于用户；待澄清时按待答 ID 分次累计收齐答复后才冻结，泛化确认不算答复；用户无需复制角色提示词。
-- 工作区卫生（Rule-52）双模式见 [workspace-hygiene](references/workspace-hygiene.md)：存量整理走 WH1–WH8（L0 只读/L1 可逆/L2 隔离/L3 逐项授权）。
-- **每次任务默认执行 WH9–WH12 自动收尾**：首次配置先询问用户并按各盘可用空间选定归档库根与临时根（不默认塞系统盘）；临时副本放入带 `.erp-owner.json` 凭证的专属临时目录。
-- 收尾结束前运行 `scripts/session_hygiene.py closeout --apply`：旧源码快照（bundle/tar.gz）存归档库，本地包只留最新 N 个，一次性文件原生永久删除不进回收站。
-- 跨端卫生守卫由 `scripts/hygiene_hooks.py` 安装（WB/CB/Codex/Qwen/Kimi 的 `SessionStart/SessionEnd/UserPromptSubmit/Stop`）：只自动清有凭证临时产物与缓存，无凭证存量只盘点待批；Stop 有界防循环；Codex 钩子须 `/hooks` 信任后实测。
+- 工作区卫生（Rule-52，多维 `gates` 含 machine/human/host）见 [workspace-hygiene](references/workspace-hygiene.md)：存量 WH1–WH8（L0–L3 授权），日常 WH9–WH12 自动收尾与写前门。
+- **配置与凭证防伪**：首次选盘先问用户并按各盘可用空间定归档/临时根（逐段 no-follow 根核验）；`init` 发 HMAC+SQLite 台账凭证，会话登记 lease/heartbeat，`create_disposable` 新建绑定身份；伪造凭证/预存目录追认/junction 置换一律拒绝。
+- 收尾运行 `scripts/session_hygiene.py closeout --apply`：源码 bundle/tar.gz 快照入归档库；活动引用 release 受保护，普通旧包 no-follow 预扫+staging 核 SHA 后归档；一次性文件原生直删不进回收站，锁占用/残留/receipt 写失败返回 PARTIAL/FAILED 非 0，不虚报 DONE。
+- 空间与配额口径：`write_temp_file` 在写事务内强制配额（不可拦截宿主写入标 UNVERIFIABLE）；回执分列逻辑/分配（hardlink 去重）与卷差字节。`sweep_stale` 仅清可信 ended 超期凭证目录，活跃长会话无 SessionEnd 保留。
+- 跨端卫生守卫由 `scripts/hygiene_hooks.py`（`--install/--uninstall/--status`）独立管理（与质量钩子互不干扰）：安装/卸载 CAS 回滚保留外部并发保存，备份按目标+宿主独立池轮转且保护 sidecar 引用；状态分 configured/enabled/trusted/loaded/invoked/verified/last_event（UNKNOWN≠PASS），按官方协议适配 WB/CB/Codex/Kimi/Qwen。
+- **发布准出硬门（GATE-01/02/03）**：结构化 findings + 报告 hash/静态阻断双路闭环，未关闭计划外阻断或 PENDING/计划/receipt 日志不一致在写 CURRENT 前非 0 拒绝；普通与 closure 预算由 SQLite 持久账本防重置（max_closure_attempts=3）；host 未知不计 PASS。规则台账 55 条多维 `gates` 由 `rule-coverage-manifest.json` 与 `test_rule_coverage.py` 正反实跑核验。
 - 门禁退回原生产端，覆盖全部返工及依赖项。重复问题定位根因并换验证思路。审核通过才提交 `publish --review`，用户终验本次成品。退回复用原任务。
 - 优先使用已获授权的本机接收器。人工接力必须在最终回复附上完整可复制提示词代码块。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。
 - Rule-53 思维按需调用硬门：非闲聊任务先运行 scripts/thinking_router.py（--stage intake/design/implement/self_check/review/repair/handoff）按需取 2–5 个方法，细则见 [专业思维作战手册](references/thinking-playbook.md)；self-check 与 review 请求顶层 thinking 必填并经 thinking_router.validate_thinking 机器校验（缺必需 ID、套话或复制粘贴拒绝）。
@@ -175,7 +177,7 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 编程精简门（Rule-51 / Ponytail：复用 helper 与标准库、根因修复、避免无据抽象与依赖）见 [编程精简门](references/coding-minimality.md)。
 - 专业思维按需调用（第一性原理、对抗式审查、PDCA/PDCAR、Ponytail、预尸检等 23 法）与触发路由见 [专业思维作战手册](references/thinking-playbook.md)。
 - 动态角色自动判定（不按 Agent 名称固定分工；SINGLE_AGENT / producer / reviewer / coordinator / specialists / receiver / owner）见 [动态角色](references/dynamic-roles.md)。
-- 工作区卫生与每次任务空间收尾（Rule-52：存量 L0–L3 授权 + 日常增量 `session_hygiene.py` closeout/sweep-stale 与 `hygiene_hooks.py` 跨端守卫）见 [工作区卫生](references/workspace-hygiene.md)。
+- 工作区卫生与每次任务空间收尾（Rule-52：存量 L0–L3 + 日常 WH9–WH12 HMAC 凭证/可信会话租约/配额与分配口径/跨端协议守卫）及发布硬门 GATE-01/02/03、55 规则多维覆盖见 [工作区卫生](references/workspace-hygiene.md)。
 - 研究、调研与证据见 [细则](references/research-line.md)。
 - 工程需求、实现、验收与交接见 [细则](references/engineering-line.md)。
 - 界面、原生、印刷与可访问性见 [细则](references/design-line.md)。

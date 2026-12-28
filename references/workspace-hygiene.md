@@ -96,36 +96,41 @@ L3 逐项授权删除且永不删 unknown 与最后副本 / 错误批准与仅�
 
 ## WH9 每次任务的配置与选盘授权（先问用户、看各盘剩余空间）
 
-- 配置文件：用户主目录 `~/.erp-hygiene.json`（可用环境变量 `ERP_HYGIENE_CONFIG` 覆盖）。字段：`archive_root`（归档库根）、`temp_root`（临时副本根）、`temp_quota_bytes`（默认 2 GiB）、`sweep_stale_hours`（默认 24h）、`keep_latest_releases`（默认 2）、`min_free_warn_bytes`（默认 15 GiB）。
-- **首次配置必须先询问用户**：未配置时由模型运行 `python -B -X utf8 scripts/session_hygiene.py configure`，脚本列出各盘真实 `total/free/used_pct` 与推荐方案（推荐非系统盘且可用空间最大者），**必须向用户展示盘位空间并询问用户选定归档库根与临时副本根**后再写入配置；非交互环境无参数调用退出码 2 并返回 `NEED_USER_CHOICE` 与推荐方案，绝不擅自选定盘根创建归档库。
-- 路径红线：归档库根与临时根必须是绝对路径的**具体子目录**，禁止指向盘根（如 `E:\`）、`Windows`、桌面、文档、下载等目录。配置修改可随时用 `configure --archive-root <路径> --temp-root <路径> --quota-gib <数值>` 更新。
-- **归档库不堆在系统盘**：用户选定非系统盘（如 `E:\ERP_Archive`）后，源码快照、旧版包、安装器备份全部写入该归档库，不在 C 盘重复堆积。
+- 配置文件：用户主目录 `~/.erp-hygiene.json`（可用环境变量 `ERP_HYGIENE_CONFIG` 覆盖）。字段：`archive_root`、`temp_root`、`temp_quota_bytes`（默认 2 GiB，允许范围 **[1 MiB, 512 GiB]**，1 字节等荒谬配额直接拒绝）、`sweep_stale_hours`（默认 24h）、`keep_latest_releases`（默认 2）、`archive_root_id`/`temp_root_id`（根目录 `volume`/`file_id`/`final_path` 身份固定记录）、`quota_mode`。
+- **首次配置必须先询问用户**：列出各盘真实可用空间并推荐非系统盘方案，**必须向用户展示盘位空间并询问用户选定后**再写配置；非交互环境无参数调用 `configure` 退出码 2 并返回 `NEED_USER_CHOICE`。
+- **路径逐段 no-follow 核验（HYG-09）**：`archive_root` 与 `temp_root` 必须是绝对路径的具体子目录，禁止 UNC/网络重定向、盘根、系统/个人关键目录；两个根不得相同或互相包含。Windows 下对从盘符开始的**每一段已存在组件**用 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` 打开，核验 reparse 属性、卷序列号、文件索引（fileID）与 `GetFinalPathNameByHandleW` final_path 一致性；每次 `closeout`/`init`/`sweep` 的 apply 前重新核验当前身份与配置保存时 `archive_root_id`/`temp_root_id` 一致，根被替换或中途变成 junction 立即拒绝。
 
-## WH10 每次任务的临时命名空间与归属凭证（provenance）
+## WH10 每次任务的临时命名空间与归属凭证（provenance + MAC + 可信签发台账）
 
-- 禁止在系统 Temp 根直接散落临时脚本/解包目录（`mkdtemp()` 裸写 Temp 根），也不得在桌面、文档、下载根创建工作目录。
-- 需要临时解包、测试矩阵、回放副本或大文件中间数据时，先执行 `session_hygiene.py init --task <任务ID> --session <会话ID> --work <工作区>`，返回本任务专属临时目录 `<temp_root>/<任务>-<hash>/` 及 `owner_token`；该目录含 `.erp-owner.json`（含随机 `owner_token`、`task_id`、`session_id`、`created_at`）作为**归属凭证**。
-- 工作区内本任务在 `.scratch/` 下产生的一次性子目录用 `session_hygiene.py register-disposable --work <工作区> --session <会话ID> <相对路径...>` 登记；脚本内部一次性文件优先用 `TemporaryDirectory` 在专属临时根内创建。
-- **无凭证目录不自动删**：任何目录若没有合法 `.erp-owner.json`（或不在 `hygiene-owned.json` 登记）一律视为归属不明，自动收尾**只跳过不删除**，绝不靠目录名前缀猜测后强删他人或并行任务文件。
+- 临时命名空间目录名由**完整未截断** `task_id + session_id` 的 SHA-256 联合哈希（24 hex 位）生成，前缀仅供人读；两个前 32 字相同的长任务得到**不同目录、不同 token 与独立台账**（HYG-07）。目录已存在但 owner 身份不符或为 reparse 时抛错拒绝重用。
+- **归属凭证防伪（HYG-02）**：`init` 写入的 `.erp-owner.json` 为 `schema: 2`，含随机 `owner_token`、`generation`、`root_volume`、`root_file_id` 与 **HMAC-SHA256 签名**（密钥存放于独立于工作区的状态目录 `owner-mac.key`），并同步写入独立 **SQLite 签发台账**。`_valid_owner` 同时验证 schema、HMAC、实时目录 handle fileID/volume 与 SQLite 签发记录；手写 32 字符 token、篡改 `created_at`/`session_id`、跨目录复制 marker 或旧版 `version:1` marker **一律判无效**。
+- **disposable 只限本 session 新建（HYG-01 + HYG-11）**：用 `create_disposable` 创建本 session 专属 `.scratch/<子目录>`（冻结 `.scratch` 根与子目录的 `finalPath/fileID/volume` 及 MAC 并写入 SQLite disposable 台账）；`register_disposable` **拒绝追认**预存非空目录、其他任务目录或借用他人 session ID。`closeout` 对每个登记项**逐组件 no-follow 句柄复核** `.scratch` 根与子目录身份（不做 `resolve()` 后比对绕过），若 `.scratch` 根被替换为 junction 或身份改变，拒绝删除且回执返回非 DONE 与非零退出码，外部哨兵完整保留。
+- **无凭证目录不自动删**：任何无合法 HMAC+台账凭证的目录一律视为归属不明，自动收尾只跳过并计入 `unowned_skipped`。
 
-## WH11 任务收尾：旧源码快照 + 只留最新版包 + 一次性文件直删（真实释放空间）
+## WH11 任务收尾：旧源码快照 + 活跃包保护 + 真实删除回执与空间口径
 
-- 收尾命令：`python -B -X utf8 scripts/session_hygiene.py closeout --work <工作区> [--task <ID>] [--session <SID>] [--snapshot-source <源码目录>] [--release-dir <发布目录>] --apply`。不带 `--apply` 为只读计划模式，不改任何文件。
-- **旧源码快照保存到归档库**：传 `--snapshot-source` 时，若是 Git 仓库优先生成 `git bundle`（含 `HEAD` 全部提交与 `UNCOMMITTED_STATUS.txt` 未提交变更记录），非 Git 或 bundle 不可用时生成排除 `.git/__pycache__/.scratch/node_modules` 的 `source.tar.gz`；写入 `<archive_root>/snapshots/<YYYYMMDD>/...` 并附 SHA-256 清单（`SNAPSHOT.json`）。**未提交源码本身保留在原工作区，绝不删除或回滚**。
-- **本地只留最新版包**：指定 `--release-dir` 时，本地按修改时间只保留最新 `keep_latest_releases` 个发布目录（默认 2 个，覆盖最新正式包与当前在审候选），其余旧发布目录先跨盘复制到 `<archive_root>/old-releases/` 并逐文件核对 SHA-256，核对一致后才删除原位置目录并写 `INDEX.json` 映射（内容不丢失、可恢复）。
-- **一次性文件永久直删（不进回收站）**：对带合法归属凭证的本会话临时目录、已登记的 `.scratch` disposable 子目录、`__pycache__` 缓存，使用原生 `os.unlink` + `os.rmdir` 后序删除（**严禁调用 `shutil.rmtree`**，以免被宿主沙箱重定向进回收站而不释放 C 盘空间），Windows 自动加 `\?\` 长路径支持。删除前校验目标不在授权根之外、路径每段无 junction/reparse 穿越、非盘根/系统/个人关键目录，Windows 下进程先切出待删目录避免句柄占用。
-- **受保护永不删**：用户提供输入原件、未提交/未跟踪但归属不明的源码文件、最终交付物、`verification-summary.json` / `MANIFEST.json` / `SHA256.txt` / 交接与验收证据文件、共同归档票据快照链（`snapshots/`、`QUALITY.json`、`CURRENT.json`）、敏感文件。收尾回执写入 `reports/hygiene/closeout-*.json`，记录实际删除字节与快照位置。
+- 收尾命令：`python -B -X utf8 scripts/session_hygiene.py closeout --work <工作区> [--task <ID>] [--session <SID>] [--snapshot-source <源码目录>] [--release-dir <发布目录>] --apply`（不带 `--apply` 为只读计划，不改文件）。
+- **旧源码快照**：Git 源优先 `git bundle`（附 `UNCOMMITTED_STATUS.txt`），非 Git 用 `source.tar.gz`（复制前递归 no-follow 检查拒绝 reparse）；未提交源码保留不动。
+- **活跃 release 保护优先于 mtime（HYG-03）**：`archive_old_releases` 在制定方案及提交前读取 `CURRENT.json`、`QUALITY.json`、`TASK_FLOW.json`、`PENDING.md`、`HANDOFF.md`、`MANIFEST.json` 与活动交接引用；凡处于 `reviewing/closure_reviewing/AWAIT_USER_REVIEW/OFFERED` 或被上述文件引用的发布目录一律列入 `protected_active` 保留原路径，**绝不被旧包轮换移走**。无引用旧目录才按 mtime 保留最新 N 个。
+- **Junction 防污染与 staging 原子提交（HYG-05）**：复制前对源目录及中间组件做递归 no-follow 预扫，发现任何 junction/symlink/reparse 立即拒绝（`shutil.copytree` 默认跟随链接的坑被根除）；只写入归档目标卷上的**唯一 staging 目录**，逐文件核对 SHA-256 一致后原子 rename 为正式目标，任何失败清理 staging 且不留下半成品目标目录，源目录保持不动。
+- **禁止虚假 DONE（HYG-12）**：原生 `os.unlink`/`os.rmdir` 删除（不进回收站、不调用 `shutil.rmtree`）逐项记录成功或失败原因；遇到文件被无 `FILE_SHARE_DELETE` 句柄锁定、权限拒绝或目录残留时，返回 **`PARTIAL`（exit 2）或 `FAILED`（exit 1）**，失败项列入 `failed_items` 保留可重试（重试幂等）。只有全部目标实测消失、无未处理错误、且回执文件原子写盘并读回 JSON 一致时才返回 **`DONE`（exit 0）**。
+- **空间口径三分离（HYG-19）**：回执 `space_accounting` 分别给出逻辑字节（`released_logical_bytes`，仅代表逻辑大小）、分配字节（`allocated_bytes`：Windows 用 `GetFileInformationByHandleEx(FileStandardInfo)` 读取 NTFS `AllocationSize`，POSIX 用 `st_blocks*512`，并按 `(volume, file_id)` 合并硬链接去重；不可读取时标 `UNVERIFIABLE`）与各卷 `volume_free_delta_bytes`（卷空闲字节前后差值，注明受并发进程影响）。不得把逻辑字节直接宣称为已释放磁盘分配空间。
 
-## WH12 三层清理防线、跨端钩子矩阵与安装器自整洁
+## WH12 写前绑定、可信会话生命周期、宿主协议与安装器自整洁
 
-- **第 1 层 Stop（准备结束本轮）**：先自动清理工作区 `__pycache__`；普通非项目会话直接清理本会话专属临时根后放行；项目任务若 `PENDING.md` 仍有未完成项不干预；项目待办全部完成后若仍有本会话临时目录/disposable 目录，第一次 `Stop` 提醒模型运行 `closeout`（含源码快照）并 `continue:false` 阻断一次，`stop_hook_active=true` 重入或再次 Stop 时钩子直接自动执行安全 `closeout` 并放行（**绝不死循环**）；目录清理干净后提醒标记自动复位。
-- **第 2 层 SessionEnd（会话关闭/退出）**：无条件清理当前 `session_id` 名下带匹配凭证的临时命名空间并写事件日志（滚动保留最近 300 条，日志本身有界）。
-- **第 3 层 惰性孤儿清扫（`UserPromptSubmit`/`SessionStart`，每会话每小时最多一次）**：只扫 `<temp_root>/` 与系统 `Temp/erp-run/` 下一级子目录，仅清理**带合法 `.erp-owner.json`、不属于当前会话、距最后修改超过 `sweep_stale_hours`（默认 24h）**的孤儿目录；无凭证目录计入 `unowned_skipped` 保留。进程崩溃/强杀来不及执行清理留下的临时目录由此兜底回收。
-- **跨端卫生守卫钩子**由独立安装器 `scripts/hygiene_hooks.py`（`--install` / `--uninstall` / `--status`）安装，命令携带 `--hook --erp-hygiene-hook` 指向 `session_hygiene.py`，**与质量交棒钩子（`hooks.py --erp-hook`）完全独立、互不卸载或误认**：
-  - WorkBuddy（`~/.workbuddy/settings.json`）与 CodeBuddy（`~/.codebuddy/settings.json`）：合并 `SessionStart`、`SessionEnd`、`UserPromptSubmit`、`Stop` 事件；
-  - Codex（`$CODEX_HOME/hooks.json` 或 `~/.codex/hooks.json`）：按官方 `hooks.json` 格式合并 `SessionStart/SessionEnd/UserPromptSubmit/Stop`。**Codex 非托管钩子必须在 Codex 内执行 `/hooks` 审查并标记信任后才实际运行**，安装后未实测触发前标 `UNVERIFIABLE`；
-  - Qwen Code（`~/.qwen/settings.json`）：使用官方 `command` + `args` 直调格式（不经 shell 解析）；
-  - Kimi Code（`~/.kimi-code/config.toml`）：`[[hooks]]` **严格只写 `event`、`command`、`timeout`**（Kimi 官方限制多字段会导致加载失败），且包裹在 `# >>> erp-hygiene-hooks >>>` / `# <<< erp-hygiene-hooks <<<` 受管标记内，保留其他所有 TOML 配置与用户原有 `[[hooks]]`。
-- 安装器只写入宿主目录已存在（或显式 `--include-missing-hosts`）的目标；采用内存预检 + 失败全量回滚，记录原始事件键与原始字节以便卸载恢复原状（原不存在的空事件不残留，原存在的空事件保留）；**配置备份集中存放于 `<archive_root>/installer-backups/`（或状态目录下专用备份夹），绝不往用户配置目录散落 `.bak` 文件，且每个目标最多轮转保留 5 份历史备份**。`install.py` 在配置归档库后写 `AGENTS.md` 备份同样集中写入该备份目录。
-- **存量历史残留边界**：对 Temp 或归档目录中早已存在、无本协议归属凭证的遗留目录（其他项目残留、历史测试矩阵），本规则只通过 `space-report` / 只读盘点输出体积与前缀排行报告，由用户圈选批准后再清理；未经用户逐项/逐批确认绝不自动删除无凭证存量文件。
-- 与 WH1–WH8 的关系：WH1–WH8 管「用户发起整理时的存量事务与 L0–L3 审批」；WH9–WH12 管「每次任务与每次会话的日常增量自动收尾」。用户配置卫生归档库并启用卫生守卫钩子，即构成对 WH11 列明「有归属凭证的一次性临时目录与可再生缓存」的长期例行自动清理授权，不再逐项重复询问；对其他一切文件仍按 T5/A2 审批。
+- **配额真实边界（HYG-08）**：`write_temp_file`（及 CLI `write-temp`）在 SQLite `BEGIN IMMEDIATE` 跨进程事务锁内核验命名空间配额并原子写入，支持 limit-1/limit 通过、limit+1/并发双写超限拒绝且总量不超 limit。不走该 API 的宿主 shell/第三方直接写入**如实标 `UNVERIFIABLE`**（配置 `quota_unintercepted_writes` 明确记录），绝不夸称所有宿主写工具已被全局硬拦截。
+- **首个受管临时写前硬绑定（HYG-18）**：卫生钩子挂载 `PreToolUse`、`SessionStart`、`UserPromptSubmit`、`Stop`、`SessionEnd`（Kimi 另挂官方 `SessionHeartbeat` 每 60 秒心跳续租）。`SessionStart/UserPromptSubmit` 不仅注入提示还执行 lease 心跳登记；`PreToolUse` 在写工具目标指向受管 `temp_root` 或 `.scratch` 时核验工作区与 `session_id` 绑定：身份冲突或配额不足按宿主协议阻断；未注册的先绑定本 session namespace 再放行。Kimi remote 会话（钩子在 Kimi 本机执行而非远端目标）禁用自动删除并保留目录。
+- **可信会话租约与孤儿清扫（HYG-06）**：SQLite `sessions` 表记录 `active / ended`、`lease_expires_at`、`last_heartbeat`、`ended_at`。`sweep_stale` **只对存在可信 `ended` 记录且超过 `sweep_stale_hours` 宽限期**的会话命名空间执行清理；缺 `SessionEnd`、钩子被禁用、租约过期但结束状态不可观测或状态冲突的长会话一律保留并计入 `retained_unobservable_count` 报告，绝不靠目录 mtime 猜死。跨两个真实并发 session 测试验证互不清理。
+- **安装与卸载 CAS 事务（HYG-04）**：`hygiene_hooks.py` 安装和卸载逐目标做 Compare-And-Swap：写前核对当前字节仍等于预检字节；写后记录本事务写入的字节 digest。任何目标写失败回滚时，**只有当前字节仍等于本事务最后写入值**才恢复原件；目标 A 写入后宿主外部并发保存了 theme/hooks，目标 B 再失败时，A 的外部保存字节**原样保留不覆盖**，并在抛出的 `RuntimeError` 中列出外部冲突路径。
+- **按目标+宿主独立备份池（HYG-10）**：备份主键为 `(规范目标路径 target_key, host_id, content_sha256)`，按 `(target_key, host_id)` 分池每池最多轮转 5 份，先写备份并读回校验 SHA-256 再改设置；被安装器 sidecar 引用的备份永不轮转删除；同内容幂等不重复建备份。host-A 的 `settings.json` 频繁变更绝不会删 host-B 的同名 `settings.json` 唯一原始备份。
+- **跨端钩子协议差异（HYG-14，按官方文档适配而非一刀切 `continue:false`）**：
+  - WorkBuddy（`~/.workbuddy/settings.json`，桌面真实读取路径）与 CodeBuddy（`~/.codebuddy/settings.json`）：`Stop` 续跑用 `continue:false + reason`，`PreToolUse` 拒绝用 `permissionDecision:deny`。
+  - Codex（`hooks.json`）：`Stop` 要求 stdout 输出合法 JSON，续跑用 `{"decision":"block","reason":...}`（**严禁 `continue:false`**，因为它表示停止钩子运行）；`SessionEnd` 为观测性事件，`timeout` 上限 3 秒（本安装器设 `timeout:3`）；非托管钩子必须在 `/hooks` 按**精确 definition hash** 信任（hash 变更旧信任失效）。未核验信任库前 `approved_or_trusted="UNKNOWN"`，绝不声称活跃。
+  - Qwen（`settings.json`）：`command + args` 直调；`onFailure:"block"` **仅对官方 8 个支持事件**（`PreToolUse/PostToolUse/PostToolBatch/UserPromptSubmit/UserPromptExpansion/PreCompact/PermissionRequest/TodoCreated`）生效，**不含 `Stop`/`SessionEnd`**；`status` 与配置校验显式检查 `disableAllHooks`、`enabled:false` 和 `hooks.disabled`。
+  - Kimi（`config.toml`）：`[[hooks]]` 严格只含 `event/command/timeout`（`matcher` 可选），`timeout` 为 1–600 整数；阻断用 **exit 2 + stderr**（或 `hookSpecificOutput.permissionDecision=deny`），错误/超时一律 **fail-open**；`SessionEnd` 为只观测事件不可阻断；remote 会话钩子运行在 Kimi 本机。
+  - 钩子是辅助防线，**不作为不可逆删除的唯一安全授权层**；不可真实核验的宿主运行态一律记 `UNVERIFIABLE` 并移除“已生效”声明。
+- **状态分态核查 GATE-03（HYG-13）**：`hygiene_hooks.py --status` 按 `configured / enabled / approved_or_trusted / loaded / invoked / verified / last_event` 分字段输出，附 `overall`（`PASS / FAIL / UNVERIFIABLE / NOT_CONFIGURED`）。`verified=true` 只有在 `configured`、`enabled`、`approved_or_trusted`、`invoked` 全部实测为 true 且有 `last_event` 记录时才成立；任何 `UNKNOWN` 字段使 `overall` 只能为 `UNVERIFIABLE` 而非 `PASS`。
+- **发布硬门与 55 条规则多维覆盖（HYG-15/16/17，GATE-01/02/03）**：
+  - `rule-register.json` 采用 `schema:3` 多维 `gates[]` 数组，M01–M35 全部补齐结构化入口/正反判据/失败态/唯一决策权威；`templates/rule-coverage-manifest.json` 逐行绑定摘要；`prepack --release` 实跑 `test_rule_coverage.py` 并拒绝任何入口缺失、负例未执行、孤儿/重复 ID 或摘要漂移，且 machine/human/host 三层覆盖率**分别报告不混算**（human 结构绑定不冒充语义真值，host 未触发保持 UNVERIFIABLE）。
+  - 审核发现通过结构化 `findings[]`/`scope_coverage` 与 hash 绑定报告进入闭环；计划外未关闭阻断、报告藏 BLOCKER/未通过/待修复文本、少项/多项、复用旧候选日志、PENDING 与计划不一致均在写 `CURRENT.json`/快照前拒绝（退出非 0 且 `CURRENT.json` 与回执逐字节不变）。普通轮次与 closure 预算由 SQLite 原子账本持久化（普通 3 轮上限、`max_closure_attempts=3`），换票/换会话/换模型/repack/hold/replace-held 均不能清零，第 4 次 closure 硬拒绝；只有可核的 owner 新授权事件才能开启新 `batch_id` 代次。
+  - **存量历史残留边界**：对无本协议 HMAC 凭证的历史遗留 Temp 目录只通过 `space-report`/只读盘点输出报告，由用户圈选批准后清理。

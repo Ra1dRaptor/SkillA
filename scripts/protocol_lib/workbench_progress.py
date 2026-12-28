@@ -119,7 +119,8 @@ def estimate(data):
     return {'percent':data['percent'],'basis':basis.strip()}
 
 
-def progress_view(rows, scope, valid, mark, current_state, phase, ticket, verified_ticket, user_feedback):
+def progress_view(rows, scope, valid, mark, current_state, phase, ticket, verified_ticket, user_feedback,
+                  open_blocker_ids=None, host_hooks=None):
     """Three separate readings: production queue, independent review, and final acceptance."""
     progress = summarize(rows, scope, valid, mark)
     review = None
@@ -173,10 +174,18 @@ def progress_view(rows, scope, valid, mark, current_state, phase, ticket, verifi
     else:
         task_status = '进行中'
     # 若生产覆盖度看起来是 100% 但审核仍有阻断，显式降级说明
+    open_ids = sorted(set(str(x) for x in (open_blocker_ids or []) if str(x).strip()))
     if pct == 100 and blocking and not done_flag:
         task_status = '独立审核中（生产 100% 不代表全任务完成）'
+    overall_pct = pct
+    if not done_flag and open_ids:
+        # GATE-01: open blockers>0 -> never overall 100%, never quality=verified, explicit 待返工/未验收 + exact IDs
+        # (production queue `progress` legacy fields such as stale/percent=None during unclaimed repair are left untouched)
+        overall_pct = min(pct if isinstance(pct, int) else 0, 99)
+        task_status = '待返工/未验收'
     return {'progress': progress, 'review': review, 'final': final, 'task_state': task_status,
-            'task_complete': done_flag}
+            'task_complete': done_flag and not open_ids, 'overall_percent': (100 if done_flag and not open_ids else overall_pct),
+            'open_blocker_ids': open_ids, 'host_hooks': host_hooks}
 
 
 def summarize(rows, scope, valid, mark=None):

@@ -316,8 +316,8 @@ MIN_MACHINE_SHARE = 30
 def rule_metrics(root):
     from protocol_lib import state
     data=state.read_json(root/"templates/rule-register.json")
-    if data.get("schema")!=2:
-        raise ValueError("需要规则台账 schema 2")
+    if data.get("schema") not in (2, 3):
+        raise ValueError("需要规则台账 schema 2 或 3")
     rows=data["rules"]
     if len(rows)!=len(RULE_IDS) or {row["id"] for row in rows}!=RULE_IDS:
         raise ValueError("规则台账缺项或重号")
@@ -327,8 +327,11 @@ def rule_metrics(root):
     for row in rows:
         ident=row["id"]
         fields=("purpose","action","oracle","verification","applies_when","stage","evidence")
-        if ident.startswith("Rule-"):
+        if ident.startswith("Rule-") or data.get("schema") == 3:
             fields += ("positive","negative")
+        if data.get("schema") == 3:
+            if not isinstance(row.get("gates"), list) or not row["gates"]:
+                raise ValueError("schema 3 规则缺多维 gates 数组 " + ident)
         if not all(isinstance(row.get(k),str) and row[k].strip() for k in fields):
             raise ValueError("缺验证条件 "+ident)
         if not isinstance(row.get("field_cards"),list) or set(row["field_cards"])-cards:
@@ -354,6 +357,11 @@ def check_rule_executability(root):
     from entry_templates import entries
     try:
         metrics=rule_metrics(root)
+        if metrics.get("total") == 55 and (root/"templates/rule-coverage-manifest.json").is_file():
+            import rule_coverage
+            cov_errs, cov_metrics = rule_coverage.validate_register_structure(root)
+            if cov_errs:
+                raise ValueError("多维规则覆盖清单不合规：" + "；".join(cov_errs[:5]))
         if any((root/"templates"/k).read_text("utf-8")!=v for k,v in entries(root).items()):
             raise ValueError("宿主入口与共同源不一致")
         counts=metrics["counts"]
@@ -418,6 +426,44 @@ def self_test() -> int:
     return 0
 
 
+def check_rule_coverage_release(root: Path) -> tuple[bool, str]:
+    """Release-only hard gate: run test_rule_coverage.py --json-out and verify 55/55 coverage, positive+negative.
+
+    Fails if any rule's entry/test/fixture is missing, a negative test was not executed, coverage IDs are
+    orphaned or duplicated, or rule-register and manifest digests disagree.
+    Writes only to an external system-temp file (never mutates root).
+    """
+    script = root / "scripts" / "test_rule_coverage.py"
+    if not script.is_file():
+        return False, "缺 scripts/test_rule_coverage.py（全规则正反测试入口不存在）"
+    import rule_coverage
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="erp-rc-gate-") as td:
+        out_p = Path(td) / "rule-coverage-run.json"
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+        env.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+        try:
+            proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(script), "--json-out", str(out_p)],
+                                  cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8",
+                                  timeout=240, check=False)
+        except Exception as exc:
+            return False, f"test_rule_coverage 运行异常：{type(exc).__name__}: {exc}"
+        if proc.returncode != 0 or not out_p.is_file():
+            tail = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+            return False, f"test_rule_coverage 退出码={proc.returncode} 未通过：{tail}"
+        try:
+            run_res = json.loads(out_p.read_text("utf-8"))
+        except ValueError as exc:
+            return False, f"test_rule_coverage --json-out 不是合法 JSON：{exc}"
+    errs, metrics = rule_coverage.verify_with_run_results(root, run_res)
+    if errs:
+        return False, "55 条规则覆盖核验失败：" + "；".join(errs[:6])
+    rates = metrics["layer_coverage_rates"]
+    return True, (f"55/55 规则多维覆盖完整，正反测试实跑全过（run={run_res.get('passed')}/{run_res.get('total')}；"
+                  f"machine 实测通过率 {rates['machine_verified_gates']}，human 结构绑定率 {rates['human_structured_binding_gates']}，"
+                  f"host 协议实测率 {rates['host_protocol_tested_gates']}；host 真实未触发项保持 UNVERIFIABLE 不计 PASS）")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=None)
@@ -475,7 +521,7 @@ def main() -> int:
         results.append(("FAIL", "版本/六端对齐检查异常：" + str(exc)))
     if args.release and not any(level=="FAIL" for level,_ in results):
         for name in ("test_upgrade", "test_observability", "test_checklist", "dispatch_guard", "relay", "test_business380", "role_review", "workbench", "test_workbench_runtime", "test_collaboration",
-                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment", "thinking_router", "probe_runner", "gate_kit", "hook_install", "test_r34_gates", "test_r34_handoff_hooks", "test_r35_core_gates", "test_r35_install_atomic", "test_r35_public_hygiene", "test_r35_stop_gates", "test_r36_rework_gates", "test_r37_closure_gates", "test_session_hygiene"):
+                     "test_quality", "test_relay_receiver", "task_guard", "test_agents", "check_public", "test_router", "check_bundle", "test_first_run", "test_intent", "test_round4", "test_role_routing", "test_clarification_gate", "test_workspace_organizer", "test_repair_gate", "test_r29_states", "test_r31_hooks", "test_r33_entry", "test_r33_rounds", "skill_market", "check_release_alignment", "thinking_router", "probe_runner", "gate_kit", "hook_install", "test_r34_gates", "test_r34_handoff_hooks", "test_r35_core_gates", "test_r35_install_atomic", "test_r35_public_hygiene", "test_r35_stop_gates", "test_r36_rework_gates", "test_r37_closure_gates", "test_session_hygiene", "test_hygiene_redteam", "test_publish_hard_gates", "rule_coverage"):
             script=root/"scripts"/(name+".py")
             try:
                 tested=subprocess.run([sys.executable,"-B","-X","utf8",str(script),"--self-test"], cwd=root,
@@ -525,6 +571,13 @@ def main() -> int:
                     results.append(("FAIL", f"test_workbench_browser 自测 rc={btested.returncode} {blast}"))
             except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
                 results.append(("UNVERIFIABLE", f"test_workbench_browser 无法运行 {exc}"))
+
+    if args.release and not any(level=="FAIL" for level,_ in results):
+        try:
+            cov_ok, cov_msg = check_rule_coverage_release(root)
+            results.append(("PASS" if cov_ok else "FAIL", cov_msg))
+        except Exception as exc:
+            results.append(("FAIL", f"55 条规则覆盖发行门异常：{type(exc).__name__}: {exc}"))
 
     fails = 0
     for level, msg in results:

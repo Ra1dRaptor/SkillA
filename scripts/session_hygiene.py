@@ -1,33 +1,56 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Rule-52 workspace & archive space hygiene engine for every agent session (Rule-52 HYG).
+"""Rule-52 workspace & archive space hygiene engine (hardened r10-hardening edition).
 
-Implements:
-- Volume discovery + user-approved hygiene config (~/.erp-hygiene.json): archive_root / temp_root / quotas.
-  First-time setup asks the user (interactive CLI) after listing real free space per drive; hooks NEVER
-  block on interactive input.
-- Per-session temp namespace under temp_root/erp-run/<task>-<hash>/ with .erp-owner.json ownership token.
-  Only namespaces carrying a valid owner credential for the matching session are auto-deleted.
-- Native permanent deletion (os.unlink + os.rmdir post-order via os.scandir, NEVER shutil.rmtree) so host
-  sandbox shims that redirect rmtree to the OS Recycle Bin cannot keep C: bytes allocated. Junctions and
-  symlinks are unlinked as links and never traversed into.
-- closeout: snapshot source code to archive_root (git bundle preferred, tar.gz fallback, with MANIFEST
-  SHA-256), archive older release folders keeping only the newest N (cross-volume verified copy then native
-  delete), delete disposable temp dirs, write CLEANUP receipt.
-- Three cleanup lines: Stop hook (bounded nudge once, then auto-closeout and release on next Stop),
-  SessionEnd hook (clean current session temp namespace), lazy stale sweep (>24h unowned-by-active-session
-  namespaces WITH valid owner credential; unowned legacy dirs are NEVER auto-deleted, inventory-only).
-Pure Python standard library. CLI: --self-test | --hook | init | closeout | sweep-stale | configure | space-report
+Security model (never relies on prompt nudges or hook blocking as sole barrier):
+- Root paths (archive_root / temp_root) are validated component-by-component WITHOUT following reparse
+  points. On Windows every existing component is opened with FILE_FLAG_OPEN_REPARSE_POINT and verified
+  via GetFileInformationByHandle (volume serial + file index) and GetFinalPathNameByHandleW. Identity
+  (volume, file_id, final_path) is pinned in config v2 and re-verified before every apply operation.
+- Ownership (.erp-owner.json schema 2) is authenticated by HMAC-SHA256 with a key held outside user
+  workspaces (state dir) AND mirrored in an ACID SQLite issuance ledger binding canonical root path,
+  task_id, session_id, generation and live (volume, file_id). Forged/copied/tampered/old-schema markers
+  are rejected by _valid_owner.
+- Session lifecycle uses a persistent SQLite registry (active / ended, lease_expires_at, last_heartbeat).
+  Stale sweep only deletes namespaces whose session has a trustworthy `ended` record past the stale
+  grace window; missing SessionEnd, disabled hooks, expired leases or state conflicts are RETAINED and
+  reported as unobservable (never guessed dead from directory mtime).
+- Namespace directory identity uses full untruncated (task_id, session_id) SHA-256 digest (24 hex chars),
+  never a truncated slug alone; collisions with mismatching owner identity raise ValueError.
+- Disposable .scratch entries can only be created through create_disposable (never retroactively claim
+  pre-existing non-empty directories via register_disposable). Both .scratch root and child identities
+  are pinned and re-checked with no-follow handles at closeout (reparse swap refuses deletion).
+- Deletion reports per-item intent/result/error/existence and returns DONE (exit 0) only when all intended
+  removals succeeded, no residuals remain and the receipt file was atomically persisted and read back.
+  Otherwise PARTIAL (exit 2) or FAILED (exit 1). Native unlink/rmdir errors are never swallowed.
+- Space accounting separates logical bytes, allocated bytes (NTFS AllocationSize via
+  GetFileInformationByHandleEx(FileStandardInfo) or POSIX st_blocks, deduplicated by volume+file_id for
+  hardlinks) and per-volume free-byte deltas; unverifiable allocation is reported as UNVERIFIABLE.
+- Quota: write_temp_file enforces atomic cross-process quota inside SQLite BEGIN IMMEDIATE transactions
+  for our managed write entry; un-interceptable host shell writes are explicitly reported UNVERIFIABLE
+  (config records quota_mode honestly and never claims a global hard write barrier).
+- Host hook protocols (workbuddy, codebuddy, codex, kimi, qwen) are adapted per official documentation:
+  Codex Stop continuation uses decision=block JSON, SessionEnd timeout<=3s; Kimi blocks via exit 2 + stderr
+  or hookSpecificOutput.permissionDecision=deny, SessionEnd is observation-only, fail-open on error, and
+  remote-environment sessions never trigger local auto-deletion; Qwen uses command+args, onFailure:block
+  is only set on the 8 officially supported events, and Stop/SessionEnd follow Qwen output rules.
+
+Pure Python standard library. CLI: --self-test | --hook [--host H] [--event E] | init | end-session |
+create-disposable | register-disposable | closeout | sweep-stale | configure | write-temp | space-report
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import math
 import os
 import re
 import shutil
+import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -41,15 +64,97 @@ HYGIENE_FLAG = "--erp-hygiene-hook"
 CONFIG_ENV = "ERP_HYGIENE_CONFIG"
 STATE_DIR_ENV = "ERP_HYGIENE_STATE_DIR"
 DEFAULT_QUOTA_BYTES = 2 * 1024 ** 3
+MIN_QUOTA_BYTES = 1 * 1024 ** 2       # 1 MiB minimum: 1-byte quotas are nonsense configuration
+MAX_QUOTA_BYTES = 512 * 1024 ** 3     # 512 GiB maximum
+MIN_LEASE_TTL_SECONDS = 3600
 DEFAULT_STALE_HOURS = 24
 DEFAULT_KEEP_RELEASES = 2
 DEFAULT_MIN_FREE_WARN_BYTES = 15 * 1024 ** 3
+OWNER_SCHEMA = 2
 FORBIDDEN_BASENAMES = {"windows", "system32", "program files", "program files (x86)", "users", "desktop",
                        "documents", "downloads", ".git", ".workbuddy", ".codex"}
+REPARSE_ATTR = 0x400
 
+QWEN_ONFAILURE_BLOCK_EVENTS = frozenset({
+    "PreToolUse", "PostToolUse", "PostToolBatch", "UserPromptSubmit",
+    "UserPromptExpansion", "PreCompact", "PermissionRequest", "TodoCreated",
+})
+HOST_PROFILES = {
+    "workbuddy": {
+        "config_path": "~/.workbuddy/settings.json", "format": "json-settings-hooks",
+        "input_fields": ["hook_event_name", "session_id", "cwd", "transcript_path", "last_assistant_message", "stop_hook_active", "tool_name", "tool_input"],
+        "output_schema": "stdout JSON {continue, reason?, stopReason?, systemMessage?, hookSpecificOutput?} at exit 0",
+        "block_exit_code": 0, "error_semantics": "continue:true on internal error (fail-open for hygiene hook)",
+        "timeout_seconds": 20, "session_end_timeout_max": 30, "session_end_blocking": False,
+        "blocking_events": ["PreToolUse", "UserPromptSubmit", "Stop"],
+        "approval_required": "user-level settings loaded directly (WorkBuddy Desktop 5.13.2 reads ~/.workbuddy/settings.json)",
+        "execution_location": "local host machine",
+        "verified_live_status": "User-level Stop hook verified on WorkBuddy 5.13.2 in prior session; SessionEnd/UserPromptSubmit live trigger in new isolated session NOT verified in this round -> UNVERIFIABLE",
+    },
+    "codebuddy": {
+        "config_path": "~/.codebuddy/settings.json", "format": "json-settings-hooks",
+        "input_fields": ["hook_event_name", "session_id", "cwd", "transcript_path", "tool_name", "tool_input"],
+        "output_schema": "stdout JSON {continue, reason?} at exit 0",
+        "block_exit_code": 0, "error_semantics": "continue:true on internal error",
+        "timeout_seconds": 20, "session_end_timeout_max": 30, "session_end_blocking": False,
+        "blocking_events": ["PreToolUse", "UserPromptSubmit", "Stop"],
+        "approval_required": "user-level settings", "execution_location": "local host machine",
+        "verified_live_status": "Not live-verified in this round -> UNVERIFIABLE",
+    },
+    "codex": {
+        "config_path": "$CODEX_HOME/hooks.json or ~/.codex/hooks.json", "format": "codex-hooks-json",
+        "input_fields": ["session_id", "transcript_path", "cwd", "hook_event_name", "model", "turn_id", "stop_hook_active", "last_assistant_message", "reason"],
+        "output_schema": "exit 0 with valid JSON on stdout: Stop continuation {decision:'block', reason}; context {hookSpecificOutput:{hookEventName, additionalContext}}; PreToolUse deny {hookSpecificOutput:{hookEventName:'PreToolUse', permissionDecision:'deny', permissionDecisionReason}}; exit 2 + stderr also blocks. Plain text on Stop exit 0 is INVALID; continue:false STOPS hook run (does NOT continue turn)",
+        "block_exit_code": 2, "error_semantics": "hook failure reported, normal processing continues (SessionEnd/PostToolUse non-blocking); fail-open for safety barrier purposes",
+        "timeout_seconds": 20, "session_end_timeout_max": 3, "session_end_default_timeout": 1, "session_end_blocking": False,
+        "blocking_events": ["PreToolUse", "PermissionRequest", "UserPromptSubmit", "Stop"],
+        "approval_required": "exact hook definition hash must be reviewed and trusted via /hooks (non-managed hooks skipped until trusted; hash change invalidates prior trust)",
+        "execution_location": "local host machine",
+        "verified_live_status": "Live /hooks trust and trigger NOT verified in this round -> UNVERIFIABLE",
+    },
+    "kimi": {
+        "config_path": "~/.kimi-code/config.toml", "format": "toml-hooks-4-fields",
+        "input_fields": ["hook_event_name", "session_id", "session_title", "client_type", "cwd", "agent_id", "turn_id", "step", "response_text", "transcript_path", "stop_hook_active"],
+        "output_schema": "exit 0 = allow (stdout optional JSON hookSpecificOutput: permissionDecision/permissionDecisionReason/additionalContext); exit 2 = block (reason on stderr); other non-zero / timeout / crash = allow (fail-open). Stop block continues turn on a new continuation turn (block ignored when stop_hook_active=true to prevent loops)",
+        "block_exit_code": 2, "error_semantics": "fail-open (error/timeout/crash always allows operation)",
+        "timeout_seconds": 10, "timeout_min": 1, "timeout_max": 600, "session_end_timeout_max": 30, "session_end_blocking": False,
+        "blocking_events": ["PreToolUse", "Stop", "UserPromptSubmit"],
+        "approval_required": "user-level ~/.kimi-code/config.toml (or local plugins); [watch] enabled=false or KIMI_CODE_WATCH=false requires /reload for running sessions",
+        "execution_location": "machine running Kimi Code (remote-environment sessions run hooks on Kimi local machine, NOT target host)",
+        "verified_live_status": "Not live-verified in this round; protocol shape unit-tested against official docs -> UNVERIFIABLE for live runtime",
+    },
+    "qwen": {
+        "config_path": "~/.qwen/settings.json", "format": "qwen-json-command-args",
+        "input_fields": ["hook_event_name", "session_id", "cwd", "tool_name", "tool_input", "reason", "stop_hook_active"],
+        "output_schema": "exit 0 + stdout JSON controls behavior (decision:'block'/'deny' or hookSpecificOutput.permissionDecision:'deny' on blockable events; continue:false ends turn without blocking; additionalContext via hookSpecificOutput). exit 2 = blocking error (stderr to model). exit other = failure (default continue; onFailure:'block' only on PreToolUse, PostToolUse, PostToolBatch, UserPromptSubmit, UserPromptExpansion, PreCompact, PermissionRequest, TodoCreated)",
+        "block_exit_code": 2, "error_semantics": "default fail-open (continue) unless onFailure='block' on its 8 supported synchronous command/http events (NOT Stop, NOT SessionEnd)",
+        "timeout_seconds": 20, "session_end_timeout_max": 30, "session_end_blocking": False,
+        "blocking_events": ["PreToolUse", "PermissionRequest", "UserPromptSubmit", "Stop"],
+        "approval_required": "disableAllHooks=true disables all; enabled:false or hooks.disabled (name/hookKey) disables entry; workspace hooks need exact approval (~/.qwen/hookApprovals.json) or folder trust; user-level settings load without workspace approval unless disableAllHooks set",
+        "execution_location": "local host machine",
+        "verified_live_status": "Not live-verified in this round -> UNVERIFIABLE",
+    },
+}
+
+
+class QuotaExceededError(ValueError):
+    """Raised when write_temp_file refuses a write that would exceed the namespace quota."""
+
+
+class TransactionIdentityError(RuntimeError):
+    """Raised when a protected directory/root identity changed between registration and apply."""
+
+
+# ---------------------------------------------------------------------------
+# Basic helpers, native paths, Windows no-follow handle identity
+# ---------------------------------------------------------------------------
 
 def _now() -> float:
     return time.time()
+
+
+def _canon_json(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _sha8(s: str) -> str:
@@ -57,10 +162,13 @@ def _sha8(s: str) -> str:
 
 
 def _safe_slug(s: str, maxlen: int = 32) -> str:
-    s = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(s or "")).strip("-.")
-    if not s:
-        s = "task-" + _sha8(str(s or ""))
-    return s[:maxlen]
+    raw = str(s or "")
+    s2 = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-.")
+    if not s2:
+        s2 = "task-" + _sha8(raw)
+    if len(s2) > maxlen:
+        s2 = s2[:max(4, maxlen - 9)].rstrip("-.") + "-" + _sha8(raw)[:8]
+    return s2
 
 
 def native_path(p) -> str:
@@ -76,8 +184,179 @@ def _is_reparse(p: Path) -> bool:
     except OSError:
         return False
     attrs = getattr(st, "st_file_attributes", 0)
-    return bool(attrs & 0x400) or stat.S_ISLNK(st.st_mode)
+    return bool(attrs & REPARSE_ATTR) or stat.S_ISLNK(st.st_mode)
 
+
+def _win_handle_identity(p: Path):
+    """Open path WITHOUT following reparse points; return (volume_serial, file_id, final_path, is_reparse, is_dir)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    FILE_SHARE_DELETE = 0x4
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_READ_ATTRIBUTES = 0x80
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", FILETIME), ("ftLastAccessTime", FILETIME), ("ftLastWriteTime", FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD), ("nFileSizeHigh", wintypes.DWORD), ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD), ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(BY_HANDLE_FILE_INFORMATION)]
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    h = k32.CreateFileW(native_path(p), FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None, OPEN_EXISTING, flags, None)
+    invalid = wintypes.HANDLE(-1).value
+    if h in (None, invalid):
+        h = k32.CreateFileW(native_path(p), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            None, OPEN_EXISTING, flags, None)
+    if h in (None, invalid):
+        raise OSError(f"无法以 no-follow 句柄打开路径：{p} (winerror={ctypes.get_last_error()})")
+    try:
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not k32.GetFileInformationByHandle(h, ctypes.byref(info)):
+            raise OSError(f"GetFileInformationByHandle 失败：{p}")
+        buf = ctypes.create_unicode_buffer(1024)
+        n = k32.GetFinalPathNameByHandleW(h, buf, 1024, 0)
+        final = buf.value if 0 < n < 1024 else os.path.abspath(str(p))
+        if final.startswith("\\\\?\\UNC\\"):
+            final = "\\\\" + final[8:]
+        elif final.startswith("\\\\?\\"):
+            final = final[4:]
+        vol = int(info.dwVolumeSerialNumber)
+        fid = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        is_rep = bool(info.dwFileAttributes & REPARSE_ATTR)
+        is_dir = bool(info.dwFileAttributes & 0x10)
+        return vol, fid, final, is_rep, is_dir
+    finally:
+        k32.CloseHandle(h)
+
+
+def _handle_identity(p: Path) -> dict:
+    """Cross-platform no-follow identity {volume, file_id, final_path, is_reparse}."""
+    if os.name == "nt":
+        vol, fid, final, is_rep, _ = _win_handle_identity(p)
+        return {"volume": str(vol), "file_id": str(fid), "final_path": os.path.normcase(final), "is_reparse": bool(is_rep)}
+    st = os.lstat(native_path(p))
+    is_rep = stat.S_ISLNK(st.st_mode)
+    return {"volume": str(st.st_dev), "file_id": str(st.st_ino),
+            "final_path": os.path.normcase(os.path.abspath(str(p)) if is_rep else os.path.realpath(str(p))),
+            "is_reparse": bool(is_rep)}
+
+
+def _identity_matches(p: Path, expected: dict) -> tuple[bool, str]:
+    if not expected or not os.path.lexists(native_path(p)):
+        return False, "路径不存在"
+    try:
+        cur = _handle_identity(p)
+    except OSError as exc:
+        return False, f"无法打开no-follow句柄：{exc}"
+    if cur["is_reparse"]:
+        return False, "对象自身为 reparse/symlink/junction"
+    if str(cur["volume"]) != str(expected.get("volume")) or str(cur["file_id"]) != str(expected.get("file_id")):
+        return False, "fileID/volume 与登记时不一致（目录已被替换）"
+    if expected.get("final_path") and cur["final_path"] != os.path.normcase(str(expected["final_path"])):
+        return False, f"final_path 改变（{cur['final_path']} != {expected.get('final_path')}）"
+    return True, ""
+
+
+def _long_path_name(s: str) -> str:
+    """Expand 8.3 short path components WITHOUT resolving junctions/symlinks."""
+    if os.name != "nt":
+        return str(s)
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(1024)
+    n = k32.GetLongPathNameW(native_path(s), buf, 1024)
+    if 0 < n < 1024:
+        val = buf.value
+        if val.startswith("\\\\?\\"):
+            val = val[4:]
+        return val
+    return str(s)
+
+
+def _check_path_no_reparse(p: Path, must_exist: bool = False) -> Path:
+    """Check EVERY component of p from anchor to leaf via no-follow identity (no realpath before check)."""
+    ap = Path(os.path.abspath(str(p)))
+    anchor = Path(ap.anchor)
+    if str(ap.anchor).startswith("\\\\"):
+        raise ValueError(f"拒绝 UNC/网络路径作为受管根：{p}")
+    rel = ap.relative_to(anchor).parts
+    cur = anchor
+    for part in rel:
+        cur = cur / part
+        if os.path.lexists(native_path(cur)):
+            ident = _handle_identity(cur)
+            if ident["is_reparse"]:
+                raise ValueError(f"路径组件包含 reparse/junction/symlink，拒绝：{cur}")
+            fp = os.path.normcase(_long_path_name(ident["final_path"]))
+            expected_fp = os.path.normcase(_long_path_name(os.path.abspath(str(cur))))
+            if fp != expected_fp:
+                raise ValueError(f"路径组件真实 final_path 与预期不符（存在别名/重定向）：{cur} -> {fp}")
+        elif must_exist:
+            raise ValueError(f"路径组件不存在：{cur}")
+    return ap
+
+
+def _ensure_dir_no_reparse(ap: Path) -> dict:
+    ap = _check_path_no_reparse(ap, must_exist=False)
+    missing = []
+    cur = ap
+    while not os.path.lexists(native_path(cur)):
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if missing:
+        _check_path_no_reparse(cur, must_exist=True)
+    for target in reversed(missing):
+        try:
+            os.mkdir(native_path(target))
+        except FileExistsError:
+            pass
+        ident = _handle_identity(target)
+        if ident["is_reparse"]:
+            raise ValueError(f"新建目录立即被替换为 reparse：{target}")
+    final_ident = _handle_identity(ap)
+    if final_ident["is_reparse"]:
+        raise ValueError(f"目录为 reparse：{ap}")
+    return {k: v for k, v in final_ident.items() if k != "is_reparse"}
+
+
+def _same_identity(a: dict, b: dict) -> bool:
+    return bool(a and b and str(a.get("volume")) == str(b.get("volume"))
+                and str(a.get("file_id")) == str(b.get("file_id"))
+                and a.get("final_path") == b.get("final_path"))
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    na = os.path.normcase(os.path.abspath(str(a)))
+    nb = os.path.normcase(os.path.abspath(str(b)))
+    return na == nb or na.startswith(nb + os.sep) or nb.startswith(na + os.sep)
+
+
+# ---------------------------------------------------------------------------
+# State dir, SQLite state DB (ACID transactions, write serialization) and HMAC key
+# ---------------------------------------------------------------------------
 
 def _config_path() -> Path:
     env = os.environ.get(CONFIG_ENV)
@@ -86,17 +365,156 @@ def _config_path() -> Path:
     return Path.home() / ".erp-hygiene.json"
 
 
-def _state_dir() -> Path:
+def _state_dir(create: bool = True) -> Path:
     env = os.environ.get(STATE_DIR_ENV)
     p = Path(env).expanduser() if isinstance(env, str) and env.strip() else (Path.home() / ".workbuddy" / "protocol-state" / "hygiene")
-    p.mkdir(parents=True, exist_ok=True)
+    if create:
+        p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _mac_key() -> bytes:
+    key_file = _state_dir() / "owner-mac.key"
+    if key_file.is_file():
+        raw = key_file.read_bytes()
+        if len(raw) >= 32:
+            return raw
+    raw = os.urandom(32)
+    _state_dir().mkdir(parents=True, exist_ok=True)
+    tmp = key_file.with_name(key_file.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}")
+    tmp.write_bytes(raw)
+    try:
+        os.chmod(str(tmp), 0o600)
+    except OSError:
+        pass
+    try:
+        os.replace(str(tmp), str(key_file))
+    except OSError:
+        if key_file.is_file() and len(key_file.read_bytes()) >= 32:
+            return key_file.read_bytes()
+        raise
+    if key_file.is_file():
+        return key_file.read_bytes()
+    return raw
+
+
+def _sign_payload(payload: dict) -> str:
+    return hmac.new(_mac_key(), _canon_json(payload), hashlib.sha256).hexdigest()
+
+
+def _db_path() -> Path:
+    return _state_dir() / "hygiene_state.db"
+
+
+import threading as _threading
+_DB_INIT_LOCK = _threading.Lock()
+_DB_INITIALIZED = set()
+
+
+def _connect_db() -> sqlite3.Connection:
+    db_s = str(_db_path())
+    if db_s in _DB_INITIALIZED:
+        conn = sqlite3.connect(db_s, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+    last_exc = None
+    for attempt in range(30):
+        conn = None
+        try:
+            conn = sqlite3.connect(db_s, timeout=30.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            _init_schema(conn)
+            with _DB_INIT_LOCK:
+                _DB_INITIALIZED.add(db_s)
+            return conn
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                time.sleep(min(0.5, 0.02 * (attempt + 1)))
+                continue
+            raise
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            raise
+    raise sqlite3.OperationalError(f"无法初始化卫生状态数据库（重试后仍锁定）：{last_exc}")
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS namespaces (
+            owner_token TEXT PRIMARY KEY,
+            mac TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            norm_root TEXT NOT NULL,
+            volume TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            final_path TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            quota_bytes INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'session-temp'
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            host TEXT NOT NULL DEFAULT 'unknown',
+            state TEXT NOT NULL,
+            started_at REAL NOT NULL,
+            last_heartbeat REAL NOT NULL,
+            lease_expires_at REAL NOT NULL,
+            lease_ttl REAL NOT NULL,
+            ended_at REAL,
+            workspace TEXT,
+            PRIMARY KEY (session_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS disposable (
+            norm_path TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            task_id TEXT,
+            scratch_vol TEXT NOT NULL,
+            scratch_fid TEXT NOT NULL,
+            scratch_fp TEXT NOT NULL,
+            child_vol TEXT NOT NULL,
+            child_fid TEXT NOT NULL,
+            child_fp TEXT NOT NULL,
+            mac TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        """
+    )
 
 
 def _atomic_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_bytes(path, raw)
+
+
+def _atomic_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    with open(str(tmp), "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
     os.replace(native_path(tmp), native_path(path))
 
 
@@ -109,18 +527,26 @@ def _read_json(path: Path):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Volumes and config (HYG-09: per-segment reparse check + pinned identity)
+# ---------------------------------------------------------------------------
+
 def list_volumes() -> list[dict]:
-    """List readable local drives with real total/free bytes, sorted by free space descending."""
     vols = []
-    for code in range(ord("C"), ord("Z") + 1):
-        letter = chr(code)
-        root = Path(f"{letter}:/")
+    if os.name == "nt":
+        import string
+        candidates = [f"{c}:/" for c in string.ascii_uppercase]
+    else:
+        candidates = ["/"]
+    for r in candidates:
+        root = Path(r)
         try:
             if not root.exists():
                 continue
             u = shutil.disk_usage(str(root))
-            vols.append({"drive": f"{letter}:\\", "total_bytes": int(u.total), "free_bytes": int(u.free),
-                         "free_gib": round(u.free / 2 ** 30, 2), "used_pct": round(u.used / u.total * 100, 1)})
+            vols.append({"drive": f"{r[0]}:\\" if os.name == "nt" else "/", "total_bytes": int(u.total),
+                         "free_bytes": int(u.free), "free_gib": round(u.free / 2 ** 30, 2),
+                         "used_pct": round(u.used / u.total * 100, 1)})
         except OSError:
             continue
     if not vols:
@@ -137,7 +563,7 @@ def recommend_roots(volumes: list[dict] | None = None) -> dict:
         raise ValueError("未发现可读写磁盘卷")
     sys_drive = (os.environ.get("SystemDrive") or "C:").upper().rstrip("\\")
     non_sys = [v for v in vols if v["drive"].upper().rstrip("\\") != sys_drive]
-    chosen = (non_sys[0] if non_sys else vols[0])
+    chosen = non_sys[0] if non_sys else vols[0]
     base = Path(chosen["drive"])
     return {
         "archive_root": str(base / "ERP_Archive"),
@@ -148,10 +574,21 @@ def recommend_roots(volumes: list[dict] | None = None) -> dict:
     }
 
 
+def _validate_quota_bytes(quota_bytes) -> int:
+    if isinstance(quota_bytes, bool) or not isinstance(quota_bytes, int):
+        raise ValueError("temp_quota_bytes 必须为整数")
+    if quota_bytes < MIN_QUOTA_BYTES or quota_bytes > MAX_QUOTA_BYTES:
+        raise ValueError(f"temp_quota_bytes 必须在 [{MIN_QUOTA_BYTES} (1 MiB), {MAX_QUOTA_BYTES} (512 GiB)] 字节之间，实测={quota_bytes}")
+    return quota_bytes
+
+
 def _validate_root_dir(p_str: str, label: str) -> Path:
     if not isinstance(p_str, str) or not p_str.strip():
         raise ValueError(f"{label} 不能为空")
-    p = Path(p_str).expanduser()
+    raw = p_str.strip()
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        raise ValueError(f"{label} 不支持 UNC/网络重定向路径：{p_str}")
+    p = Path(raw).expanduser()
     if not p.is_absolute():
         raise ValueError(f"{label} 必须是绝对路径：{p_str}")
     ap = Path(os.path.abspath(str(p)))
@@ -160,7 +597,35 @@ def _validate_root_dir(p_str: str, label: str) -> Path:
         raise ValueError(f"{label} 不得指向盘根目录：{p_str}")
     if ap.name.lower() in FORBIDDEN_BASENAMES:
         raise ValueError(f"{label} 不得指向系统/个人关键目录：{p_str}")
+    _check_path_no_reparse(ap, must_exist=False)
     return ap
+
+
+def _verify_config_roots(cfg: dict, create_missing: bool = False) -> tuple[Path, Path]:
+    if not cfg or not cfg.get("archive_root") or not cfg.get("temp_root"):
+        raise ValueError("缺少 archive_root/temp_root 配置")
+    ar = _validate_root_dir(cfg["archive_root"], "归档库根目录")
+    tr = _validate_root_dir(cfg["temp_root"], "临时副本根目录")
+    if _paths_overlap(ar, tr):
+        raise ValueError(f"archive_root 与 temp_root 不得相同或互相包含：{ar} vs {tr}")
+    if create_missing:
+        ar_id = _ensure_dir_no_reparse(ar)
+        tr_id = _ensure_dir_no_reparse(tr)
+    else:
+        ar_id = _handle_identity(ar) if ar.exists() else None
+        tr_id = _handle_identity(tr) if tr.exists() else None
+        if ar_id and ar_id.get("is_reparse"):
+            raise ValueError("archive_root 为 reparse")
+        if tr_id and tr_id.get("is_reparse"):
+            raise ValueError("temp_root 为 reparse")
+    for label, path, cur_id, saved_key in (("archive_root", ar, ar_id, "archive_root_id"),
+                                           ("temp_root", tr, tr_id, "temp_root_id")):
+        saved = cfg.get(saved_key)
+        if saved and cur_id:
+            cur_clean = {k: v for k, v in cur_id.items() if k != "is_reparse"}
+            if not _same_identity(cur_clean, saved):
+                raise ValueError(f"{label} 身份在配置保存后发生改变（fileID/volume/finalPath 不符），拒绝 apply：{path}")
+    return ar, tr
 
 
 def load_config() -> dict | None:
@@ -172,24 +637,38 @@ def load_config() -> dict | None:
     out.setdefault("sweep_stale_hours", DEFAULT_STALE_HOURS)
     out.setdefault("keep_latest_releases", DEFAULT_KEEP_RELEASES)
     out.setdefault("min_free_warn_bytes", DEFAULT_MIN_FREE_WARN_BYTES)
+    out.setdefault("quota_mode", "api-enforced")
     return out
 
 
 def save_config(archive_root: str, temp_root: str, quota_gib: float = 2.0, sweep_stale_hours: int = DEFAULT_STALE_HOURS,
-                keep_latest_releases: int = DEFAULT_KEEP_RELEASES) -> dict:
+                keep_latest_releases: int = DEFAULT_KEEP_RELEASES, temp_quota_bytes: int | None = None) -> dict:
     ar = _validate_root_dir(archive_root, "归档库根目录")
     tr = _validate_root_dir(temp_root, "临时副本根目录")
-    if quota_gib <= 0 or quota_gib > 512:
-        raise ValueError("单任务临时配额须在 (0, 512] GiB 之间")
-    if sweep_stale_hours < 1:
-        raise ValueError("孤儿目录清理阈值不得小于 1 小时")
-    ar.mkdir(parents=True, exist_ok=True)
-    tr.mkdir(parents=True, exist_ok=True)
+    if _paths_overlap(ar, tr):
+        raise ValueError("archive_root 与 temp_root 不得相同或互相包含")
+    if temp_quota_bytes is not None:
+        qb = _validate_quota_bytes(temp_quota_bytes)
+    else:
+        if isinstance(quota_gib, bool) or not isinstance(quota_gib, (int, float)) or not math.isfinite(float(quota_gib)):
+            raise ValueError("quota_gib 必须为有限数值")
+        qb = _validate_quota_bytes(int(round(float(quota_gib) * (1024 ** 3))))
+    if isinstance(sweep_stale_hours, bool) or not isinstance(sweep_stale_hours, (int, float)) or sweep_stale_hours < 1 or sweep_stale_hours > 24 * 365:
+        raise ValueError("孤儿目录清理阈值 sweep_stale_hours 须在 [1, 8760] 小时之间")
+    if isinstance(keep_latest_releases, bool) or not isinstance(keep_latest_releases, int) or keep_latest_releases < 1 or keep_latest_releases > 100:
+        raise ValueError("keep_latest_releases 须在 [1, 100] 之间")
+    ar_id = _ensure_dir_no_reparse(ar)
+    tr_id = _ensure_dir_no_reparse(tr)
     cfg = {
-        "version": 1, "configured": True, "archive_root": str(ar), "temp_root": str(tr),
-        "temp_quota_bytes": int(quota_gib * (1024 ** 3)),
+        "version": 2, "schema": 2, "configured": True, "archive_root": str(ar), "temp_root": str(tr),
+        "archive_root_id": ar_id, "temp_root_id": tr_id,
+        "temp_quota_bytes": qb,
+        "quota_mode": "api-enforced",
+        "quota_enforced_entry": "session_hygiene.write_temp_file / CLI write-temp (SQLite BEGIN IMMEDIATE atomic cross-process limit)",
+        "quota_unintercepted_writes": "UNVERIFIABLE（宿主 shell/第三方工具直接写入不走本引擎写入口时不声称已强制拦截；PreToolUse 可拦截写工具做辅助核验但宿主 fail-open 时不作唯一安全层）",
         "sweep_stale_hours": int(sweep_stale_hours),
-        "keep_latest_releases": max(1, int(keep_latest_releases)),
+        "lease_ttl_seconds": max(MIN_LEASE_TTL_SECONDS, int(sweep_stale_hours) * 3600),
+        "keep_latest_releases": int(keep_latest_releases),
         "min_free_warn_bytes": DEFAULT_MIN_FREE_WARN_BYTES,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -198,9 +677,8 @@ def save_config(archive_root: str, temp_root: str, quota_gib: float = 2.0, sweep
 
 
 def configure_interactive(archive_root=None, temp_root=None, quota_gib=None, io_in=None, io_out=None) -> dict:
-    """Interactive when no explicit roots given: print real volume free space, ask user to choose."""
     if archive_root and temp_root:
-        return save_config(archive_root, temp_root, quota_gib or 2.0)
+        return save_config(archive_root, temp_root, quota_gib if quota_gib is not None else 2.0)
     io_in = io_in or sys.stdin
     io_out = io_out or sys.stdout
     if not getattr(io_in, "isatty", lambda: False)():
@@ -224,241 +702,753 @@ def configure_interactive(archive_root=None, temp_root=None, quota_gib=None, io_
     return save_config(ar, tr, q)
 
 
+# ---------------------------------------------------------------------------
+# Session registry (lease / heartbeat / ended) and HMAC owner credentials
+# ---------------------------------------------------------------------------
+
+def _session_dir_name(task_id: str, session_id: str) -> str:
+    full_digest = hashlib.sha256(_canon_json([str(task_id), str(session_id)])).hexdigest()[:24]
+    prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(task_id)).strip("-.")[:20] or "task"
+    return f"{prefix}-{full_digest}"
+
+
 def session_dir_for(task_id: str, session_id: str, cfg: dict | None = None) -> Path:
-    cfg = cfg or load_config()
+    cfg = cfg if cfg is not None else load_config()
     base = Path(cfg["temp_root"]) if cfg and cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
-    return base / f"{_safe_slug(task_id)}-{_sha8(session_id)}"
+    return base / _session_dir_name(task_id, session_id)
 
 
 def _owner_path(d: Path) -> Path:
     return d / OWNER_FILE
 
 
+def _namespace_ledger_row(token: str) -> dict | None:
+    conn = _connect_db()
+    try:
+        row = conn.execute("SELECT * FROM namespaces WHERE owner_token=?", (str(token),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def _valid_owner(d: Path, expected_session: str | None = None) -> dict | None:
     doc = _read_json(_owner_path(d))
-    if not doc:
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("schema") != OWNER_SCHEMA or doc.get("version") != OWNER_SCHEMA:
         return None
     tok = doc.get("owner_token")
     sid = doc.get("session_id")
-    if not isinstance(tok, str) or len(tok) < 16 or not isinstance(sid, str) or not sid.strip():
+    tid = doc.get("task_id")
+    mac = doc.get("mac")
+    gen = doc.get("generation")
+    if not all(isinstance(x, str) and x for x in (tok, sid, tid, mac, gen)):
+        return None
+    if not isinstance(mac, str) or len(mac) != 64 or len(tok) != 32:
         return None
     if expected_session is not None and sid != expected_session:
+        return None
+    unsigned = {k: v for k, v in doc.items() if k != "mac"}
+    try:
+        expected_mac = _sign_payload(unsigned)
+    except OSError:
+        return None
+    if not hmac.compare_digest(expected_mac, mac):
+        return None
+    try:
+        live = _handle_identity(d)
+    except OSError:
+        return None
+    if live.get("is_reparse"):
+        return None
+    norm_root = os.path.normcase(os.path.abspath(str(d)))
+    if doc.get("root") != norm_root:
+        return None
+    if str(live["volume"]) != str(doc.get("root_volume")) or str(live["file_id"]) != str(doc.get("root_file_id")):
+        return None
+    row = _namespace_ledger_row(tok)
+    if not row:
+        return None
+    if (row["mac"] != mac or row["task_id"] != tid or row["session_id"] != sid
+            or row["generation"] != gen or row["norm_root"] != norm_root
+            or str(row["volume"]) != str(live["volume"]) or str(row["file_id"]) != str(live["file_id"])):
         return None
     return doc
 
 
-def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: dict | None = None) -> dict:
-    if not task_id or not session_id:
-        raise ValueError("task_id 与 session_id 均须非空")
-    cfg = cfg if cfg is not None else (load_config() or {})
-    d = session_dir_for(task_id, session_id, cfg)
-    d.mkdir(parents=True, exist_ok=True)
-    existing = _valid_owner(d)
-    if existing and existing.get("session_id") == session_id:
-        token = existing["owner_token"]
+def _register_lease(conn: sqlite3.Connection, session_id: str, task_id: str, host: str, workspace: str | None, lease_ttl: float, now: float) -> None:
+    row = conn.execute("SELECT state, lease_ttl FROM sessions WHERE session_id=? AND task_id=?", (session_id, task_id)).fetchone()
+    if row and row["state"] == "ended":
+        return
+    if row:
+        conn.execute("UPDATE sessions SET last_heartbeat=?, lease_expires_at=?, lease_ttl=? WHERE session_id=? AND task_id=?",
+                     (now, now + lease_ttl, lease_ttl, session_id, task_id))
     else:
-        token = uuid.uuid4().hex
-        _atomic_json(_owner_path(d), {
-            "version": 1, "owner_token": token, "task_id": str(task_id), "session_id": str(session_id),
-            "created_at": _now(), "root": str(d),
-        })
+        conn.execute(
+            "INSERT INTO sessions(session_id, task_id, host, state, started_at, last_heartbeat, lease_expires_at, lease_ttl, ended_at, workspace) "
+            "VALUES(?,?,?,'active',?,?,?,?,NULL,?)",
+            (session_id, task_id, host or "unknown", now, now, now + lease_ttl, lease_ttl, workspace),
+        )
+
+
+def heartbeat(session_id: str, task_id: str | None = None, host: str = "unknown", workspace: Path | None = None) -> bool:
+    now = _now()
+    cfg = load_config() or {}
+    ttl = float(cfg.get("lease_ttl_seconds") or max(MIN_LEASE_TTL_SECONDS, float(cfg.get("sweep_stale_hours") or DEFAULT_STALE_HOURS) * 3600))
+    conn = _connect_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if task_id:
+            _register_lease(conn, str(session_id), str(task_id), host, str(workspace) if workspace else None, ttl, now)
+            ok = True
+        else:
+            rows = conn.execute("SELECT task_id, state FROM sessions WHERE session_id=?", (str(session_id),)).fetchall()
+            active_rows = [r for r in rows if r["state"] != "ended"]
+            for r in active_rows:
+                conn.execute("UPDATE sessions SET last_heartbeat=?, lease_expires_at=?, host=? WHERE session_id=? AND task_id=?",
+                             (now, now + ttl, host or "unknown", str(session_id), r["task_id"]))
+            ok = bool(active_rows)
+        conn.commit()
+        return ok
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def end_session(session_id: str, task_id: str | None = None) -> dict:
+    now = _now()
+    conn = _connect_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if task_id:
+            cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND task_id=?",
+                               (now, str(session_id), str(task_id)))
+            n = cur.rowcount
+        else:
+            cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND state!='ended'",
+                               (now, str(session_id)))
+            n = cur.rowcount
+        conn.commit()
+        return {"session_id": session_id, "task_id": task_id, "ended_count": n, "ended_at": now}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: dict | None = None, host: str = "unknown") -> dict:
+    if not isinstance(task_id, str) or not task_id.strip() or not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("task_id 与 session_id 均须非空字符串")
+    if cfg is None:
+        cfg = load_config() or {}
+    if cfg.get("archive_root") and cfg.get("temp_root"):
+        _verify_config_roots(cfg, create_missing=True)
+        troot = Path(cfg["temp_root"])
+    else:
+        troot = Path(cfg.get("temp_root") or (Path(tempfile.gettempdir()) / "erp-run"))
+        _ensure_dir_no_reparse(troot)
+    quota_bytes = _validate_quota_bytes(int(cfg.get("temp_quota_bytes") or DEFAULT_QUOTA_BYTES))
+    lease_ttl = float(cfg.get("lease_ttl_seconds") or max(MIN_LEASE_TTL_SECONDS, float(cfg.get("sweep_stale_hours") or DEFAULT_STALE_HOURS) * 3600))
+
+    d = session_dir_for(task_id, session_id, {**cfg, "temp_root": str(troot)})
+    now = _now()
+    norm_root = os.path.normcase(os.path.abspath(str(d)))
+
+    conn = _connect_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if os.path.lexists(native_path(d)):
+            if _is_reparse(d):
+                raise ValueError(f"命名空间目录为 reparse，拒绝重用：{d}")
+            existing = _valid_owner(d, session_id)
+            if not existing or existing.get("task_id") != task_id or existing.get("session_id") != session_id:
+                raise ValueError(f"命名空间碰撞或目录非本任务持有，拒绝重用：{d} (expected task={task_id}, session={session_id})")
+            token = existing["owner_token"]
+            generation = existing["generation"]
+            is_new = False
+        else:
+            os.mkdir(native_path(d))
+            ident = _handle_identity(d)
+            if ident["is_reparse"]:
+                raise ValueError("新建命名空间目录为 reparse")
+            token = uuid.uuid4().hex
+            generation = uuid.uuid4().hex[:16]
+            created_at = now
+            unsigned = {
+                "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "session-temp",
+                "owner_token": token, "task_id": str(task_id), "session_id": str(session_id),
+                "generation": generation, "created_at": created_at,
+                "root": norm_root, "root_final_path": ident["final_path"],
+                "root_volume": str(ident["volume"]), "root_file_id": str(ident["file_id"]),
+                "quota_bytes": quota_bytes,
+            }
+            owner_doc = {**unsigned, "mac": _sign_payload(unsigned)}
+            _atomic_json(_owner_path(d), owner_doc)
+            if _read_json(_owner_path(d)) != owner_doc:
+                raise RuntimeError("owner marker 写后读回不一致")
+            conn.execute(
+                "INSERT INTO namespaces(owner_token, mac, task_id, session_id, norm_root, volume, file_id, final_path, generation, created_at, quota_bytes, kind) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (token, owner_doc["mac"], str(task_id), str(session_id), norm_root, str(ident["volume"]),
+                 str(ident["file_id"]), ident["final_path"], generation, created_at, quota_bytes, "session-temp"),
+            )
+            is_new = True
+        _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
     if work is not None:
-        work = Path(work)
-        if work.is_dir():
-            _atomic_json(work / ".protocol-state" / "hygiene-session.json", {
-                "task_id": str(task_id), "session_id": str(session_id), "temp_dir": str(d), "owner_token": token,
-            })
-    return {"temp_dir": str(d), "owner_token": token,
-            "archive_root": cfg.get("archive_root"), "temp_quota_bytes": int(cfg.get("temp_quota_bytes") or DEFAULT_QUOTA_BYTES)}
+        w = Path(work)
+        w.mkdir(parents=True, exist_ok=True)
+        _atomic_json(w / ".protocol-state" / "hygiene-session.json", {
+            "schema": OWNER_SCHEMA, "task_id": str(task_id), "session_id": str(session_id),
+            "temp_dir": str(d), "namespace_norm_root": norm_root,
+        })
+    return {
+        "temp_dir": str(d), "owner_token": token, "generation": generation, "is_new": is_new,
+        "archive_root": cfg.get("archive_root"), "temp_quota_bytes": quota_bytes,
+        "quota_mode": "api-enforced (write_temp_file); unintercepted host writes UNVERIFIABLE",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Disposable .scratch management (HYG-01 + HYG-11: no retroactive claim, pinned handles)
+# ---------------------------------------------------------------------------
+
+def _normalize_scratch_rel(rel: str) -> str:
+    s = str(rel).replace("\\", "/").strip().strip("/")
+    if s.startswith(".scratch/"):
+        sub = s[len(".scratch/"):]
+    else:
+        sub = s
+    if not sub or "/" in sub or sub in (".", "..") or sub.lower() in FORBIDDEN_BASENAMES:
+        raise ValueError(f"只允许 .scratch 下的一级子目录名（无分隔符/非系统目录）：{rel}")
+    return f".scratch/{sub}"
+
+
+def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str | None = None) -> dict:
+    """Create a NEW disposable directory under work/.scratch with pinned handle identity."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("session_id 必须非空")
+    work_abs = Path(os.path.abspath(str(work)))
+    key = _normalize_scratch_rel(rel_path)
+    child_name = key.split("/", 1)[1]
+    scratch = work_abs / ".scratch"
+    _ensure_dir_no_reparse(work_abs)
+    scratch_ident = _ensure_dir_no_reparse(scratch)
+    child = scratch / child_name
+    now = _now()
+
+    if os.path.lexists(native_path(child)):
+        if _is_reparse(child):
+            raise ValueError(f"目标已存在且为 reparse：{child}")
+        row = _disposable_ledger_row(os.path.normcase(os.path.abspath(str(child))))
+        if row and row["session_id"] == session_id:
+            meta = {
+                "session_id": row["session_id"],
+                "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
+                "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
+            }
+            live_ok, _why = _verify_disposable_entry(work_abs, key, session_id, meta)
+            if live_ok and _valid_owner(child, session_id):
+                return {"rel": key, "path": str(child), "already_owned": True}
+        raise ValueError(f"拒绝登记或占用预存非空/未归属目录（本函数只创建本session全新目录）：{child}")
+
+    os.mkdir(native_path(child))
+    try:
+        child_ident = _handle_identity(child)
+        if child_ident["is_reparse"]:
+            raise TransactionIdentityError("新建子目录为 reparse")
+        mac_doc_base = {
+            "schema": 2, "kind": "scratch-disposable", "session_id": str(session_id),
+            "task_id": str(task_id or ""), "rel": key, "created_at": now,
+            "scratch_root_id": scratch_ident, "child_id": child_ident,
+        }
+        entry_mac = _sign_payload(mac_doc_base)
+        token = uuid.uuid4().hex
+        unsigned_owner = {
+            "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "scratch-disposable",
+            "owner_token": token, "task_id": str(task_id or ""), "session_id": str(session_id),
+            "generation": uuid.uuid4().hex[:16], "created_at": now,
+            "root": os.path.normcase(os.path.abspath(str(child))),
+            "root_final_path": child_ident["final_path"],
+            "root_volume": str(child_ident["volume"]), "root_file_id": str(child_ident["file_id"]),
+            "quota_bytes": DEFAULT_QUOTA_BYTES, "disposable_mac": entry_mac,
+        }
+        owner_doc = {**unsigned_owner, "mac": _sign_payload(unsigned_owner)}
+        _atomic_json(_owner_path(child), owner_doc)
+
+        conn = _connect_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR REPLACE INTO disposable(norm_path, session_id, task_id, scratch_vol, scratch_fid, scratch_fp, child_vol, child_fid, child_fp, mac, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (os.path.normcase(os.path.abspath(str(child))), str(session_id), str(task_id or ""),
+                 str(scratch_ident["volume"]), str(scratch_ident["file_id"]), scratch_ident["final_path"],
+                 str(child_ident["volume"]), str(child_ident["file_id"]), child_ident["final_path"], entry_mac, now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO namespaces(owner_token, mac, task_id, session_id, norm_root, volume, file_id, final_path, generation, created_at, quota_bytes, kind) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (token, owner_doc["mac"], str(task_id or ""), str(session_id), os.path.normcase(os.path.abspath(str(child))),
+                 str(child_ident["volume"]), str(child_ident["file_id"]), child_ident["final_path"],
+                 owner_doc["generation"], now, DEFAULT_QUOTA_BYTES, "scratch-disposable"),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        owned_path = work_abs / ".protocol-state" / "hygiene-owned.json"
+        doc = _read_json(owned_path) or {"schema": 2, "items": {}}
+        doc.setdefault("schema", 2)
+        doc.setdefault("items", {})[key] = {
+            "session_id": str(session_id), "task_id": str(task_id or ""), "created_at": now,
+            "scratch_root_id": scratch_ident, "child_id": child_ident, "mac": entry_mac,
+        }
+        _atomic_json(owned_path, doc)
+        return {"rel": key, "path": str(child), "already_owned": False, "mac": entry_mac}
+    except Exception:
+        try:
+            if child.exists():
+                for f in list(os.scandir(native_path(child))):
+                    if f.name == OWNER_FILE:
+                        os.unlink(native_path(Path(child) / OWNER_FILE))
+                if not list(os.scandir(native_path(child))):
+                    os.rmdir(native_path(child))
+        except OSError:
+            pass
+        raise
+
+
+def _disposable_ledger_row(norm_path: str) -> dict | None:
+    conn = _connect_db()
+    try:
+        row = conn.execute("SELECT * FROM disposable WHERE norm_path=?", (norm_path,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _verify_disposable_entry(work_abs: Path, key: str, expected_session: str | None, meta: dict) -> tuple[bool, str]:
+    """Re-verify pinned .scratch root and child handle identities without resolve-then-compare."""
+    if not isinstance(meta, dict):
+        return False, "元数据非对象"
+    sid = meta.get("session_id")
+    if not sid or (expected_session is not None and sid != expected_session):
+        return False, "session_id 不匹配"
+    scratch = work_abs / ".scratch"
+    child = scratch / key.split("/", 1)[1]
+    srid = meta.get("scratch_root_id")
+    cid = meta.get("child_id")
+    if not srid or not cid:
+        return False, "缺少根/子目录身份记录"
+    ok_root, why_root = _identity_matches(scratch, srid)
+    if not ok_root:
+        return False, f".scratch 根身份已变化或含 reparse：{why_root}"
+    try:
+        work_ident = _handle_identity(work_abs)
+    except OSError as exc:
+        return False, f"work 句柄打开失败：{exc}"
+    if os.path.normcase(srid["final_path"]) != os.path.normcase(os.path.join(work_ident["final_path"], ".scratch")):
+        return False, ".scratch final_path 不在当前 work 目录下（存在链接重定向）"
+    ok_child, why_child = _identity_matches(child, cid)
+    if not ok_child:
+        return False, f"子目录身份已变化或含 reparse：{why_child}"
+    if os.path.normcase(os.path.join(srid["final_path"], os.path.basename(child))) != os.path.normcase(cid["final_path"]):
+        return False, "子目录 final_path 不是 .scratch 根的直接子目录"
+
+    norm_p = os.path.normcase(os.path.abspath(str(child)))
+    row = _disposable_ledger_row(norm_p)
+    if not row:
+        return False, "独立 SQLite disposable 台账无签发记录"
+    if (str(row["session_id"]) != str(sid) or str(row["scratch_fid"]) != str(srid["file_id"])
+            or str(row["scratch_vol"]) != str(srid["volume"]) or str(row["child_fid"]) != str(cid["file_id"])
+            or str(row["child_vol"]) != str(cid["volume"])):
+        return False, "SQLite disposable 台账身份与登记不一致"
+    return True, ""
 
 
 def register_disposable(work: Path, rel_paths: list[str], session_id: str) -> list[str]:
-    work = Path(work).resolve()
-    scratch_real = Path(os.path.realpath(str(work / ".scratch")))
-    owned_path = work / ".protocol-state" / "hygiene-owned.json"
-    doc = _read_json(owned_path) or {"items": {}}
+    """Register disposable dirs — ONLY ones already created by this session via create_disposable."""
+    work_abs = Path(os.path.abspath(str(work)))
+    if not isinstance(rel_paths, list) or not rel_paths:
+        raise ValueError("rel_paths 必须为非空数组")
+    scratch = work_abs / ".scratch"
+    if not scratch.is_dir() or _is_reparse(scratch):
+        raise ValueError(".scratch 不存在或为 reparse，拒绝登记")
     added = []
     for rel in rel_paths:
-        p = (work / rel).resolve()
-        if p == scratch_real or Path(os.path.realpath(str(p.parent))) != scratch_real:
-            raise ValueError(f"只允许登记 .scratch 下的一级子目录为 disposable，拒绝：{rel}")
-        key = p.relative_to(work).as_posix()
-        doc["items"][key] = {"session_id": str(session_id), "registered_at": _now()}
+        key = _normalize_scratch_rel(rel)
+        child = work_abs / key
+        norm_p = os.path.normcase(os.path.abspath(str(child)))
+        row = _disposable_ledger_row(norm_p)
+        if not row or str(row["session_id"]) != str(session_id):
+            raise ValueError(f"拒绝追认非本 session 通过 create_disposable 创建的目录（预存目录/他人 session 目录）：{rel}")
+        ok, why = _verify_disposable_entry(work_abs, key, session_id, {
+            "session_id": row["session_id"],
+            "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
+            "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
+        })
+        if not ok:
+            raise ValueError(f"目录身份或归属校验失败（{rel}）：{why}")
+        owned_path = work_abs / ".protocol-state" / "hygiene-owned.json"
+        doc = _read_json(owned_path) or {"schema": 2, "items": {}}
+        doc.setdefault("items", {})[key] = {
+            "session_id": str(session_id), "task_id": row["task_id"], "created_at": row["created_at"],
+            "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
+            "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
+            "mac": row["mac"],
+        }
+        _atomic_json(owned_path, doc)
         added.append(key)
-    _atomic_json(owned_path, doc)
     return added
 
 
-def _canon_no_leaf_real(target: Path) -> Path:
-    p = Path(target)
-    parent_real = Path(os.path.normcase(os.path.realpath(str(p.parent))))
-    return parent_real / os.path.normcase(p.name)
+# ---------------------------------------------------------------------------
+# Native deletion (never swallow errors) and real space accounting (HYG-12, HYG-19)
+# ---------------------------------------------------------------------------
+
+def _win_allocated_and_links(p: Path) -> tuple[int, int]:
+    """Return (allocation_size_bytes, number_of_links) via GetFileInformationByHandleEx(FileStandardInfo)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    FILE_SHARE_DELETE = 0x4
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.CreateFileW(native_path(p), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None)
+    invalid = wintypes.HANDLE(-1).value
+    if h in (None, invalid):
+        raise OSError(f"CreateFileW for allocation info failed (winerror={ctypes.get_last_error()})")
+    try:
+        buf = ctypes.create_string_buffer(32)
+        if not k32.GetFileInformationByHandleEx(h, 1, buf, 32):
+            raise OSError(f"GetFileInformationByHandleEx failed (winerror={ctypes.get_last_error()})")
+        alloc, _eof, links, _del, _dir = struct.unpack_from("<QQIBB", buf.raw[:22], 0)
+        return int(alloc), int(links)
+    finally:
+        k32.CloseHandle(h)
 
 
-def assert_safe_target(root_bound: Path, target: Path) -> Path:
-    """Guard against root deletion, reparse traversal and deleting protected user/system folders."""
-    root_abs = Path(os.path.normcase(os.path.realpath(str(root_bound))))
-    tgt_abs = _canon_no_leaf_real(Path(target))
-    if tgt_abs == root_abs or tgt_abs.anchor == str(tgt_abs):
-        raise ValueError(f"拒绝删除根目录或越界路径：{target}")
-    anchor = Path(tgt_abs.anchor)
-    if len(tgt_abs.parts) < 3:
-        raise ValueError(f"拒绝删除深度过浅的路径：{target}")
-    if tgt_abs.name.lower() in FORBIDDEN_BASENAMES:
-        raise ValueError(f"拒绝删除系统/个人关键目录名：{target}")
-    # Parent's realpath must stay inside root_bound's realpath (links are only unlinked, never entered)
-    parent_real = os.path.normcase(os.path.realpath(str(tgt_abs.parent)))
-    root_real = os.path.normcase(os.path.realpath(str(root_abs)))
-    if parent_real != root_real and not parent_real.startswith(root_real + os.sep):
-        raise ValueError(f"目标父目录不在授权根内：{target}")
-    # Intermediate path components between root and target must not be reparse points
-    rel_parts = tgt_abs.relative_to(root_abs).parts
-    cur = root_abs
-    for part in rel_parts[:-1]:
-        cur = cur / part
-        if os.path.lexists(native_path(cur)) and _is_reparse(cur):
-            raise ValueError(f"路径中间包含符号链接/junction，拒绝穿越：{cur}")
-    return tgt_abs
-
-
-def remove_tree_native(path: Path) -> tuple[int, int]:
-    """Permanently delete a file/tree without shutil.rmtree (bypasses Recycle-Bin rmtree hooks).
-
-    Returns (files_removed, logical_bytes_removed). Never follows junctions/symlinks.
-    """
-    p = Path(native_path(path))
-    if not os.path.lexists(str(p)):
-        return (0, 0)
-    if _is_reparse(path) or not os.path.isdir(str(p)):
+def measure_space(path: Path) -> dict:
+    """Measure logical and allocated bytes deduplicating hardlinks by (volume, file_id)."""
+    p = Path(path)
+    if not os.path.lexists(native_path(p)):
+        return {"exists": False, "logical_bytes": 0, "allocated_bytes": 0, "allocated_status": "OK",
+                "files": 0, "hardlinks_deduped": 0}
+    logical = 0
+    allocated = 0
+    files = 0
+    hardlinks = 0
+    alloc_ok = True
+    seen_ids = set()
+    targets = []
+    if _is_reparse(p):
+        st = os.lstat(native_path(p))
+        return {"exists": True, "logical_bytes": int(st.st_size), "allocated_bytes": int(st.st_size),
+                "allocated_status": "UNVERIFIABLE_LINK", "files": 1, "hardlinks_deduped": 0}
+    if os.path.isfile(native_path(p)) or not os.path.isdir(native_path(p)):
+        targets = [str(p)]
+    else:
+        stack = [native_path(p)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                            if getattr(st, "st_file_attributes", 0) & REPARSE_ATTR or stat.S_ISLNK(st.st_mode):
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            else:
+                                targets.append(e.path)
+                        except OSError:
+                            alloc_ok = False
+            except OSError:
+                alloc_ok = False
+    for tp in targets:
         try:
-            sz = os.lstat(str(p)).st_size if not _is_reparse(path) else 0
+            st = os.lstat(native_path(tp))
+            logical += int(st.st_size)
+            files += 1
+            if os.name == "nt":
+                ident = _handle_identity(Path(tp))
+                key = (ident["volume"], ident["file_id"])
+                ab, _links = _win_allocated_and_links(Path(tp))
+            else:
+                key = (int(st.st_dev), int(st.st_ino))
+                blocks = getattr(st, "st_blocks", None)
+                if blocks is None:
+                    raise OSError("st_blocks unavailable")
+                ab = int(blocks) * 512
+            if key in seen_ids:
+                hardlinks += 1
+                continue
+            seen_ids.add(key)
+            allocated += int(ab)
         except OSError:
-            sz = 0
-        os.unlink(str(p))
-        return (1, sz)
+            alloc_ok = False
+    return {
+        "exists": True, "logical_bytes": logical,
+        "allocated_bytes": allocated if alloc_ok else None,
+        "allocated_status": "OK" if alloc_ok else "UNVERIFIABLE",
+        "files": files, "hardlinks_deduped": hardlinks,
+    }
 
-    files_n = 0
-    bytes_n = 0
-    # Post-order iterative walk; directories appended in LIFO order with visited flag
+
+def dir_logical_bytes(p: Path, max_files: int = 500000) -> int:
+    return measure_space(p)["logical_bytes"]
+
+
+def _volume_free_map(paths: list[Path]) -> dict:
+    drives = set()
+    for p in paths:
+        ap = Path(os.path.abspath(str(p)))
+        drives.add(str(ap.anchor or "/"))
+    out = {}
+    for d in sorted(drives):
+        try:
+            out[d] = int(shutil.disk_usage(d).free)
+        except OSError:
+            out[d] = None
+    return out
+
+
+def remove_tree_report(path: Path) -> dict:
+    """Permanently delete file/tree natively WITHOUT swallowing failures."""
+    p = Path(native_path(path))
+    report = {"path": str(path), "ok": False, "files_removed": 0, "logical_bytes_removed": 0,
+              "errors": [], "exists_after": None}
+    if not os.path.lexists(str(p)):
+        report.update(ok=True, exists_after=False)
+        return report
+    if _is_reparse(Path(str(path))) or not os.path.isdir(str(p)):
+        try:
+            st = os.lstat(str(p))
+            is_rep = _is_reparse(Path(str(p)))
+            sz = st.st_size
+            try:
+                os.unlink(str(p))
+            except OSError:
+                if is_rep and stat.S_ISDIR(st.st_mode):
+                    os.rmdir(str(p))
+                else:
+                    raise
+            report["files_removed"] = 1
+            report["logical_bytes_removed"] = 0 if is_rep else int(sz)
+        except OSError as exc:
+            report["errors"].append({"path": str(p), "op": "unlink", "error": f"{type(exc).__name__}: {exc}"})
+        report["exists_after"] = os.path.lexists(str(p))
+        report["ok"] = (not report["errors"]) and (not report["exists_after"])
+        return report
+
+    root_str_p = str(p)
+    owner_marker_norm = os.path.normcase(os.path.join(root_str_p, OWNER_FILE))
     stack = [(str(p), False)]
     while stack:
         cur, visited = stack.pop()
         if visited:
             try:
                 os.rmdir(cur)
-            except OSError:
-                pass
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 2 and getattr(exc, "errno", None) != 2:
+                    report["errors"].append({"path": cur, "op": "rmdir", "error": f"{type(exc).__name__}: {exc}"})
             continue
-        stack.append((cur, True))
+        if cur != root_str_p:
+            stack.append((cur, True))
         try:
             with os.scandir(cur) as it:
                 entries = list(it)
-        except OSError:
+        except OSError as exc:
+            report["errors"].append({"path": cur, "op": "scandir", "error": f"{type(exc).__name__}: {exc}"})
             continue
         for e in entries:
+            if cur == root_str_p and os.path.normcase(e.path) == owner_marker_norm:
+                # Defer owner credential marker to the VERY LAST payload deletion (only if zero errors)
+                continue
             ep = e.path
             try:
                 st = e.stat(follow_symlinks=False)
-                is_rep = bool(getattr(st, "st_file_attributes", 0) & 0x400) or stat.S_ISLNK(st.st_mode)
+                is_rep = bool(getattr(st, "st_file_attributes", 0) & REPARSE_ATTR) or stat.S_ISLNK(st.st_mode)
                 if is_rep:
-                    os.unlink(ep)
-                elif e.is_dir(follow_symlinks=False):
+                    removed_link = False
+                    for op in (lambda: os.unlink(ep), lambda: os.rmdir(ep)):
+                        try:
+                            op()
+                            removed_link = True
+                            break
+                        except OSError:
+                            continue
+                    if not removed_link:
+                        report["errors"].append({"path": ep, "op": "unlink-reparse", "error": "无法移除 reparse 链接本身"})
+                    continue
+                if e.is_dir(follow_symlinks=False):
                     stack.append((ep, False))
                 else:
-                    sz = st.st_size
+                    sz = int(st.st_size)
                     try:
                         os.unlink(ep)
                     except PermissionError:
                         try:
-                            os.chmod(ep, 0o666)
-                        except OSError:
-                            pass
-                        os.unlink(ep)
-                    files_n += 1
-                    bytes_n += sz
-            except OSError:
-                # Retry read-only remove
-                try:
-                    os.chmod(ep, 0o666)
-                    os.unlink(ep)
-                except OSError:
-                    pass
+                            os.chmod(ep, 0o600)
+                            os.unlink(ep)
+                        except OSError as exc2:
+                            report["errors"].append({"path": ep, "op": "unlink", "error": f"{type(exc2).__name__}: {exc2}"})
+                            continue
+                    except OSError as exc:
+                        report["errors"].append({"path": ep, "op": "unlink", "error": f"{type(exc).__name__}: {exc}"})
+                        continue
+                    report["files_removed"] += 1
+                    report["logical_bytes_removed"] += sz
+            except OSError as exc:
+                report["errors"].append({"path": ep, "op": "stat/unlink", "error": f"{type(exc).__name__}: {exc}"})
+    if not report["errors"] and os.path.lexists(owner_marker_norm):
+        try:
+            os.unlink(owner_marker_norm)
+            report["files_removed"] += 1
+        except OSError as exc:
+            report["errors"].append({"path": owner_marker_norm, "op": "unlink-owner-marker-last", "error": f"{type(exc).__name__}: {exc}"})
     try:
         os.rmdir(str(p))
-    except OSError:
-        pass
-    return (files_n, bytes_n)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 2 and getattr(exc, "errno", None) != 2:
+            report["errors"].append({"path": str(p), "op": "rmdir-root", "error": f"{type(exc).__name__}: {exc}"})
+    report["exists_after"] = os.path.lexists(str(p))
+    if report["exists_after"] and not any(e.get("path") == str(p) for e in report["errors"]):
+        report["errors"].append({"path": str(p), "op": "verify-absent", "error": "根目录在删除流程后仍然存在"})
+    report["ok"] = (not report["errors"]) and (not report["exists_after"])
+    return report
 
 
-def dir_logical_bytes(p: Path, max_files: int = 500000) -> int:
-    if not os.path.lexists(native_path(p)):
-        return 0
-    if not os.path.isdir(native_path(p)) or _is_reparse(p):
-        try:
-            return os.lstat(native_path(p)).st_size
-        except OSError:
-            return 0
-    total = 0
-    count = 0
-    stack = [native_path(p)]
-    while stack and count < max_files:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for e in it:
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                        if getattr(st, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(st.st_mode):
-                            continue
-                        if e.is_dir(follow_symlinks=False):
-                            stack.append(e.path)
-                        else:
-                            total += st.st_size
-                            count += 1
-                            if count >= max_files:
-                                break
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return total
+def remove_tree_native(path: Path) -> tuple[int, int]:
+    """Native delete returning (files_removed, logical_bytes); RAISES RuntimeError on any failure/residue."""
+    rep = remove_tree_report(path)
+    if not rep["ok"]:
+        raise RuntimeError(f"原生删除未完成（残留={rep['exists_after']}）：错误={rep['errors'][:5]}")
+    return rep["files_removed"], rep["logical_bytes_removed"]
 
+
+# ---------------------------------------------------------------------------
+# Safe source snapshot & active-protected release archiving (HYG-03, HYG-05)
+# ---------------------------------------------------------------------------
 
 def _dir_sha_manifest(root: Path) -> dict:
+    """No-follow SHA-256 manifest; refuses any reparse point anywhere inside root."""
+    root_abs = Path(os.path.abspath(str(root)))
     files = {}
-    for r, dirs, fns in os.walk(str(root)):
-        dirs[:] = sorted(d for d in dirs if not _is_reparse(Path(r) / d))
-        for fn in sorted(fns):
-            fp = Path(r) / fn
-            if _is_reparse(fp) or not fp.is_file():
-                continue
-            h = hashlib.sha256()
-            with open(fp, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                    h.update(chunk)
-            files[fp.relative_to(root).as_posix()] = {"sha256": h.hexdigest(), "bytes": fp.stat().st_size}
-    return files
+    stack = [root_abs]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(os.scandir(native_path(cur)))
+        except OSError as exc:
+            raise RuntimeError(f"无法扫描目录 {cur}：{exc}")
+        for e in entries:
+            ep = Path(e.path)
+            st = e.stat(follow_symlinks=False)
+            if getattr(st, "st_file_attributes", 0) & REPARSE_ATTR or stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"目录内含 junction/symlink/reparse 点，拒绝递归复制：{ep}")
+            if e.is_dir(follow_symlinks=False):
+                stack.append(ep)
+            else:
+                h = hashlib.sha256()
+                with open(native_path(ep), "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+                files[ep.relative_to(root_abs).as_posix()] = {"sha256": h.hexdigest(), "bytes": st.st_size}
+    return dict(sorted(files.items()))
+
+
+def _safe_copy_tree_staging(src: Path, dst_parent: Path, dst_name: str) -> tuple[Path, dict]:
+    """Pre-scan src (no-follow) BEFORE any write, copy into unique staging in dst_parent, verify SHA, atomic rename."""
+    src_abs = Path(os.path.abspath(str(src)))
+    _check_path_no_reparse(src_abs, must_exist=True)
+    if not src_abs.is_dir():
+        raise ValueError(f"源目录不存在：{src_abs}")
+    src_manifest = _dir_sha_manifest(src_abs)
+    dst_parent_abs = Path(os.path.abspath(str(dst_parent)))
+    _ensure_dir_no_reparse(dst_parent_abs)
+    final_dst = dst_parent_abs / dst_name
+    if os.path.lexists(native_path(final_dst)):
+        raise ValueError(f"归档目标已存在，拒绝覆盖：{final_dst}")
+    staging = dst_parent_abs / f".staging-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    try:
+        staging.mkdir()
+        for rel, meta in src_manifest.items():
+            s = src_abs / rel
+            d = staging / rel
+            d.parent.mkdir(parents=True, exist_ok=True)
+            if _is_reparse(s) or _is_reparse(s.parent):
+                raise ValueError(f"复制期间源路径出现 reparse：{s}")
+            with open(native_path(s), "rb") as rf, open(native_path(d), "wb") as wf:
+                shutil.copyfileobj(rf, wf, length=1024 * 1024)
+            if d.stat().st_size != meta["bytes"]:
+                raise RuntimeError(f"复制字节数不一致：{rel}")
+        staging_manifest = _dir_sha_manifest(staging)
+        if staging_manifest != src_manifest:
+            raise RuntimeError("staging 副本与源目录 SHA-256 清单不一致")
+        os.rename(native_path(staging), native_path(final_dst))
+        if _dir_sha_manifest(final_dst) != src_manifest:
+            raise RuntimeError("原子提交后目标 SHA-256 清单不一致")
+        return final_dst, src_manifest
+    except Exception:
+        if os.path.lexists(native_path(staging)):
+            remove_tree_report(staging)
+        if os.path.lexists(native_path(final_dst)):
+            remove_tree_report(final_dst)
+        raise
 
 
 def snapshot_source(src: Path, archive_root: Path, label: str) -> dict:
-    src = Path(src).resolve()
-    if not src.is_dir():
+    src_abs = Path(os.path.abspath(str(src)))
+    _check_path_no_reparse(src_abs, must_exist=True)
+    if not src_abs.is_dir():
         raise ValueError(f"快照源目录不存在：{src}")
-    snap_dir = Path(archive_root) / "snapshots" / time.strftime("%Y%m%d") / f"{_safe_slug(label)}-{int(_now())}"
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    info = {"kind": None, "source": str(src), "snapshot_dir": str(snap_dir), "files": {}}
+    ar = _validate_root_dir(str(archive_root), "归档库根目录")
+    _ensure_dir_no_reparse(ar)
+    snap_base = ar / "snapshots" / time.strftime("%Y%m%d")
+    _ensure_dir_no_reparse(snap_base)
+    snap_dir = snap_base / f"{_safe_slug(label, 24)}-{int(_now())}-{uuid.uuid4().hex[:6]}"
+    snap_dir.mkdir()
+    info = {"kind": None, "source": str(src_abs), "snapshot_dir": str(snap_dir), "files": {}}
 
-    # Record uncommitted status (never delete uncommitted source!)
-    if (src / ".git").exists():
-        try:
-            st = subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
-            (snap_dir / "UNCOMMITTED_STATUS.txt").write_text(st.stdout or "", encoding="utf-8")
-            hd = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
-            info["git_head"] = (hd.stdout or "").strip()
-        except Exception as exc:
-            info["git_status_note"] = f"git status 读取失败：{exc}"
+    if (src_abs / ".git").exists():
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+        st = subprocess.run(["git", "-C", str(src_abs), "status", "--porcelain"], capture_output=True, text=True, timeout=30, env=env)
+        (snap_dir / "UNCOMMITTED_STATUS.txt").write_text(st.stdout or "", encoding="utf-8")
+        hd = subprocess.run(["git", "-C", str(src_abs), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, env=env)
+        info["git_head"] = (hd.stdout or "").strip()
         bundle = snap_dir / "source.bundle"
-        b = subprocess.run(["git", "-C", str(src), "bundle", "create", str(bundle), "HEAD"], capture_output=True, text=True, timeout=120)
+        b = subprocess.run(["git", "-C", str(src_abs), "bundle", "create", str(bundle), "HEAD"], capture_output=True, text=True, timeout=120, env=env)
         if b.returncode == 0 and bundle.is_file() and bundle.stat().st_size > 0:
             info["kind"] = "git-bundle"
             info["bundle_file"] = bundle.name
@@ -466,23 +1456,22 @@ def snapshot_source(src: Path, archive_root: Path, label: str) -> dict:
             info["bundle_bytes"] = bundle.stat().st_size
 
     if info["kind"] is None:
+        manifest = _dir_sha_manifest(src_abs)
+        skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules"}
         tar_path = snap_dir / "source.tar.gz"
-        skip_dirs = {".git", "__pycache__", ".scratch", ".pytest_cache", "node_modules"}
         count = 0
         total_b = 0
         with tarfile.open(str(tar_path), "w:gz") as tf:
-            for r, dirs, fns in os.walk(str(src)):
-                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not _is_reparse(Path(r) / d))
-                for fn in sorted(fns):
-                    fp = Path(r) / fn
-                    if _is_reparse(fp) or not fp.is_file():
-                        continue
-                    rel = fp.relative_to(src).as_posix()
-                    tf.add(str(fp), arcname=rel, recursive=False)
-                    count += 1
-                    total_b += fp.stat().st_size
-                    if count <= 2000:
-                        info["files"][rel] = fp.stat().st_size
+            for rel in sorted(manifest.keys()):
+                parts = rel.split("/")
+                if parts[0] in skip_dirs or any(p == "__pycache__" for p in parts[:-1]):
+                    continue
+                fp = src_abs / rel
+                tf.add(str(fp), arcname=rel, recursive=False)
+                count += 1
+                total_b += int(manifest[rel]["bytes"])
+                if count <= 2000:
+                    info["files"][rel] = manifest[rel]["bytes"]
         info["kind"] = "tar.gz"
         info["archive_file"] = tar_path.name
         info["archive_sha256"] = hashlib.sha256(tar_path.read_bytes()).hexdigest()
@@ -490,161 +1479,508 @@ def snapshot_source(src: Path, archive_root: Path, label: str) -> dict:
         info["file_count"] = count
         info["source_logical_bytes"] = total_b
 
-    (snap_dir / "SNAPSHOT.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_json(snap_dir / "SNAPSHOT.json", info)
     return info
 
 
-def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFAULT_KEEP_RELEASES) -> dict:
-    release_dir = Path(release_dir).resolve()
-    if not release_dir.is_dir():
-        return {"archived": [], "kept": [], "note": "release_dir 不存在"}
-    subs = [p for p in release_dir.iterdir() if p.is_dir() and not _is_reparse(p)]
-    subs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    kept = [str(p) for p in subs[:max(1, int(keep))]]
+ACTIVE_STATES = {"active", "reviewing", "closure_reviewing", "await_user_review", "awaiting_user_review",
+                 "offered", "offer_held", "building", "repairing", "diagnose", "escalate", "converging"}
+
+
+def _collect_active_release_references(search_roots: list[Path], extra_references: list[str] | None = None) -> list[str]:
+    texts = []
+    seen = set()
+    names = ("CURRENT.json", "QUALITY.json", "TASK_FLOW.json", "HANDOFF.md", "MANIFEST.json",
+             "PENDING.md", "REPAIR_CONTRACT.md", "delivery-brief.json")
+    for root in search_roots:
+        try:
+            r = Path(os.path.abspath(str(root)))
+            if not r.exists():
+                continue
+            candidates = []
+            if r.is_file():
+                candidates = [r]
+            else:
+                base_depth = len(r.parts)
+                for dirpath, dirnames, filenames in os.walk(native_path(r), followlinks=False):
+                    dp = Path(dirpath)
+                    if len(dp.parts) - base_depth >= 3:
+                        dirnames[:] = []
+                    dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".scratch", "snapshots", "files", "old-releases", "90_archive")]
+                    for fn in filenames:
+                        if fn in names or fn.endswith("-manifest.json"):
+                            candidates.append(dp / fn)
+            for fp in candidates:
+                key = os.path.normcase(os.path.abspath(str(fp)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    if fp.stat().st_size > 8 * 1024 * 1024:
+                        continue
+                    raw = fp.read_text("utf-8-sig", errors="replace")
+                except OSError:
+                    continue
+                low = raw.lower()
+                has_active_state = any(f'"state": "{s}"' in low or f'"state":"{s}"' in low or s in low for s in ACTIVE_STATES)
+                if fp.name in ("CURRENT.json", "TASK_FLOW.json", "PENDING.md", "HANDOFF.md", "MANIFEST.json", "REPAIR_CONTRACT.md") or has_active_state:
+                    texts.append(raw)
+        except OSError:
+            continue
+    for t in (extra_references or []):
+        if isinstance(t, str):
+            texts.append(t)
+    return texts
+
+
+def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFAULT_KEEP_RELEASES,
+                         work: Path | None = None, active_references: list[str] | None = None) -> dict:
+    release_dir_abs = Path(os.path.abspath(str(release_dir)))
+    _check_path_no_reparse(release_dir_abs, must_exist=True)
+    ar = Path(os.path.abspath(str(archive_root)))
+    if not release_dir_abs.is_dir():
+        return {"archived": [], "kept": [], "protected_active": [], "state": "OK", "note": "release_dir 不存在"}
+    if _paths_overlap(release_dir_abs, ar):
+        raise ValueError("release_dir 与 archive_root 不得重叠")
+
+    search_roots = [release_dir_abs.parent, release_dir_abs]
+    if work is not None:
+        search_roots.append(Path(work))
+        for rel_link in ("relay-outgoing.json", ".erp-handoffs/relay-outgoing.json"):
+            link = _read_json(Path(work) / rel_link)
+            if isinstance(link, dict):
+                for k in ("archive", "base"):
+                    if isinstance(link.get(k), str):
+                        search_roots.append(Path(link[k]))
+    active_texts = _collect_active_release_references(search_roots, active_references)
+
+    subs = []
+    for p in release_dir_abs.iterdir():
+        if _is_reparse(p):
+            subs.append((p, False))
+        elif p.is_dir():
+            subs.append((p, True))
+    subs.sort(key=lambda item: item[0].stat().st_mtime, reverse=True)
+
+    keep_n = max(1, int(keep))
+    protected_active = []
+    eligible_old = []
+    kept = []
+    for p, normal in subs:
+        reasons = []
+        if not normal:
+            reasons.append("reparse entry protected")
+        name = p.name
+        absp = os.path.normcase(os.path.abspath(str(p)))
+        absfwd = absp.replace("\\", "/")
+        for t in active_texts:
+            tl_low = t.replace("\\", "/").lower()
+            if (name and (name in t or name.lower() in tl_low)) or (absp.lower() in tl_low) or (absfwd.lower() in tl_low):
+                reasons.append("被活动状态/任务流/交接/清单文本引用")
+                break
+        if reasons:
+            protected_active.append(str(p))
+            kept.append(str(p))
+        else:
+            eligible_old.append(p)
+
+    remaining_keep = max(0, keep_n - len(protected_active))
+    for p in eligible_old[:remaining_keep]:
+        kept.append(str(p))
+
     archived = []
-    dest_base = Path(archive_root) / "old-releases"
-    dest_base.mkdir(parents=True, exist_ok=True)
-    for p in subs[max(1, int(keep)):]:
-        assert_safe_target(release_dir, p)
-        dst = dest_base / p.name
-        if dst.exists():
-            dst = dest_base / f"{p.name}-{int(_now())}"
-        # Verified cross-volume copy then native permanent delete from original volume
-        shutil.copytree(str(p), str(dst), ignore=shutil.ignore_patterns("__pycache__"))
-        src_files = _dir_sha_manifest(p)
-        dst_files = _dir_sha_manifest(dst)
-        if src_files != dst_files:
-            raise RuntimeError(f"旧版包归档校验不一致，保留源目录不删除：{p}")
-        n_files, n_bytes = remove_tree_native(p)
-        archived.append({"from": str(p), "to": str(dst), "files": n_files, "logical_bytes": n_bytes, "verified_sha": True})
-    idx_path = dest_base / "INDEX.json"
-    idx = _read_json(idx_path) or {"records": []}
-    idx["records"].append({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "archived": archived, "kept": kept})
-    _atomic_json(idx_path, idx)
-    return {"archived": archived, "kept": kept}
+    failed_archive = []
+    dest_base = ar / "old-releases"
+    for p in eligible_old[remaining_keep:]:
+        try:
+            assert_safe_target(release_dir_abs, p)
+            _dir_sha_manifest(p)  # pre-scan rejects junction/symlink BEFORE any archive bytes written
+            dst_name = p.name
+            if os.path.lexists(native_path(dest_base / dst_name)):
+                dst_name = f"{p.name}-arch-{int(_now())}-{uuid.uuid4().hex[:6]}"
+            dst_final, manifest = _safe_copy_tree_staging(p, dest_base, dst_name)
+            rep = remove_tree_report(p)
+            if not rep["ok"]:
+                raise RuntimeError(f"归档副本已校验但源目录移除未完全成功：{rep['errors'][:3]}")
+            archived.append({
+                "from": str(p), "to": str(dst_final), "files": rep["files_removed"],
+                "logical_bytes": rep["logical_bytes_removed"], "verified_sha": True,
+                "manifest_files": len(manifest),
+            })
+        except Exception as exc:
+            failed_archive.append({"path": str(p), "error": f"{type(exc).__name__}: {exc}", "source_preserved": p.exists()})
+            kept.append(str(p))
+    kept = sorted(set(kept))
+    archived.sort(key=lambda x: x["from"])
+    if archived:
+        idx_path = dest_base / "INDEX.json"
+        idx = _read_json(idx_path) or {"records": []}
+        idx["records"].append({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "archived": archived, "kept": kept,
+                               "protected_active": protected_active})
+        _atomic_json(idx_path, idx)
+    out = {"archived": archived, "kept": kept, "protected_active": sorted(protected_active)}
+    if failed_archive:
+        out["state"] = "PARTIAL"
+        out["failed"] = failed_archive
+    else:
+        out["state"] = "OK"
+    return out
 
 
-def _clean_pycache_under(root: Path) -> int:
+def assert_safe_target(root_bound: Path, target: Path) -> Path:
+    """Lexical + no-follow component containment check (NO realpath-then-compare bypass)."""
+    root_abs = Path(os.path.abspath(str(root_bound)))
+    tgt_abs = Path(os.path.abspath(str(target)))
+    if _is_reparse(root_abs):
+        raise ValueError(f"授权根为 reparse，拒绝操作：{root_abs}")
+    if tgt_abs == root_abs or len(tgt_abs.parts) < 3 or tgt_abs == Path(tgt_abs.anchor):
+        raise ValueError(f"拒绝删除根目录或过浅路径：{target}")
+    if tgt_abs.name.lower() in FORBIDDEN_BASENAMES:
+        raise ValueError(f"拒绝操作系统/个人关键目录名：{target}")
+    try:
+        tgt_abs.relative_to(root_abs)
+    except ValueError:
+        raise ValueError(f"目标不在授权根内：{target}")
+    rel = tgt_abs.relative_to(root_abs)
+    cur = root_abs
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if os.path.lexists(native_path(cur)) and _is_reparse(cur):
+            raise ValueError(f"目标中间组件含 reparse，拒绝穿越：{cur}")
+    if os.path.lexists(native_path(tgt_abs)) and _is_reparse(tgt_abs):
+        raise ValueError(f"目标自身为 reparse（不跟随，拒绝作为目录负载删除）：{tgt_abs}")
+    return tgt_abs
+
+
+def _clean_pycache_under(root: Path) -> tuple[int, list[dict]]:
     removed = 0
+    errs = []
     if not root.is_dir() or _is_reparse(root):
-        return 0
-    for r, dirs, _fns in os.walk(str(root)):
+        return 0, errs
+    for r, dirs, _fns in os.walk(str(root), followlinks=False):
         keep = []
         for d in dirs:
             dp = Path(r) / d
             if d == "__pycache__" and not _is_reparse(dp):
-                remove_tree_native(dp)
-                removed += 1
+                rep = remove_tree_report(dp)
+                if rep["ok"]:
+                    removed += 1
+                else:
+                    errs.extend(rep["errors"])
             else:
                 keep.append(d)
         dirs[:] = keep
-    return removed
+    return removed, errs
 
+
+# ---------------------------------------------------------------------------
+# closeout & sweep (HYG-06, HYG-12, HYG-19)
+# ---------------------------------------------------------------------------
 
 def closeout(work: Path, task_id: str | None = None, session_id: str | None = None,
              snapshot_source_dir: Path | None = None, release_dir: Path | None = None,
              archive_root: str | None = None, apply: bool = False) -> dict:
-    work = Path(work).resolve()
+    work_abs = Path(os.path.abspath(str(work)))
     cfg = load_config() or {}
-    ar = Path(archive_root or cfg.get("archive_root") or (work / "90_archive" / "snapshots"))
-    sd = work / ".protocol-state"
+    sd = work_abs / ".protocol-state"
     sess_info = _read_json(sd / "hygiene-session.json") or {}
-
-    temp_candidates = []
     tsid = session_id or sess_info.get("session_id")
+    eff_task = task_id or sess_info.get("task_id")
+
+    temp_candidates: list[Path] = []
+    seen_temp = set()
     cand_dirs = []
-    if sess_info.get("temp_dir") and Path(sess_info["temp_dir"]).is_dir():
+    if sess_info.get("temp_dir"):
         cand_dirs.append(Path(sess_info["temp_dir"]))
-    if task_id:
-        sd2 = session_dir_for(task_id, tsid or "default", cfg)
-        if sd2.is_dir() and sd2 not in cand_dirs:
-            cand_dirs.append(sd2)
-    if tsid:
-        # Also catch session temp namespaces created via init without --work under configured temp_root
-        troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
-        if troot.is_dir():
-            for ch in list(troot.iterdir()):
-                if ch.is_dir() and not _is_reparse(ch) and ch not in cand_dirs and _valid_owner(ch, tsid):
-                    cand_dirs.append(ch)
+    if eff_task and tsid:
+        cand_dirs.append(session_dir_for(eff_task, tsid, cfg))
+    troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
+    if tsid and troot.is_dir() and not _is_reparse(troot):
+        for ch in list(troot.iterdir()):
+            if ch.is_dir() and not _is_reparse(ch):
+                cand_dirs.append(ch)
     for d in cand_dirs:
-        owner = _valid_owner(d, tsid) if tsid else _valid_owner(d)
-        if owner:
-            temp_candidates.append(d)
+        try:
+            key = os.path.normcase(os.path.abspath(str(d)))
+            if key in seen_temp:
+                continue
+            owner = _valid_owner(d, tsid) if tsid else None
+            if owner and owner.get("kind") == "session-temp":
+                if task_id and owner.get("task_id") != task_id:
+                    continue
+                assert_safe_target(d.parent, d)
+                seen_temp.add(key)
+                temp_candidates.append(d)
+        except (ValueError, OSError):
+            continue
+
+    # Also recover half-deleted namespaces of THIS session from SQLite issuance ledger (owner marker last-delete retry),
+    # matched strictly by issuance-time volume/fileID so foreign/replaced dirs are never claimed.
+    if tsid:
+        try:
+            conn = _connect_db()
+            rows = conn.execute("SELECT * FROM namespaces WHERE session_id=? AND kind='session-temp'", (str(tsid),)).fetchall()
+            conn.close()
+            for r in rows:
+                if task_id and str(r["task_id"]) != str(task_id):
+                    continue
+                cand_d = Path(r["norm_root"])
+                key = os.path.normcase(os.path.abspath(str(cand_d)))
+                if key in seen_temp or not os.path.lexists(native_path(cand_d)):
+                    continue
+                try:
+                    ident = _handle_identity(cand_d)
+                    if ident.get("is_reparse") or str(ident["volume"]) != str(r["volume"]) or str(ident["file_id"]) != str(r["file_id"]):
+                        continue
+                    assert_safe_target(cand_d.parent, cand_d)
+                    seen_temp.add(key)
+                    temp_candidates.append(cand_d)
+                except (OSError, ValueError):
+                    continue
+        except sqlite3.Error:
+            pass
 
     owned_path = sd / "hygiene-owned.json"
-    owned_doc = _read_json(owned_path) or {"items": {}}
-    disposable_dirs = []
-    for rel, meta in list((owned_doc.get("items") or {}).items()):
+    owned_doc = _read_json(owned_path) or {"schema": 2, "items": {}}
+    disp_candidates = []
+    for rel, meta in sorted((owned_doc.get("items") or {}).items()):
         if not isinstance(meta, dict):
             continue
         if session_id and meta.get("session_id") != session_id:
             continue
-        p = (work / rel).resolve()
         try:
-            assert_safe_target(work / ".scratch", p)
-        except (ValueError, OSError):
+            norm_rel = _normalize_scratch_rel(rel)
+        except ValueError:
             continue
-        if p.is_dir() and not _is_reparse(p):
-            disposable_dirs.append(p)
+        disp_candidates.append((norm_rel, meta))
+
+    if archive_root:
+        ar = Path(os.path.abspath(str(archive_root)))
+        _check_path_no_reparse(ar.parent, must_exist=True)
+    else:
+        ar = Path(cfg["archive_root"]) if cfg.get("archive_root") else (work_abs / "90_archive" / "snapshots")
+    if cfg.get("archive_root") and cfg.get("temp_root"):
+        _verify_config_roots(cfg, create_missing=apply)
 
     plan = {
-        "work": str(work), "archive_root": str(ar), "apply": bool(apply),
+        "work": str(work_abs), "archive_root": str(ar), "apply": bool(apply),
         "temp_dirs_to_delete": [str(p) for p in temp_candidates],
-        "disposable_scratch_dirs_to_delete": [str(p) for p in disposable_dirs],
+        "disposable_scratch_dirs_to_delete": [rel for rel, _ in disp_candidates],
         "kept_releases": max(1, int(cfg.get("keep_latest_releases") or DEFAULT_KEEP_RELEASES)),
     }
     if not apply:
         return plan
 
-    # Snapshot first (to archive_root, preferably non-system drive chosen by user)
+    root_id_errors = []
+    try:
+        if cfg.get("archive_root") and cfg.get("temp_root"):
+            _verify_config_roots(cfg, create_missing=True)
+    except Exception as exc:
+        root_id_errors.append(str(exc))
+    try:
+        _ensure_dir_no_reparse(ar)
+    except Exception as exc:
+        root_id_errors.append(f"归档根创建/身份核验失败：{exc}")
+
+    tracked_volumes = _volume_free_map([work_abs, troot, ar] + temp_candidates + [work_abs / r for r, _ in disp_candidates])
     snapshots = []
-    if snapshot_source_dir is not None:
-        snapshots.append(snapshot_source(Path(snapshot_source_dir), ar, task_id or "source"))
+    snapshot_errors = []
+    if snapshot_source_dir is not None and not root_id_errors:
+        try:
+            snapshots.append(snapshot_source(Path(snapshot_source_dir), ar, eff_task or "source"))
+        except Exception as exc:
+            snapshot_errors.append(f"{type(exc).__name__}: {exc}")
 
-    # Archive old release dirs keeping only newest N (cross-volume verified move)
     rel_report = None
-    if release_dir is not None:
-        rel_report = archive_old_releases(Path(release_dir), ar, int(cfg.get("keep_latest_releases") or DEFAULT_KEEP_RELEASES))
-        if Path(archive_root or cfg.get("archive_root") or work).drive == Path(release_dir).drive and archive_root is None and not cfg.get("archive_root"):
-            rel_report["warning"] = "未配置外部归档库，旧包移至同盘 90_archive，本卷空间不会减少；建议先运行 configure 配置外部归档盘"
+    release_errors = []
+    if release_dir is not None and not root_id_errors:
+        try:
+            rel_report = archive_old_releases(Path(release_dir), ar, int(cfg.get("keep_latest_releases") or DEFAULT_KEEP_RELEASES),
+                                              work=work_abs)
+            if rel_report.get("state") == "PARTIAL":
+                release_errors.extend(f.get("error", "") for f in rel_report.get("failed", []))
+        except Exception as exc:
+            release_errors.append(f"{type(exc).__name__}: {exc}")
 
-    # Delete disposable temp namespaces and scratch dirs via native delete (never Recycle Bin)
     removed = []
-    for d in temp_candidates:
-        assert_safe_target(Path(os.path.realpath(str(d.parent))), d)
-        nf, nb = remove_tree_native(d)
-        removed.append({"path": str(d), "kind": "session-temp", "files": nf, "logical_bytes": nb})
-    for d in disposable_dirs:
-        assert_safe_target(work / ".scratch", d)
-        nf, nb = remove_tree_native(d)
-        removed.append({"path": str(d), "kind": "scratch-disposable", "files": nf, "logical_bytes": nb})
-    pyc_cleaned = _clean_pycache_under(work)
+    failed_items = []
+    allocated_before_total = 0
+    allocated_all_verified = True
+    logical_before_total = 0
 
-    # Prune disposable entries from owned ledger
-    remaining_items = {k: v for k, v in (owned_doc.get("items") or {}).items() if (work / k).exists()}
+    removed_norm_roots = []
+    for d in temp_candidates:
+        space_before = measure_space(d)
+        logical_before_total += space_before["logical_bytes"]
+        if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
+            allocated_all_verified = False
+        else:
+            allocated_before_total += space_before["allocated_bytes"]
+        try:
+            assert_safe_target(d.parent, d)
+            rep = remove_tree_report(d)
+        except Exception as exc:
+            rep = {"ok": False, "exists_after": d.exists(), "errors": [{"path": str(d), "error": f"{type(exc).__name__}: {exc}"}]}
+        if rep["ok"] and not rep["exists_after"] and not os.path.lexists(native_path(d)):
+            removed.append({"path": str(d), "kind": "session-temp", "files": rep["files_removed"],
+                            "logical_bytes": space_before["logical_bytes"],
+                            "allocated_bytes": space_before["allocated_bytes"] if space_before["allocated_status"] == "OK" else None})
+            removed_norm_roots.append(os.path.normcase(os.path.abspath(str(d))))
+        else:
+            failed_items.append({"path": str(d), "kind": "session-temp", "exists_after": bool(rep["exists_after"]),
+                                 "errors": rep["errors"]})
+
+    if removed_norm_roots:
+        try:
+            conn = _connect_db()
+            conn.executemany("DELETE FROM namespaces WHERE norm_root=?", [(r,) for r in removed_norm_roots])
+            conn.commit()
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    pruned_keys = set()
+    for rel, meta in disp_candidates:
+        child = work_abs / ".scratch" / rel.split("/", 1)[1]
+        ok_ver, why_ver = _verify_disposable_entry(work_abs, rel, session_id, meta)
+        if not os.path.lexists(native_path(child)):
+            if ok_ver:
+                pruned_keys.add(rel)
+            continue
+        if not ok_ver:
+            failed_items.append({"path": str(child), "kind": "scratch-disposable", "exists_after": True,
+                                 "errors": [{"path": str(child), "op": "identity-verify", "error": why_ver}]})
+            continue
+        space_before = measure_space(child)
+        logical_before_total += space_before["logical_bytes"]
+        if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
+            allocated_all_verified = False
+        else:
+            allocated_before_total += space_before["allocated_bytes"]
+        try:
+            assert_safe_target(work_abs / ".scratch", child)
+            rep = remove_tree_report(child)
+        except Exception as exc:
+            rep = {"ok": False, "exists_after": child.exists(), "errors": [{"path": str(child), "error": f"{type(exc).__name__}: {exc}"}]}
+        if rep["ok"] and not rep["exists_after"] and not os.path.lexists(native_path(child)):
+            removed.append({"path": str(child), "kind": "scratch-disposable", "files": rep["files_removed"],
+                            "logical_bytes": space_before["logical_bytes"],
+                            "allocated_bytes": space_before["allocated_bytes"] if space_before["allocated_status"] == "OK" else None})
+            pruned_keys.add(rel)
+        else:
+            failed_items.append({"path": str(child), "kind": "scratch-disposable", "exists_after": bool(rep["exists_after"]),
+                                 "errors": rep["errors"]})
+
+    # Residual audit over EVERY intended target: never allow DONE while any intended target still exists on disk.
+    intended_all = [str(d) for d in temp_candidates] + [str(work_abs / ".scratch" / rel.split("/", 1)[1]) for rel, _ in disp_candidates]
+    failed_paths = {f.get("path") for f in failed_items}
+    for ip in intended_all:
+        if os.path.lexists(native_path(ip)) and ip not in failed_paths:
+            # Only flag those still owned by us (disposable candidates filtered earlier when not ok_ver already recorded;
+            # temp candidates & ok_ver disposable entries are all ours by verified identity)
+            for d in temp_candidates:
+                if str(d) == ip:
+                    failed_items.append({"path": ip, "kind": "residual-audit", "exists_after": True,
+                                         "errors": [{"path": ip, "op": "residual-audit", "error": "计划删除的目标目录在收尾后仍存在"}]})
+            for rel, meta in disp_candidates:
+                if str(work_abs / ".scratch" / rel.split("/", 1)[1]) == ip and session_id in (None, meta.get("session_id")):
+                    ok_v, _w = _verify_disposable_entry(work_abs, rel, session_id, meta)
+                    if ok_v or str(work_abs / rel) == ip:
+                        failed_items.append({"path": ip, "kind": "residual-audit", "exists_after": True,
+                                             "errors": [{"path": ip, "op": "residual-audit", "error": "计划删除的已登记目标在收尾后仍存在"}]})
+
+    pyc_cleaned, pyc_errors = _clean_pycache_under(work_abs)
+    all_errors = root_id_errors + snapshot_errors + release_errors + list(pyc_errors)
+
     if owned_path.is_file():
-        _atomic_json(owned_path, {"items": remaining_items})
+        remaining_items = {k: v for k, v in (owned_doc.get("items") or {}).items() if k not in pruned_keys}
+        try:
+            _atomic_json(owned_path, {"schema": 2, "items": remaining_items})
+        except Exception as exc:
+            all_errors.append(f"hygiene-owned.json 台账更新失败：{exc}")
+
+    vol_free_after_pre_receipt = _volume_free_map([work_abs, troot, ar] + temp_candidates + [work_abs / r for r, _ in disp_candidates])
+    volume_deltas = {}
+    for drv, fb in tracked_volumes.items():
+        fa = vol_free_after_pre_receipt.get(drv)
+        volume_deltas[drv] = (fa - fb) if (fb is not None and fa is not None) else None
+
+    has_failure = bool(failed_items) or bool(all_errors)
+    if has_failure:
+        state_name = "PARTIAL" if removed else "FAILED"
+        exit_code = 2 if state_name == "PARTIAL" else 1
+    else:
+        state_name = "DONE"
+        exit_code = 0
 
     receipt = {
-        "state": "DONE", "at": time.strftime("%Y-%m-%d %H:%M:%S"), "task_id": task_id or sess_info.get("task_id"),
-        "session_id": tsid, "removed_items": removed, "removed_count": len(removed),
-        "released_logical_bytes": sum(r["logical_bytes"] for r in removed),
+        "state": state_name, "exit_code": exit_code, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "task_id": eff_task, "session_id": tsid,
+        "removed_items": removed, "removed_count": len(removed), "failed_items": failed_items,
+        "errors": all_errors,
+        "logical_bytes_before": logical_before_total,
+        "released_logical_bytes": sum(int(r["logical_bytes"]) for r in removed),
+        "space_accounting": {
+            "allocated_bytes_before": allocated_before_total if allocated_all_verified else None,
+            "allocated_bytes_status": "OK" if allocated_all_verified else "UNVERIFIABLE",
+            "volume_free_before": tracked_volumes,
+            "volume_free_after_pre_receipt": vol_free_after_pre_receipt,
+            "volume_free_delta_bytes": volume_deltas,
+            "note": "released_logical_bytes 仅为逻辑字节口径，不等于磁盘分配释放量；分配量按 hardlink 去重，不可核验时标 UNVERIFIABLE",
+        },
         "pycache_dirs_removed": pyc_cleaned, "snapshots": snapshots, "release_archive": rel_report,
-        "note": "一次性文件已原生永久删除（不进回收站，真实释放所在盘字节）；未提交源码与证据文件未删除",
+        "note": "仅返回 DONE 当所有计划目标实测消失、无残留错误且回执原子写盘读回一致；失败项保留可重试。",
     }
-    rdir = work / "reports" / "hygiene"
-    rdir.mkdir(parents=True, exist_ok=True)
-    rfile = rdir / f"closeout-{_safe_slug(receipt['task_id'] or 'session')}-{int(_now())}-{uuid.uuid4().hex[:4]}.json"
-    rfile.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    receipt["receipt_file"] = str(rfile)
+
+    receipt_ok = False
+    receipt_err = None
+    rfile = None
+    receipt_sha = None
+    try:
+        rdir = work_abs / "reports" / "hygiene"
+        rdir.mkdir(parents=True, exist_ok=True)
+        slug = _safe_slug(eff_task or "session", 24)
+        rfile = rdir / f"closeout-{slug}-{int(_now())}-{uuid.uuid4().hex[:8]}.json"
+        tmp = rfile.with_name(rfile.name + f".tmp-{os.getpid()}")
+        payload = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with open(str(tmp), "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp), str(rfile))
+        on_disk = rfile.read_bytes()
+        parsed_back = json.loads(on_disk.decode("utf-8"))
+        if parsed_back != receipt:
+            raise RuntimeError("receipt 写后读回内容不一致")
+        receipt_sha = hashlib.sha256(on_disk).hexdigest()
+        receipt_ok = True
+    except Exception as exc:
+        receipt_err = f"{type(exc).__name__}: {exc}"
+
+    if not receipt_ok:
+        receipt["state"] = "FAILED"
+        receipt["exit_code"] = 1
+        receipt["receipt_persisted"] = False
+        receipt["receipt_error"] = receipt_err
+    else:
+        receipt["receipt_persisted"] = True
+        receipt["receipt_file"] = str(rfile)
+        receipt["receipt_sha256"] = receipt_sha
+        receipt["receipt_sha256_note"] = "sha256 of persisted receipt file bytes (computed before adding receipt_file/receipt_sha256 fields)"
     return receipt
 
 
 def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_ids: set[str] | None = None) -> dict:
-    cfg = cfg or load_config() or {}
+    cfg = cfg if cfg is not None else (load_config() or {})
     now = _now() if now is None else float(now)
     max_age = float(cfg.get("sweep_stale_hours") or DEFAULT_STALE_HOURS) * 3600
-    keep_sids = set(keep_session_ids or set())
+    keep_sids = {str(s) for s in (keep_session_ids or set())}
+
+    if cfg.get("temp_root") and cfg.get("archive_root"):
+        _verify_config_roots(cfg, create_missing=False)
     roots = []
     if cfg.get("temp_root"):
         roots.append(Path(cfg["temp_root"]))
@@ -652,31 +1988,194 @@ def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_
     if default_root not in roots:
         roots.append(default_root)
 
-    swept, unowned_skipped, kept = [], 0, 0
+    swept, failed_sweeps = [], []
+    unowned_skipped, kept = 0, 0
+    kept_details = []
     for base in roots:
-        if not base.is_dir():
+        if not base.is_dir() or _is_reparse(base):
             continue
         for ch in list(base.iterdir()):
             if not ch.is_dir() or _is_reparse(ch):
                 continue
             owner = _valid_owner(ch)
-            if owner is None:
+            if owner is None or owner.get("kind") != "session-temp":
                 unowned_skipped += 1
                 continue
-            if owner.get("session_id") in keep_sids:
-                kept += 1
-                continue
+            sid = str(owner.get("session_id"))
+            tid = str(owner.get("task_id"))
+            conn = _connect_db()
             try:
-                mt = ch.stat().st_mtime
-            except OSError:
-                mt = 0
-            last_touch = max(float(owner.get("created_at") or 0), mt)
-            if now - last_touch < max_age:
+                row = conn.execute("SELECT state, ended_at, lease_expires_at, last_heartbeat FROM sessions WHERE session_id=? AND task_id=?",
+                                   (sid, tid)).fetchone()
+            finally:
+                conn.close()
+            if sid in keep_sids:
                 kept += 1
+                kept_details.append({"path": str(ch), "session_id": sid, "reason": "in explicit keep_session_ids"})
                 continue
-            nf, nb = remove_tree_native(ch)
-            swept.append({"path": str(ch), "files": nf, "logical_bytes": nb})
-    return {"state": "OK", "swept_count": len(swept), "swept": swept, "unowned_skipped": unowned_skipped, "kept_count": kept}
+            if row and row["state"] == "ended" and row["ended_at"] is not None and (now - float(row["ended_at"])) >= max_age:
+                space_before = measure_space(ch)
+                rep = remove_tree_report(ch)
+                if rep["ok"] and not rep["exists_after"]:
+                    swept.append({"path": str(ch), "files": rep["files_removed"],
+                                  "logical_bytes": space_before["logical_bytes"],
+                                  "allocated_bytes": space_before["allocated_bytes"] if space_before["allocated_status"] == "OK" else None})
+                    try:
+                        conn = _connect_db()
+                        conn.execute("DELETE FROM namespaces WHERE norm_root=?", (os.path.normcase(os.path.abspath(str(ch))),))
+                        conn.commit()
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                else:
+                    failed_sweeps.append({"path": str(ch), "errors": rep["errors"]})
+            else:
+                kept += 1
+                reason = ("session still active / lease valid" if row and row["state"] == "active" and now < float(row["lease_expires_at"])
+                          else "no trustworthy SessionEnd receipt (missing/expired-unobservable/session state conflict) -> retained")
+                kept_details.append({"path": str(ch), "session_id": sid, "task_id": tid, "reason": reason})
+    out = {
+        "state": "OK" if not failed_sweeps else "PARTIAL",
+        "swept_count": len(swept), "swept": swept,
+        "unowned_skipped": unowned_skipped, "kept_count": kept,
+        "retained_details": kept_details, "retained_unobservable_count": sum(
+            1 for r in kept_details if "no trustworthy SessionEnd" in r["reason"]),
+    }
+    if failed_sweeps:
+        out["failed"] = failed_sweeps
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Atomic quota-enforced write API (HYG-08)
+# ---------------------------------------------------------------------------
+
+def write_temp_file(namespace_dir: Path, rel_path: str, data, expected_session: str | None = None,
+                    quota_bytes: int | None = None) -> dict:
+    """Atomically write a file inside a valid owned namespace with cross-process quota enforcement."""
+    ns = Path(os.path.abspath(str(namespace_dir)))
+    owner = _valid_owner(ns, expected_session)
+    if not owner or owner.get("kind") != "session-temp":
+        raise ValueError("目标不是具备有效 HMAC+台账凭证的已初始化命名空间，拒绝限额写入")
+    if isinstance(data, str):
+        payload = data.encode("utf-8")
+    elif isinstance(data, (bytes, bytearray)):
+        payload = bytes(data)
+    else:
+        raise ValueError("data 须为 bytes 或 str")
+    limit = int(quota_bytes if quota_bytes is not None else owner.get("quota_bytes") or DEFAULT_QUOTA_BYTES)
+    if limit <= 0:
+        raise ValueError("限额必须为正整数")
+    rel = str(rel_path).replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or ":" in rel or any(part in ("", ".", "..") for part in rel.split("/")) or rel == OWNER_FILE:
+        raise ValueError(f"非法命名空间内相对路径：{rel_path}")
+    target = ns / rel
+    conn = _connect_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        owner_in = _valid_owner(ns, expected_session)
+        if not owner_in:
+            raise ValueError("事务内复核命名空间凭证失效")
+        if limit > int(owner_in.get("quota_bytes") or DEFAULT_QUOTA_BYTES):
+            raise ValueError("调用方指定 quota_bytes 不得超过命名空间初始化配额（防止自我放宽限额）")
+        cur_p = ns
+        for part in rel.split("/")[:-1]:
+            cur_p = cur_p / part
+            if os.path.lexists(native_path(cur_p)):
+                if _is_reparse(cur_p):
+                    raise ValueError(f"写入路径含 reparse：{cur_p}")
+            else:
+                os.mkdir(native_path(cur_p))
+        cur_total = measure_space(ns)["logical_bytes"]
+        old_size = int(os.lstat(native_path(target)).st_size) if os.path.lexists(native_path(target)) and os.path.isfile(native_path(target)) else 0
+        projected = cur_total - old_size + len(payload)
+        if projected > limit:
+            raise QuotaExceededError(f"QUOTA_EXCEEDED: 当前命名空间逻辑字节 {cur_total}，替换后预计 {projected}，超过限额 {limit}；未写入任何字节")
+        _atomic_bytes(target, payload)
+        conn.commit()
+        return {"ok": True, "path": str(target), "written_bytes": len(payload),
+                "namespace_total_bytes": projected, "limit_bytes": limit}
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Host protocol adapter (HYG-14) and hook lifecycle (HYG-06, HYG-13, HYG-18)
+# ---------------------------------------------------------------------------
+
+def _context_output(host: str, event_name: str, msg: str) -> tuple[int, dict, str]:
+    if host in ("workbuddy", "codebuddy"):
+        return 0, {"continue": True, "systemMessage": msg,
+                   "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": msg}}, ""
+    if host == "codex":
+        return 0, {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": msg}}, ""
+    if host == "kimi":
+        if event_name in ("SessionStart", "UserPromptSubmit", "PostToolBatch"):
+            return 0, {"hookSpecificOutput": {"additionalContext": msg}}, ""
+        return 0, {}, ""
+    if host == "qwen":
+        return 0, {"continue": True, "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": msg}}, ""
+    return 0, {"continue": True}, ""
+
+
+def build_host_response(host: str, event_name: str, action: str, message: str = "", context_msg: str | None = None) -> tuple[int, dict, str]:
+    """Return (exit_code, stdout_obj, stderr_text) matching exact official host protocol."""
+    host = host if host in HOST_PROFILES else "workbuddy"
+    profile = HOST_PROFILES[host]
+    is_observation_only = event_name not in profile["blocking_events"]
+
+    if action in ("allow", "context") or is_observation_only or action not in ("block", "continue"):
+        msg = context_msg if context_msg is not None else (message if action == "context" else None)
+        if msg:
+            return _context_output(host, event_name, msg)
+        if host in ("workbuddy", "codebuddy", "qwen"):
+            return 0, {"continue": True}, ""
+        return 0, {}, ""
+
+    if host in ("workbuddy", "codebuddy"):
+        if event_name == "Stop" and action == "continue":
+            return 0, {"continue": False, "reason": message, "stopReason": message}, ""
+        if event_name == "PreToolUse":
+            return 0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": message}}, ""
+        return 0, {"continue": False, "reason": message, "stopReason": message}, ""
+    if host == "codex":
+        if event_name == "Stop":
+            return 0, {"decision": "block", "reason": message}, ""
+        if event_name == "PreToolUse":
+            return 0, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": message}}, ""
+        return 2, {}, message
+    if host == "kimi":
+        return 2, {}, message
+    if host == "qwen":
+        return 2, {}, message
+    return 0, {"continue": True}, ""
+
+
+def _journal_invocation(host: str, event: dict) -> None:
+    try:
+        sdir = _state_dir()
+        inv_path = sdir / "hook-invocations.json"
+        doc = _read_json(inv_path) or {"hosts": {}}
+        h = doc.setdefault("hosts", {}).setdefault(host, {})
+        h["invoked_count"] = int(h.get("invoked_count") or 0) + 1
+        h["last_invoked_at"] = _now()
+        h["last_event"] = {
+            "hook_event_name": event.get("hook_event_name") or event.get("event") or "",
+            "session_id": str(event.get("session_id") or ""),
+            "cwd": str(event.get("cwd") or ""),
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _atomic_json(inv_path, doc)
+    except Exception:
+        pass
 
 
 def _append_event(state_dir: Path, rec: dict) -> None:
@@ -686,8 +2185,8 @@ def _append_event(state_dir: Path, rec: dict) -> None:
     except OSError:
         lines = []
     lines.append(json.dumps(rec, ensure_ascii=False))
-    tmp = log.with_suffix(".tmp")
     try:
+        tmp = log.with_suffix(".tmp")
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(str(tmp), str(log))
     except OSError:
@@ -711,36 +2210,129 @@ def _has_open_pending(proj: Path) -> bool:
     return False
 
 
-def _cli_self_closeout_cmd(work: Path) -> str:
-    script = str(Path(__file__).resolve())
-    py = Path(sys.executable).resolve()
-    import subprocess as _sp
-    cmd = [str(py), "-B", "-X", "utf8", script, "closeout", "--work", str(work), "--apply"]
-    return _sp.list2cmdline(cmd) if os.name == "nt" else " ".join(f'"{c}"' for c in cmd)
+def _extract_write_target_paths(tool_name: str, tool_input: dict) -> list[str]:
+    out = []
+    if isinstance(tool_input, dict):
+        for k in ("file_path", "path", "notebook_path", "filename", "target_file"):
+            if isinstance(tool_input.get(k), str) and tool_input[k].strip():
+                out.append(tool_input[k].strip())
+        if isinstance(tool_input.get("edits"), list):
+            for e in tool_input["edits"]:
+                if isinstance(e, dict) and isinstance(e.get("file_path"), str):
+                    out.append(e["file_path"])
+        cmd = tool_input.get("command") if isinstance(tool_input.get("command"), str) else (
+            tool_input.get("cmd") if isinstance(tool_input.get("cmd"), str) else None)
+        if cmd:
+            for m in re.finditer(r'"([^"\r\n]+)"|\'([^\'\r\n]+)\'', cmd):
+                token = m.group(1) or m.group(2)
+                if re.match(r"^[A-Za-z]:[\\/]", token) or token.startswith("/"):
+                    out.append(token)
+    return out
 
 
-def handle_hook(event: dict) -> dict:
+def _task_id_for_work(work_dir: Path | None) -> str:
+    if work_dir is not None:
+        flow = _read_json(work_dir / "TASK_FLOW.json")
+        if flow and isinstance(flow.get("task_id"), str) and flow["task_id"].strip():
+            return flow["task_id"]
+    return work_dir.name if work_dir else "chat-work"
+
+
+def evaluate_pretooluse_namespace(event: dict, cfg: dict, cwd: Path, sid: str) -> tuple[str, str]:
+    """Pre-write namespace & workspace identity gate for managed paths. Returns (decision, reason)."""
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else (
+        event.get("parameters") if isinstance(event.get("parameters"), dict) else {})
+    tool_name = str(event.get("tool_name") or event.get("tool") or "")
+    raw_paths = _extract_write_target_paths(tool_name, tool_input)
+    if not raw_paths:
+        return "allow", ""
+    troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
+    troot_norm = os.path.normcase(os.path.abspath(str(troot)))
+    scratch_norm = os.path.normcase(os.path.abspath(str(cwd / ".scratch")))
+
+    managed_targets = []
+    for rp in raw_paths:
+        try:
+            ap = os.path.normcase(os.path.abspath(rp if os.path.isabs(rp) else str(cwd / rp)))
+        except (OSError, ValueError):
+            continue
+        in_temp = ap == troot_norm or ap.startswith(troot_norm + os.sep)
+        in_scratch = ap == scratch_norm or ap.startswith(scratch_norm + os.sep)
+        if in_temp or in_scratch:
+            managed_targets.append(ap)
+
+    if not managed_targets:
+        return "allow", ""
+
+    bind_info = _read_json(cwd / ".protocol-state" / "hygiene-session.json")
+    if bind_info and bind_info.get("session_id") and str(bind_info["session_id"]) != sid:
+        return "block", f"工作区已绑定到另一 session_id={bind_info['session_id']}，当前 session={sid} 拒绝写入受管临时路径（HYG-18 身份冲突）"
+
+    task_id = _task_id_for_work(_project_dir(cwd) or cwd)
+    try:
+        r = init_session(task_id, sid, work=cwd, cfg=cfg if cfg.get("temp_root") else None)
+        content = None
+        if isinstance(tool_input.get("content"), str):
+            content = tool_input["content"].encode("utf-8")
+        elif isinstance(tool_input.get("new_string"), str):
+            content = tool_input["new_string"].encode("utf-8")
+        if content is not None:
+            ns_dir = Path(r["temp_dir"])
+            lim = int(r.get("temp_quota_bytes") or DEFAULT_QUOTA_BYTES)
+            cur = measure_space(ns_dir)["logical_bytes"]
+            if cur + len(content) > lim:
+                return "block", f"受管临时命名空间配额不足：当前 {cur} + 预计写入 {len(content)} > 限额 {lim}"
+    except Exception as exc:
+        return "block", f"受管临时写入前 namespace 注册/身份核验失败（拒绝未绑定临时写入）：{type(exc).__name__}: {exc}"
+    return "allow", ""
+
+
+def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict, str, str]:
+    """Core hook logic returning (exit_code, stdout_obj, stderr_text, internal_status_note)."""
+    host = host if host in HOST_PROFILES else "workbuddy"
     if not isinstance(event, dict):
-        return {"continue": True}
-    name = event.get("hook_event_name")
+        return build_host_response(host, "Stop", "allow") + ("invalid-event",)
+    name = str(event.get("hook_event_name") or event.get("event") or "")
+    if not name:
+        return build_host_response(host, "Stop", "allow") + ("missing-event-name",)
     sid = str(event.get("session_id") or "default-session")
-    cwd = Path(str(event.get("cwd") or os.getcwd())).resolve()
+    cwd = Path(str(event.get("cwd") or os.getcwd()))
+    cwd_abs = Path(os.path.abspath(str(cwd)))
     sdir = _state_dir()
     cfg = load_config() or {}
 
-    if name in ("SessionStart", "UserPromptSubmit"):
+    env_kind = str(event.get("environment_kind") or event.get("env_type") or "").lower()
+    is_remote_session = bool(event.get("remote") is True or event.get("is_remote") is True
+                             or env_kind in ("remote", "ssh", "sandbox-remote")
+                             or isinstance(event.get("environment"), dict) and event["environment"].get("type") == "remote")
+    if is_remote_session and name in ("SessionEnd", "Stop", "SessionStart", "UserPromptSubmit"):
+        _journal_invocation(host, event)
+        ctx = None if name in ("SessionEnd", "Stop") else "远程会话：本机卫生钩子已禁用自动删除并保留目录（钩子运行在执行机而非远端目标）"
+        rc, obj, err = build_host_response(host, name, "allow", context_msg=ctx)
+        return rc, obj, err, "remote-preserved"
+
+    _journal_invocation(host, event)
+
+    if name in ("SessionStart", "UserPromptSubmit", "SessionHeartbeat"):
+        try:
+            heartbeat(sid, _task_id_for_work(_project_dir(cwd_abs)) if _project_dir(cwd_abs) else None,
+                      host=host, workspace=cwd_abs)
+        except sqlite3.Error:
+            pass
+        if name == "SessionHeartbeat":
+            return build_host_response(host, name, "allow") + ("heartbeat",)
         stamp_path = sdir / f"sweep-stamp-{_sha8(sid)}.json"
         stamp = _read_json(stamp_path) or {}
         now = _now()
         do_sweep = (now - float(stamp.get("at") or 0)) > 3600
         swept_n = 0
-        if do_sweep:
-            res = sweep_stale(cfg, now=now, keep_session_ids={sid})
-            swept_n = int(res.get("swept_count") or 0)
-            _atomic_json(stamp_path, {"at": now, "swept": swept_n})
-            if swept_n:
-                _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "sweep-stale", "swept": swept_n})
-        # Disk pressure check (cheap)
+        if do_sweep and cfg.get("temp_root"):
+            try:
+                res = sweep_stale(cfg, now=now, keep_session_ids={sid})
+                swept_n = int(res.get("swept_count") or 0)
+                _atomic_json(stamp_path, {"at": now, "swept": swept_n})
+            except Exception:
+                swept_n = 0
         warn = []
         try:
             for v in list_volumes()[:2]:
@@ -748,226 +2340,257 @@ def handle_hook(event: dict) -> dict:
                     warn.append(f"{v['drive']} 可用空间仅 {v['free_gib']:.1f} GiB")
         except Exception:
             pass
+        ctx = None
         if do_sweep or warn:
             parts = []
             if swept_n:
-                parts.append(f"已自动清理 {swept_n} 个超过 {cfg.get('sweep_stale_hours', 24)} 小时且有归属凭证的孤儿临时目录")
+                parts.append(f"已按可信 ended 记录清理 {swept_n} 个超期孤儿临时目录（无 SessionEnd 会话一律保留）")
             if warn:
                 parts.append("磁盘告警：" + "、".join(warn))
-            parts.append("空间卫生规则（Rule-52）：临时解包/测试副本请放入本任务专属临时根（运行 session_hygiene.py init 获取，或复用已配置的 temp_root），"
-                         "收尾结束前运行 session_hygiene.py closeout --work <工作区> --apply 保存源码快照到归档库并清理一次性目录（直删不进回收站）。")
-            msg = "；".join(parts)
-            return {"continue": True, "systemMessage": msg, "hookSpecificOutput": {"hookEventName": name, "additionalContext": msg}}
-        return {"continue": True}
+            parts.append("空间卫生（Rule-52）：临时副本使用 session_hygiene.py init/write-temp 受管写入，收尾运行 closeout --apply。")
+            ctx = "；".join(parts)
+        rc, obj, err = build_host_response(host, name, "context" if ctx else "allow", context_msg=ctx)
+        return rc, obj, err, "lifecycle-start"
 
     if name == "SessionEnd":
-        removed = []
-        for marker_name in ("hygiene-session.json",):
-            for base in [cwd, *list(cwd.parents)[:3]]:
-                info = _read_json(base / ".protocol-state" / marker_name)
-                if info and info.get("session_id") == sid and info.get("temp_dir"):
-                    d = Path(info["temp_dir"])
-                    if _valid_owner(d, sid):
-                        nf, nb = remove_tree_native(d)
-                        removed.append({"path": str(d), "files": nf, "logical_bytes": nb})
-                    break
-        # Also clean session temp roots matching this session_id under temp_root (for non-PENDING chat sessions)
-        for troot in ([Path(cfg["temp_root"])] if cfg.get("temp_root") else []) + [Path(tempfile.gettempdir()) / "erp-run"]:
-            if troot.is_dir():
+        end_session(sid)
+        removed_ok = True
+        removed_dirs = []
+        if cfg.get("temp_root"):
+            troot = Path(cfg["temp_root"])
+            if troot.is_dir() and not _is_reparse(troot):
                 for ch in list(troot.iterdir()):
                     if ch.is_dir() and not _is_reparse(ch) and _valid_owner(ch, sid):
-                        nf, nb = remove_tree_native(ch)
-                        removed.append({"path": str(ch), "files": nf, "logical_bytes": nb})
-        if removed:
-            _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "SessionEnd", "removed": removed})
-        return {"continue": True}
+                        rep = remove_tree_report(ch)
+                        if rep["ok"] and not rep["exists_after"]:
+                            removed_dirs.append(os.path.normcase(os.path.abspath(str(ch))))
+                        else:
+                            removed_ok = False
+        if removed_dirs:
+            try:
+                conn = _connect_db()
+                conn.executemany("DELETE FROM namespaces WHERE norm_root=?", [(r,) for r in removed_dirs])
+                conn.commit()
+                conn.close()
+            except sqlite3.Error:
+                pass
+        _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "SessionEnd", "host": host, "session_id": sid, "clean_ok": removed_ok})
+        rc, obj, err = build_host_response(host, name, "allow")
+        return rc, obj, err, "session-end-recorded"
+
+    if name == "PreToolUse":
+        decision, reason = evaluate_pretooluse_namespace(event, cfg, cwd_abs, sid)
+        try:
+            heartbeat(sid, None, host=host, workspace=cwd_abs)
+        except sqlite3.Error:
+            pass
+        if decision == "block":
+            rc, obj, err = build_host_response(host, "PreToolUse", "block", message=reason)
+            return rc, obj, err, "pretooluse-blocked"
+        rc, obj, err = build_host_response(host, "PreToolUse", "allow")
+        return rc, obj, err, "pretooluse-allow"
 
     if name == "Stop":
-        # Bounded anti-loop: re-entry ALWAYS auto-cleans safe items and lets the model stop.
-        rem_marker = sdir / f"stop-reminded-{_sha8(sid)}.json"
-        active_reentry = bool(event.get("stop_hook_active"))
-        # 1) Always clean pycache caches under cwd (safe, regenerable) unless cwd is a system root
-        if cwd.is_dir() and len(cwd.parts) >= 3 and cwd.name.lower() not in FORBIDDEN_BASENAMES:
-            _clean_pycache_under(cwd)
-
-        # Find session temp root(s) for this session
         session_tmp = []
-        for troot in ([Path(cfg["temp_root"])] if cfg.get("temp_root") else []) + [Path(tempfile.gettempdir()) / "erp-run"]:
-            if troot.is_dir():
-                for ch in list(troot.iterdir()):
-                    if ch.is_dir() and not _is_reparse(ch) and _valid_owner(ch, sid):
-                        session_tmp.append(ch)
-        proj = _project_dir(cwd)
+        troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
+        if troot.is_dir() and not _is_reparse(troot):
+            for ch in list(troot.iterdir()):
+                if ch.is_dir() and not _is_reparse(ch) and _valid_owner(ch, sid):
+                    session_tmp.append(ch)
+        proj = _project_dir(cwd_abs)
         owned_pending = []
         if proj is not None:
             od = _read_json(proj / ".protocol-state" / "hygiene-owned.json") or {"items": {}}
             for rel, meta in (od.get("items") or {}).items():
-                if isinstance(meta, dict) and meta.get("session_id") == sid and (proj / rel).is_dir():
-                    owned_pending.append(proj / rel)
+                if isinstance(meta, dict) and meta.get("session_id") == sid:
+                    try:
+                        norm_rel = _normalize_scratch_rel(rel)
+                    except ValueError:
+                        continue
+                    ok_v, _ = _verify_disposable_entry(proj, norm_rel, sid, meta)
+                    if ok_v:
+                        owned_pending.append(norm_rel)
 
-        # Auto-clean session temp on SessionEnd-equivalent closeout for non-project chats
         if proj is None:
-            removed = []
             for d in session_tmp:
-                nf, nb = remove_tree_native(d)
-                removed.append({"path": str(d), "files": nf, "logical_bytes": nb})
-            if removed:
-                _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "Stop-auto-clean-chat", "removed": removed})
-            return {"continue": True}
-
-        # Project task: if pending items still open, do not hijack task_guard's stop policy
-        if _has_open_pending(proj):
-            return {"continue": True}
-
-        # All pending items done: enforce cleanup before finishing.
-        has_leftovers = bool(session_tmp) or bool(owned_pending)
-        if active_reentry or rem_marker.is_file():
-            # Either explicit re-entry or second stop: perform full safe closeout automatically and release
-            res = closeout(proj, session_id=sid, snapshot_source_dir=None, apply=True)
-            if rem_marker.is_file():
                 try:
-                    rem_marker.unlink()
-                except OSError:
+                    assert_safe_target(d.parent, d)
+                    remove_tree_report(d)
+                except Exception:
                     pass
-            _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "Stop-auto-closeout", "released": res.get("released_logical_bytes", 0)})
-            return {"continue": True}
+            rc, obj, err = build_host_response(host, "Stop", "allow")
+            return rc, obj, err, "chat-stop-cleaned"
 
-        # Clean state resets reminder marker so future leftovers get a fresh snapshot nudge
+        if _has_open_pending(proj):
+            rc, obj, err = build_host_response(host, "Stop", "allow")
+            return rc, obj, err, "open-pending-allow"
+
+        has_leftovers = bool(session_tmp) or bool(owned_pending)
+        active_reentry = bool(event.get("stop_hook_active"))
+        rem_marker = sdir / f"stop-reminded-{_sha8(sid)}.json"
+        if active_reentry or rem_marker.is_file():
+            res = closeout(proj, session_id=sid, apply=True)
+            try:
+                if rem_marker.is_file():
+                    rem_marker.unlink()
+            except OSError:
+                pass
+            if res.get("state") != "DONE" and host in ("workbuddy", "codebuddy"):
+                rc, obj, err = build_host_response(host, "Stop", "allow")
+                obj["systemMessage"] = f"空间卫生收尾部分未完成（{res.get('state')}），残留目录已保留供手动重试，不无限拦截会话。"
+                return rc, obj, err, "stop-closeout-partial-release"
+            rc, obj, err = build_host_response(host, "Stop", "allow")
+            return rc, obj, err, "stop-auto-closeout"
+
         if not has_leftovers and rem_marker.is_file():
             try:
                 rem_marker.unlink()
             except OSError:
                 pass
 
-        # First stop with leftovers: nudge model once to snapshot source + closeout itself
         if has_leftovers:
             _atomic_json(rem_marker, {"at": _now(), "session_id": sid})
-            msg = ("空间卫生收尾门（Rule-52）：检测到本任务仍有一次性临时目录未清理。请先运行收尾命令保存源码快照到归档库并清理一次性产物后结束：\n"
-                   + _cli_self_closeout_cmd(proj)
-                   + (f"（如需归档源码快照可加 --snapshot-source <源码目录>）")
-                   + "。若再次结束仍未运行，钩子将自动执行安全清理（直接删除一次性临时文件，不删未提交源码与证据）。")
-            return {"continue": False, "reason": msg, "stopReason": msg}
-        return {"continue": True}
+            script = Path(__file__).resolve()
+            msg = ("空间卫生收尾门（Rule-52）：本任务仍有一次性受管临时目录未清理。请先执行收尾快照与清理后再结束：\n"
+                   f'"{sys.executable}" -B -X utf8 "{script}" closeout --work "{proj}" --apply\n'
+                   "（如需归档源码快照可加 --snapshot-source <源码目录>）。若再次结束仍未运行，钩子将自动执行安全清理并放行。")
+            rc, obj, err = build_host_response(host, "Stop", "continue", message=msg)
+            return rc, obj, err, "stop-nudge"
+        rc, obj, err = build_host_response(host, "Stop", "allow")
+        return rc, obj, err, "stop-clean"
 
-    return {"continue": True}
+
+def handle_hook(event: dict, host: str = "workbuddy") -> dict:
+    """Dict view of the host response (WB shape when host='workbuddy')."""
+    rc, obj, err, _note = process_hook_event(event, host=host)
+    if rc == 2:
+        out = dict(obj) if isinstance(obj, dict) else {}
+        out.setdefault("exit_code", 2)
+        out.setdefault("reason", err)
+        return out
+    out = dict(obj) if isinstance(obj, dict) else {}
+    if out == {} and host in ("workbuddy", "codebuddy"):
+        return {"continue": True}
+    return out
 
 
 def _self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="erp-sh-selftest-") as td:
         base = Path(td)
-        cfg_file = base / "cfg.json"
-        os.environ[CONFIG_ENV] = str(cfg_file)
+        os.environ[CONFIG_ENV] = str(base / "cfg.json")
         os.environ[STATE_DIR_ENV] = str(base / "state")
         archive = base / "archive-drive"
         troot = base / "temp-drive"
-        cfg = save_config(str(archive), str(troot), quota_gib=0.001)
+        cfg = save_config(str(archive), str(troot), quota_gib=0.01)
         assert Path(cfg["archive_root"]) == archive
         try:
-            save_config(str(base.anchor), str(troot), 1)
-            raise AssertionError("盘根应被拒绝")
+            save_config(str(archive), str(troot), quota_gib=0.000000001)
+            raise AssertionError("1-byte quota must be rejected")
         except ValueError:
             pass
-        # session owner
         r = init_session("task A", "sess-1")
         td1 = Path(r["temp_dir"])
-        (td1 / "junk.txt").write_text("x" * 1000, encoding="utf-8")
-        assert _valid_owner(td1, "sess-1")
+        (td1 / "junk.txt").write_text("x" * 100, encoding="utf-8")
+        assert _valid_owner(td1, "sess-1") is not None
         assert _valid_owner(td1, "sess-2") is None
-        # non-credentialed dir must not be swept
-        unowned = Path(cfg["temp_root"]) / "unowned-dir"
-        unowned.mkdir()
-        (unowned / "keep.txt").write_text("keep", encoding="utf-8")
-        # stale sweep with forged old created_at
-        own_doc = _read_json(_owner_path(td1))
-        old_ts = _now() - 3600 * 48
-        own_doc["created_at"] = old_ts
-        _atomic_json(_owner_path(td1), own_doc)
-        os.utime(str(td1), (old_ts, old_ts))
-        sw = sweep_stale(cfg, now=_now(), keep_session_ids={"sess-other"})
-        assert sw["swept_count"] == 1 and not td1.exists() and unowned.exists()
-        # junction/reparse not followed on remove
-        victim = base / "victim"
-        victim.mkdir()
-        (victim / "important.txt").write_text("safe", encoding="utf-8")
-        d2 = init_session("t2", "sess-2")
-        td2 = Path(d2["temp_dir"])
-        link = td2 / "linkdir"
-        made_link = False
-        try:
-            os.symlink(str(victim), str(link), target_is_directory=True)
-            made_link = True
-        except OSError:
-            pass
-        nf, nb = remove_tree_native(td2)
-        assert not td2.exists() and (victim / "important.txt").read_text("utf-8") == "safe"
-        # closeout scratch disposable + source snapshot tar
+        fake = Path(cfg["temp_root"]) / "fake"
+        fake.mkdir()
+        _atomic_json(_owner_path(fake), {"schema": 2, "version": 2, "kind": "session-temp",
+                                        "owner_token": "a" * 32, "task_id": "t", "session_id": "s",
+                                        "generation": "g" * 16, "created_at": _now() - 999999,
+                                        "root": os.path.normcase(str(fake)), "mac": "b" * 64})
+        assert _valid_owner(fake) is None
+        old = Path(cfg["temp_root"]) / "old1"
+        old.mkdir()
+        _atomic_json(_owner_path(old), {"version": 1, "owner_token": "c" * 32, "task_id": "t", "session_id": "s",
+                                       "created_at": _now() - 999999})
+        assert _valid_owner(old) is None
+        sw0 = sweep_stale(cfg, now=_now() + 3600 * 48, keep_session_ids=set())
+        assert td1.exists(), "active session without SessionEnd must be retained"
+        end_session("sess-1")
+        sw = sweep_stale(cfg, now=_now() + 3600 * 48)
+        assert sw["swept_count"] == 1 and not td1.exists() and fake.exists() and old.exists()
+
         work = base / "work"
-        (work / ".scratch" / "disp1").mkdir(parents=True)
-        (work / ".scratch" / "disp1" / "a.bin").write_bytes(b"z" * 4096)
-        (work / ".scratch" / "keep-dir").mkdir()
-        register_disposable(work, [".scratch/disp1"], "sess-3")
-        src = work / "mysrc"
-        src.mkdir()
-        (src / "main.py").write_text("print(1)\n", encoding="utf-8")
-        res = closeout(work, session_id="sess-3", snapshot_source_dir=src, apply=True)
-        assert res["state"] == "DONE" and not (work / ".scratch" / "disp1").exists()
-        assert (work / ".scratch" / "keep-dir").is_dir()
-        snap_dirs = list((archive / "snapshots").rglob("SNAPSHOT.json"))
-        assert snap_dirs and (src / "main.py").is_file()
-        # old releases keep newest 1
-        rel = work / "releases"
-        (rel / "old-v1").mkdir(parents=True)
-        (rel / "old-v1" / "p.zip").write_bytes(b"old")
-        time.sleep(0.05)
-        (rel / "new-v2").mkdir()
-        (rel / "new-v2" / "p.zip").write_bytes(b"new")
-        os.utime(rel / "old-v1", (1, 1))
-        rr = archive_old_releases(rel, archive, keep=1)
-        assert len(rr["kept"]) == 1 and (rel / "new-v2").is_dir() and not (rel / "old-v1").exists()
-        assert (archive / "old-releases" / "old-v1" / "p.zip").is_file()
-        # Stop hook bounded anti-loop on finished project
-        proj = work
-        (proj / "TASK_FLOW.json").write_text('{"task_id":"t1","mode":"full"}', encoding="utf-8")
-        (proj / "PENDING.md").write_text("- [x] done\n", encoding="utf-8")
-        di = init_session("t1", "sess-stop", work=proj)
-        (Path(di["temp_dir"]) / "big.bin").write_bytes(b"b" * 2000)
-        r1 = handle_hook({"hook_event_name": "Stop", "session_id": "sess-stop", "cwd": str(proj), "stop_hook_active": False})
-        assert r1.get("continue") is False and r1.get("reason")
-        r2 = handle_hook({"hook_event_name": "Stop", "session_id": "sess-stop", "cwd": str(proj), "stop_hook_active": True})
-        assert r2.get("continue") is True and not Path(di["temp_dir"]).exists()
-        # SessionEnd cleans only matching session owner
-        e1 = init_session("te", "sess-end-1")
-        e2 = init_session("te", "sess-end-2")
-        handle_hook({"hook_event_name": "SessionEnd", "session_id": "sess-end-1", "cwd": str(base)})
-        assert not Path(e1["temp_dir"]).exists() and Path(e2["temp_dir"]).exists()
-        print("[PASS] session_hygiene self-test: config/owner/native-delete/link-safe/snapshot/release-keep/Stop-bounded/SessionEnd all passed")
+        victim = work / ".scratch" / "older-active-task"
+        victim.mkdir(parents=True)
+        sentinel = victim / "user.txt"
+        sentinel.write_text("precious", encoding="utf-8")
+        try:
+            register_disposable(work, [".scratch/older-active-task"], "sess-3")
+            raise AssertionError("pre-existing scratch must be rejected")
+        except ValueError:
+            pass
+        res_pre = closeout(work, session_id="sess-3", apply=True)
+        assert res_pre["state"] == "DONE" and sentinel.read_text("utf-8") == "precious"
+
+        d_ok = create_disposable(work, ".scratch/fresh-disp", "sess-3")
+        (Path(d_ok["path"]) / "tmp.bin").write_bytes(b"q" * 100)
+        register_disposable(work, [".scratch/fresh-disp"], "sess-3")
+        res_ok = closeout(work, session_id="sess-3", apply=True)
+        assert res_ok["state"] == "DONE" and res_ok["exit_code"] == 0 and not Path(d_ok["path"]).exists()
+
+        r_q = init_session("qt", "sess-q")
+        ns_q = Path(r_q["temp_dir"])
+        marker_sz = os.lstat(native_path(ns_q / OWNER_FILE)).st_size
+        test_lim = marker_sz + 100
+        write_temp_file(ns_q, "a.bin", b"a" * 99, quota_bytes=test_lim)
+        try:
+            write_temp_file(ns_q, "b.bin", b"b" * 2, quota_bytes=test_lim)
+            raise AssertionError("over-quota write must be rejected")
+        except QuotaExceededError:
+            pass
+        assert not (ns_q / "b.bin").exists()
+
+        assert "allocated_bytes" in measure_space(work) and "volume_free_delta_bytes" in res_ok["space_accounting"]
+
+        crc, cobj, cerr = build_host_response("codex", "Stop", "continue", message="clean")
+        assert crc == 0 and cobj.get("decision") == "block" and cobj.get("reason") == "clean"
+        krc, kobj, kerr = build_host_response("kimi", "Stop", "continue", message="clean")
+        assert krc == 2 and kerr == "clean"
+        ksrc, ksobj, kserr = build_host_response("kimi", "SessionEnd", "block", message="clean")
+        assert ksrc == 0
+        print("[PASS] session_hygiene self-test: roots/HMAC-owner/session-lease/disposable/quota-space/host-protocol all passed")
         return 0
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Rule-52 session workspace hygiene engine")
+    ap = argparse.ArgumentParser(description="Rule-52 session workspace hygiene engine (hardened)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--hook", action="store_true", help="Run as lifecycle hook reading JSON event from stdin")
     ap.add_argument("--erp-hygiene-hook", action="store_true", help="Managed hygiene hook marker (do not remove)")
+    ap.add_argument("--host", default=None, help="Host profile for --hook (workbuddy, codebuddy, codex, kimi, qwen)")
+    ap.add_argument("--event", default=None, help="Fallback hook_event_name when host omits it on stdin")
     sub = ap.add_subparsers(dest="cmd")
 
-    c = sub.add_parser("configure", help="Configure archive_root and temp_root (interactive if roots omitted on TTY)")
+    c = sub.add_parser("configure", help="Configure archive_root and temp_root")
     c.add_argument("--archive-root")
     c.add_argument("--temp-root")
     c.add_argument("--quota-gib", type=float, default=2.0)
     c.add_argument("--sweep-stale-hours", type=int, default=DEFAULT_STALE_HOURS)
 
-    i = sub.add_parser("init", help="Create/register session temp namespace with owner token")
+    i = sub.add_parser("init", help="Create/register session temp namespace with owner token and active lease")
     i.add_argument("--task", required=True)
     i.add_argument("--session", required=True)
     i.add_argument("--work")
+    i.add_argument("--host", default="unknown")
 
-    d = sub.add_parser("register-disposable", help="Register .scratch/<sub> as task-disposable")
+    es = sub.add_parser("end-session", help="Record trustworthy session ended receipt")
+    es.add_argument("--session", required=True)
+    es.add_argument("--task")
+
+    cd = sub.add_parser("create-disposable", help="Create a NEW session-owned .scratch disposable directory")
+    cd.add_argument("--work", required=True)
+    cd.add_argument("--session", required=True)
+    cd.add_argument("--task")
+    cd.add_argument("path")
+
+    d = sub.add_parser("register-disposable", help="Verify/register only session-created .scratch directories")
     d.add_argument("--work", required=True)
     d.add_argument("--session", required=True)
     d.add_argument("paths", nargs="+")
 
-    co = sub.add_parser("closeout", help="Snapshot source/archive releases/delete disposable temp dirs")
+    co = sub.add_parser("closeout", help="Snapshot source/archive releases/delete owned disposable temp dirs")
     co.add_argument("--work", required=True)
     co.add_argument("--task")
     co.add_argument("--session")
@@ -976,8 +2599,14 @@ def main(argv=None) -> int:
     co.add_argument("--archive-root")
     co.add_argument("--apply", action="store_true")
 
-    sw = sub.add_parser("sweep-stale", help="Sweep expired orphan namespaces carrying owner credentials")
+    sw = sub.add_parser("sweep-stale", help="Sweep only ended-credentialled stale namespaces")
     sw.add_argument("--keep-session", action="append", default=[])
+
+    wt = sub.add_parser("write-temp", help="Write file into an owned namespace enforcing quota atomically")
+    wt.add_argument("--dir", required=True)
+    wt.add_argument("--rel", required=True)
+    wt.add_argument("--session")
+    wt.add_argument("--file", help="Read bytes from file instead of stdin")
 
     sp = sub.add_parser("space-report", help="Read-only report of volumes, temp namespaces and unowned leftovers")
     sp.add_argument("--work")
@@ -987,55 +2616,99 @@ def main(argv=None) -> int:
         return _self_test()
     if args.hook:
         try:
-            ev = json.load(sys.stdin)
+            raw = sys.stdin.read()
+            ev = json.loads(raw) if raw.strip() else {}
         except ValueError:
             ev = {}
-        out = handle_hook(ev if isinstance(ev, dict) else {})
-        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
-        return 0
-
-    if args.cmd == "configure":
+        if not isinstance(ev, dict):
+            ev = {}
+        if args.event and not ev.get("hook_event_name"):
+            ev["hook_event_name"] = args.event
+        host = args.host or os.environ.get("ERP_HYGIENE_HOST") or "workbuddy"
         try:
-            cfg = save_config(args.archive_root, args.temp_root, args.quota_gib, args.sweep_stale_hours) \
-                if (args.archive_root and args.temp_root) else configure_interactive(args.archive_root, args.temp_root, args.quota_gib)
-        except ValueError as e:
-            print(json.dumps({"state": "NEED_USER_CHOICE", "error": str(e)}, ensure_ascii=False))
-            return 2
-        print(json.dumps(cfg, ensure_ascii=False))
-        return 0
-    if args.cmd == "init":
-        print(json.dumps(init_session(args.task, args.session, Path(args.work) if args.work else None), ensure_ascii=False))
-        return 0
-    if args.cmd == "register-disposable":
-        print(json.dumps({"registered": register_disposable(Path(args.work), args.paths, args.session)}, ensure_ascii=False))
-        return 0
-    if args.cmd == "closeout":
-        res = closeout(Path(args.work), args.task, args.session,
-                       Path(args.snapshot_source) if args.snapshot_source else None,
-                       Path(args.release_dir) if args.release_dir else None,
-                       args.archive_root, args.apply)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd == "sweep-stale":
-        print(json.dumps(sweep_stale(keep_session_ids=set(args.keep_session or [])), ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd == "space-report":
-        vols = list_volumes()
-        cfg = load_config()
-        temp_dirs = []
-        troot = Path(cfg["temp_root"]) if cfg and cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
-        if troot.is_dir():
-            for ch in troot.iterdir():
-                if ch.is_dir() and not _is_reparse(ch):
-                    temp_dirs.append({"path": str(ch), "has_owner_credential": _valid_owner(ch) is not None,
-                                      "logical_bytes": dir_logical_bytes(ch)})
-        out = {"volumes": vols, "config": cfg, "temp_root": str(troot),
-               "temp_namespaces": sorted(temp_dirs, key=lambda x: x["logical_bytes"], reverse=True)}
-        if args.work:
-            sc = Path(args.work) / ".scratch"
-            out["work_scratch_bytes"] = dir_logical_bytes(sc)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+            rc, obj, err, _note = process_hook_event(ev, host=host)
+        except Exception as exc:
+            rc, obj, err, _note = build_host_response(host, str(ev.get("hook_event_name") or ""), "allow")
+            err = ""
+            try:
+                _append_event(_state_dir(), {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "hook-error-failopen",
+                                             "host": host, "error": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+        if obj is not None and len(obj) > 0:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        if err:
+            sys.stderr.write(str(err) + ("\n" if not str(err).endswith("\n") else ""))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return int(rc)
+
+    try:
+        if args.cmd == "configure":
+            try:
+                if args.archive_root and args.temp_root:
+                    cfg = save_config(args.archive_root, args.temp_root, args.quota_gib, args.sweep_stale_hours)
+                else:
+                    cfg = configure_interactive(args.archive_root, args.temp_root, args.quota_gib)
+            except ValueError as e:
+                print(json.dumps({"state": "NEED_USER_CHOICE", "error": str(e)}, ensure_ascii=False))
+                return 2
+            print(json.dumps(cfg, ensure_ascii=False))
+            return 0
+        if args.cmd == "init":
+            print(json.dumps(init_session(args.task, args.session, Path(args.work) if args.work else None, host=args.host), ensure_ascii=False))
+            return 0
+        if args.cmd == "end-session":
+            print(json.dumps(end_session(args.session, args.task), ensure_ascii=False))
+            return 0
+        if args.cmd == "create-disposable":
+            print(json.dumps(create_disposable(Path(args.work), args.path, args.session, args.task), ensure_ascii=False))
+            return 0
+        if args.cmd == "register-disposable":
+            print(json.dumps({"registered": register_disposable(Path(args.work), args.paths, args.session)}, ensure_ascii=False))
+            return 0
+        if args.cmd == "closeout":
+            res = closeout(Path(args.work), args.task, args.session,
+                           Path(args.snapshot_source) if args.snapshot_source else None,
+                           Path(args.release_dir) if args.release_dir else None,
+                           args.archive_root, args.apply)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return int(res.get("exit_code") or 0)
+        if args.cmd == "sweep-stale":
+            res = sweep_stale(keep_session_ids=set(args.keep_session or []))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("state") == "OK" else 1
+        if args.cmd == "write-temp":
+            raw = Path(args.file).read_bytes() if args.file else sys.stdin.buffer.read()
+            res = write_temp_file(Path(args.dir), args.rel, raw, expected_session=args.session)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.cmd == "space-report":
+            vols = list_volumes()
+            cfg = load_config()
+            temp_dirs = []
+            troot = Path(cfg["temp_root"]) if cfg and cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
+            if troot.is_dir():
+                for ch in troot.iterdir():
+                    if ch.is_dir() and not _is_reparse(ch):
+                        ms = measure_space(ch)
+                        temp_dirs.append({"path": str(ch), "has_valid_owner_credential": _valid_owner(ch) is not None,
+                                          "logical_bytes": ms["logical_bytes"],
+                                          "allocated_bytes": ms["allocated_bytes"] if ms["allocated_status"] == "OK" else None,
+                                          "allocated_status": ms["allocated_status"]})
+            out = {"volumes": vols, "config": cfg, "temp_root": str(troot), "host_profiles": HOST_PROFILES,
+                   "temp_namespaces": sorted(temp_dirs, key=lambda x: x["logical_bytes"], reverse=True)}
+            if args.work:
+                sc = Path(args.work) / ".scratch"
+                out["work_scratch_logical_bytes"] = dir_logical_bytes(sc)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+    except QuotaExceededError as exc:
+        print(json.dumps({"state": "QUOTA_EXCEEDED", "error": str(exc)}, ensure_ascii=False))
+        return 3
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(json.dumps({"state": "REJECT", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+        return 1
 
     ap.print_help()
     return 0

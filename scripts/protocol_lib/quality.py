@@ -2,10 +2,11 @@
 import hashlib
 import os
 import re
+import sqlite3
 from pathlib import Path
 
 from dispatch_guard import identifier, key, local
-from . import checklist, repair_gate, role_fit, role_routing, state, submit_gates, workbench_progress
+from . import checklist, finding_gate, repair_gate, role_fit, role_routing, state, submit_gates, workbench_progress
 
 FILE = 'QUALITY.json'
 ROLE_ROUTING_PENDING = '.protocol-state/role-routing-pending.json'
@@ -296,6 +297,8 @@ def prepare(base, work, actor, session, request, published=False):
     if deliverable not in DELIVERABLES:
         raise ValueError('交付类型须为 plan（方案/计划书）或 implementation（可运行实现）')
     plan['deliverable'] = deliverable
+    if request.get('strict_gates'):
+        plan['strict_gates'] = True
     if deliverable == 'plan' and not isinstance(request.get('non_goals'), list):
         raise ValueError('方案类交付须登记 non_goals（本轮不做的实施项，它们不阻塞定稿）')
     if 'non_goals' in request:
@@ -1117,6 +1120,19 @@ def self_check(base, data, work, actor, session, ticket, request, past):
         receipts=raw_receipts, explicit_receipts=request.get('condition_receipts'))
     if _cond_problems:
         raise ValueError('冻结准入条件未满足：' + '；'.join(_cond_problems))
+    # GATE-01 / GATE-03: finding ledger must be closed; strict per-item run receipts and host state validated.
+    open_finding_ids = finding_gate.ledger_open_ids(work, data)
+    if open_finding_ids:
+        raise ValueError('finding_ledger 存在未关闭条目，禁止 self-check 通过：' + '、'.join(open_finding_ids))
+    rr_norm = finding_gate.validate_run_receipts(work, plan, request, value.get('checks') or {}, value.get('artifacts') or {})
+    host_norm = finding_gate.validate_host_gate_report(work, plan, request)
+    if request.get('scope_coverage') is not None:
+        sc_cov = request['scope_coverage']
+        if not isinstance(sc_cov, dict):
+            raise ValueError('self-check scope_coverage 必须为对象')
+        cov_ids = sc_cov.get('issue_ids') or sc_cov.get('required_issue_ids')
+        if isinstance(cov_ids, list) and set(cov_ids) != set(plan['items']):
+            raise ValueError('self-check scope_coverage issue_ids 与冻结 plan.items 集合不一致')
     result = {'agent':actor,'session':session,'ticket':ticket,'at':state.stamp(),'checks':checks,'binding':value,
               'batch': data.get('batch') or None,
               'workspace':workspace_manifest(work),
@@ -1128,6 +1144,10 @@ def self_check(base, data, work, actor, session, ticket, request, past):
               'proof_signature':proof_signature(value),'repairs':repairs,
               'artifacts':value.get('artifacts') or {},
               'normalized_artifacts':norm_baseline}
+    if rr_norm is not None:
+        result['run_receipts'] = rr_norm
+    if host_norm is not None:
+        result['host_gate'] = host_norm
     if received.get('phase')=='diagnose' and isinstance(request.get('diagnosis'),dict):
         result['diagnosis'] = {k: text(v,k) for k,v in request['diagnosis'].items() if isinstance(v,str) and v.strip()}
         result['after_diagnosis'] = True
@@ -1135,7 +1155,10 @@ def self_check(base, data, work, actor, session, ticket, request, past):
     return result
 
 
-def candidate(data, work, actor, session, ticket, past, draft=None):
+def candidate(data, work, actor, session, ticket, past, draft=None, base=None):
+    if base is None:
+        base = Path(work) / '.protocol-state' / 'quality-budget'
+        base.mkdir(parents=True, exist_ok=True)
     role_fit.require(fit(data),'producer','reviewer')
     proof = data.get('self_check',{})
     if ((proof.get('agent'),proof.get('session'),proof.get('ticket'))!=(actor,session,ticket)
@@ -1161,6 +1184,18 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
     if verified_thinking != proof.get('thinking'):
         raise ValueError('self-check 思维调用记录与当前任务判据不符或被修改，请重新执行 self-check')
     submit_gates.verify_hidden_audit(work, proof.get('hidden_audit'))
+    open_ledger_ids = finding_gate.ledger_open_ids(work, data)
+    if open_ledger_ids:
+        raise ValueError('GATE-01：finding_ledger 存在未关闭条目，拒绝发布：' + '、'.join(open_ledger_ids))
+    finding_gate.verify_run_receipts_recompute(work, proof)
+    art_shas_now = set(value.get('artifacts', {}).values())
+    for _iid, _rec in (proof.get('run_receipts') or {}).items():
+        if _rec.get('candidate_sha256') not in art_shas_now:
+            raise ValueError(f'自检日志绑定的 candidate_sha256 不属于当前候选（复用旧候选日志）：{_iid}')
+    if data['plan'].get('strict_gates') or 'GATE-03' in (data['plan'].get('items') or {}):
+        hg_re = finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': proof.get('host_gate')})
+        if hg_re != proof.get('host_gate'):
+            raise ValueError('GATE-03 host_gate 自检记录与发布复核重算不一致')
     contract = history.get('repair_contract') or {}
     if contract and (contract.get('issues') or contract.get('condition_rules') or contract.get('resubmit_conditions')):
         receipts = []
@@ -1179,7 +1214,7 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
         previous_business = history.get('business_signature')
         if previous_business == proof.get('business_signature') and not proof.get('after_diagnosis'):
             raise ValueError('同一缺陷的业务成品与业务证据没有变化，也未提交新的诊断结论；请先在其原失败入口取得可验证变化')
-    batch = resolve_batch(data, history)
+    batch = finding_gate.reconcile_batch_numbers(base, resolve_batch(data, history))
     converging = bool(batch.get('batch_id')) and bool(batch.get('converging')) and int(batch.get('batch_round', 0)) >= MAX_BATCH_ROUNDS
     review_mode = 'ordinary'
     closure_request = None
@@ -1191,9 +1226,12 @@ def candidate(data, work, actor, session, ticket, past, draft=None):
                              '须提交独立结案核验请求 closure（不增加普通审核轮次）')
         closure_request = validate_closure_request(draft, data['plan'], batch, proof['signature'])
         review_mode = 'closure'
+    open_issue_ids = sorted({str(b.get('id')) for b in (history.get('blockers') or []) if isinstance(b, dict) and b.get('id')})
+    persistent_budget = finding_gate.check_budget_for_publish(
+        base, review_mode, proof['signature'], batch, proof, open_issue_ids)
     phase = 'closure_reviewing' if review_mode == 'closure' else 'reviewing'
     return {'phase':phase,'review_mode':review_mode,'closure_request':closure_request,
-            'batch':batch,'self_check':proof,'signature':proof['signature'],
+            'batch':batch,'self_check':proof,'signature':proof['signature'],'persistent_budget':persistent_budget,
             'business_signature':proof.get('business_signature'),
             'prior_blockers':history.get('blockers',[]),'prior_repeats':history.get('repeat_ids',[]),
             'prior_contract':history.get('repair_contract') or history.get('prior_contract') or None,
@@ -1222,6 +1260,9 @@ def review(base, data, work, actor, session, ticket, past, request):
                                        context_text=_ctx_rv, bound_paths=_bpaths_rv)
     checks, blockers, deferred = [], [], []
     full = all_checks(plan,request)
+    # GATE-01: structured findings + report static blockers validated BEFORE any store/CURRENT write.
+    # Any open/unclosed extra finding or unmapped report blocker raises ValueError here (no ticket/CURRENT written).
+    fg_val = finding_gate.pre_review_validate(base, work, plan, request, full)
     carried = set()
     all_ids = set(plan['items'])
     if set(full) != all_ids:
@@ -1352,7 +1393,7 @@ def review(base, data, work, actor, session, ticket, past, request):
                                                   previous=prior_contract, exit_info=exit_info)
                        if blockers else None)
     # ---- three-round batch ledger (stable batch_id, one increment per failed ordinary review) ----
-    batch = normalize_batch(candidate_record.get('batch')) or resolve_batch(data, {}) or empty_batch()
+    batch = finding_gate.reconcile_batch_numbers(base, normalize_batch(candidate_record.get('batch')) or resolve_batch(data, {}) or empty_batch())
     review_mode = candidate_record.get('review_mode', 'ordinary')
     converging = False
     closure_result = None
@@ -1362,18 +1403,25 @@ def review(base, data, work, actor, session, ticket, past, request):
             batch = make_batch(base.name, blocker_ids, 0)
         if review_mode == 'closure':
             previous_closure = batch.get('closure') if isinstance(batch.get('closure'), dict) else {}
+            st_clo = finding_gate.record_closure_review_attempt(base, False, candidate_record['signature'], blocker_ids)
+            finding_gate.record_last_failed_closure_hashes(base, blockers)
             closure_result = {'status': 'failed', 'batch_id': batch['batch_id'],
                               'candidate_signature': candidate_record['signature'],
                               'review_no': review_no, 'at': state.stamp(),
                               'reviewer': actor, 'reviewer_session': session,
                               'blocker_ids': blocker_ids,
-                              'attempt': int(previous_closure.get('attempt', 0)) + 1,
+                              'attempt': max(int(previous_closure.get('attempt', 0)) + 1, int(st_clo['closure_attempts'])),
+                              'failed_evidence_shas': {str(b['id']): (b.get('failed_evidence') or {}).get('file_sha256')
+                                                       for b in blockers if isinstance(b, dict) and b.get('failed_evidence')},
                               'note': '独立结案核验未通过：保留同批与生产工作，不生成普通退回轮次'}
             batch['closure'] = closure_result
             batch['converging'] = True
+            if st_clo.get('status') == 'escalated' or int(st_clo.get('closure_attempts') or 0) >= MAX_BATCH_ROUNDS:
+                batch['escalated'] = True
             converging = True
         else:
-            batch['batch_round'] = int(batch.get('batch_round', 0)) + 1
+            st_ord = finding_gate.record_ordinary_review_failure(base, candidate_record['signature'], blocker_ids)
+            batch['batch_round'] = max(int(batch.get('batch_round', 0)) + 1, int(st_ord['ordinary_failures']))
             batch.setdefault('history', []).append({
                 'round': batch['batch_round'], 'review_no': review_no,
                 'candidate_signature': candidate_record['signature'], 'ticket': ticket,
@@ -1388,11 +1436,12 @@ def review(base, data, work, actor, session, ticket, past, request):
     else:
         if review_mode == 'closure':
             previous_closure = batch.get('closure') if isinstance(batch.get('closure'), dict) else {}
+            st_clo = finding_gate.record_closure_review_attempt(base, True, candidate_record['signature'], [])
             closure_result = {'status': 'passed', 'batch_id': batch.get('batch_id'),
                               'candidate_signature': candidate_record['signature'],
                               'review_no': review_no, 'at': state.stamp(),
                               'reviewer': actor, 'reviewer_session': session,
-                              'attempt': int(previous_closure.get('attempt', 0)) + 1,
+                              'attempt': max(int(previous_closure.get('attempt', 0)) + 1, int(st_clo['closure_attempts'])),
                               'checks': [{'id': row['id'], 'outcome': row['outcome']} for row in checks]}
             batch['closure'] = closure_result
             batch['converging'] = False
@@ -1410,17 +1459,20 @@ def review(base, data, work, actor, session, ticket, past, request):
               'budget_exceeded': b_exceeded, 'review_no': review_no, 'max_review_rounds': cap,
               'review_mode': review_mode, 'batch': batch, 'batch_round': batch.get('batch_round', 0),
               'converging': bool(converging), 'closure': closure_result,
+              'findings': fg_val['findings'], 'report_sha256': fg_val['report_sha256'],
+              'persistent_budget': finding_gate.get_budget_state(base),
               'reused_ids':sorted(carried),
               'repeat_ids':sorted(prior & {row['id'] for row in blockers}),
               'known_issues':[{'id': key, **{k: v for k, v in entry.items() if k != 'id'}} for key, entry in sorted(known.items())],
               'repeat_diagnosis':repeated_block or None,
               'review_count':candidate_record.get('review_count',0)+1}
+    new_ledger = finding_gate.make_ledger(fg_val['findings'])
     if not blockers:
-        store(base,{**data,'review':result,'batch':batch})
+        store(base,{**data,'review':result,'batch':batch,'finding_ledger':new_ledger})
     else:
         # Persist batch/closure state on the task identity even when blockers are returned; a new
         # ticket, agent, model, budget revision or repack cannot reset the batch.
-        store(base,{**data,'batch':batch})
+        store(base,{**data,'batch':batch,'finding_ledger':new_ledger})
     return result
 
 
@@ -1485,6 +1537,23 @@ def verify_for_owner(base, data, work, actor, session, ticket, spec):
     require_current(base,data,work,actor,session,ticket,'reviewer')
     if result.get('assignment_sha256')!=role_fit.stamp(assignment):
         raise ValueError('审核所用模型配置已有变化，请以当前实际配置复核同一候选')
+    # GATE-01 / GATE-03 final hard check before AWAIT_USER_REVIEW and phase=verified can be produced
+    open_ledger_now = finding_gate.ledger_open_ids(work, data)
+    if open_ledger_now:
+        raise ValueError('GATE-01：存在未关闭的发现账本条目，禁止 publish --review 发布终验：' + '、'.join(open_ledger_now))
+    for f_row in (result.get('findings') or []):
+        if f_row.get('status') != 'closed':
+            raise ValueError(f"GATE-01：发现 {f_row.get('id')} 未关闭，禁止发布用户终验")
+        ok_c, why_c = finding_gate.is_finding_closed(work, f_row)
+        if not ok_c:
+            raise ValueError(f"GATE-01：finding {f_row.get('id')} 关闭证据复核未通过：{why_c}")
+    if data['plan'].get('strict_gates') or 'GATE-03' in (data['plan'].get('items') or {}):
+        finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': quality['self_check'].get('host_gate')})
+    if quality['self_check'].get('run_receipts'):
+        finding_gate.verify_run_receipts_recompute(work, quality['self_check'])
+    _pb_owner = finding_gate.get_budget_state(base)
+    if str(_pb_owner.get('status')) == 'escalated' and not (result.get('closure') or {}).get('status') == 'passed':
+        raise ValueError('GATE-02：批次处于 escalated（持久预算超限）且结案核验未通过，禁止发布用户终验')
     proof = quality['self_check']
     if (proof['plan_sha256']!=plan_sha(data)
             or binding(work,data['plan'],proof['checks'])!=proof['binding']):
@@ -1494,7 +1563,9 @@ def verify_for_owner(base, data, work, actor, session, ticket, spec):
             raise ValueError('审核证据已变化，请重新复核 '+row['id'])
     return {'phase':'verified','review_mode':result.get('review_mode','ordinary'),'batch':batch,
             'closure':batch.get('closure'),'self_check':proof,'signature':quality['signature'],'review':result,
-            'review_count':result['review_count'],'blockers':[],'deferred':deferred_view(result)}
+            'review_count':result['review_count'],'blockers':[],'deferred':deferred_view(result),
+            'findings':result.get('findings', []), 'host_gate':proof.get('host_gate'),
+            'persistent_budget':_pb_owner}
 
 
 def evidence_paths(result):
@@ -1552,8 +1623,17 @@ def view(data, mark, ticket, task_status, base=None, head=None):
     persisted = data.get('review',{})
     assignment = fit(data)
     assigned = assignment_view(data,assignment,base,head)
+    view_work = Path(head.get('continuation_workspace') or data.get('workspace')) if head else Path(data.get('workspace') or '.')
+    ledger_open = []
+    if isinstance(data.get('finding_ledger'), dict):
+        try:
+            ledger_open = finding_gate.ledger_open_ids(view_work, data)
+        except (ValueError, OSError):
+            ledger_open = ['LEDGER-INTEGRITY-UNVERIFIABLE']
+    report_blocker_ids = [str(r.get('id')) for r in (persisted.get('blockers') or []) if isinstance(r, dict) and r.get('id')]
+    has_open_blockers = bool(ledger_open) or bool(report_blocker_ids)
     if (phase=='reviewing' and assigned['status']!='MISMATCH' and ticket==persisted.get('candidate_ticket') and not persisted.get('blockers')
-            and persisted.get('assignment_sha256')==role_fit.stamp(assignment)):
+            and persisted.get('assignment_sha256')==role_fit.stamp(assignment) and not has_open_blockers):
         phase, report = 'verified', persisted
     labels = {'intake':'等你答复','building':'生产与自检','reviewing':'独立审核','repairing':'按审核清单返工',
               'diagnose':'同缺陷无业务进展 · 留在当前生产端诊断',
@@ -1581,9 +1661,31 @@ def view(data, mark, ticket, task_status, base=None, head=None):
         closure = report.get('closure') if isinstance(report.get('closure'), dict) else batch.get('closure')
         if not isinstance(closure, dict) or closure.get('status') != 'passed':
             phase = 'converging'
-    return {'phase':phase,'progress_label':labels[phase],'next':actions[phase],'question_count':len(waiting),
+    if phase == 'verified' and (ledger_open or (persisted.get('blockers'))):
+        phase = 'repairing'
+    open_ids_all = sorted(set(ledger_open) | set(report_blocker_ids) | {
+        str(b.get('id')) for b in outstanding if isinstance(b, dict) and b.get('id') and phase != 'verified'})
+    pb_view = None
+    if base is not None:
+        try:
+            pb_view = finding_gate.get_budget_state(base)
+        except (OSError, sqlite3.Error, RuntimeError):
+            pb_view = None
+    hg_view = quality.get('host_gate') or persisted.get('host_gate') or (quality.get('self_check') or {}).get('host_gate')
+    host_hooks_view = None
+    if isinstance(hg_view, dict):
+        hg_summary = hg_view.get('summary') or {}
+        host_hooks_view = {'summary': hg_summary, 'all_pass': bool(hg_view.get('all_pass')),
+                           'status': 'PASS' if hg_view.get('all_pass') else 'UNVERIFIABLE',
+                           'unknown_or_unverified_present': not bool(hg_view.get('all_pass'))}
+    if open_ids_all and phase == 'verified':
+        phase = 'repairing'
+    progress_label = '待返工/未验收（存在未关闭阻断）' if (open_ids_all and phase in ('repairing', 'diagnose', 'escalate', 'converging')) else labels[phase]
+    return {'phase':phase,'progress_label':progress_label,'next':actions[phase],'question_count':len(waiting),
             'questions':waiting,'coverage':{'total':len(data['plan']['items']),'checked':checked},
             'blockers':outstanding if phase in ('repairing','diagnose','escalate','converging','closure_reviewing') else [],
+            'open_blocker_ids':open_ids_all, 'open_blocker_count':len(open_ids_all),
+            'host_hooks':host_hooks_view, 'persistent_budget':pb_view,
             'repeat_ids':quality.get('repeat_ids',[]),'user_action':user_action,
             'batch':batch,'batch_id':batch.get('batch_id'),'batch_round':int(batch.get('batch_round', 0)),
             'max_batch_rounds':MAX_BATCH_ROUNDS,'converging':bool(batch.get('converging')) or phase == 'converging',

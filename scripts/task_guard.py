@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from check_pending import parse_items
-from protocol_lib import checklist, intake, quality, state
+from protocol_lib import checklist, finding_gate, intake, quality, state
 
 
 def pending_reviews(root):
@@ -233,6 +233,33 @@ def decision(root):
     if questions:
         return {**result,"decision":"WAIT","questions":questions,
                 "reason":"已处理可独立进行的事项。集中答复后沿用原任务。"}
+    # GATE-01 consistency: PENDING all checked is NOT sufficient when structured finding ledger still has open items
+    # or (for strict_gates contracts) PENDING issue set differs from frozen plan.items set.
+    if brief and isinstance(brief.get('plan'), dict):
+        open_q = []
+        try:
+            open_q = finding_gate.ledger_open_ids(root, brief)
+        except ValueError as exc:
+            return {**result, "decision": "CONTINUE", "open": len(open_items), "open_finding_ids": ["LEDGER-UNVERIFIABLE"],
+                    "next_id": "QUALITY-FINDINGS", "ready": ["QUALITY-FINDINGS"],
+                    "reason": f"finding_ledger 台账完整性未通过核验，禁止转入验收：{exc}"}
+        strict_plan = bool(brief['plan'].get('strict_gates'))
+        plan_ids = set((brief['plan'].get('items') or {}).keys())
+        line_ids = {r['id'] for r in lines}
+        if open_q or (strict_plan and line_ids != plan_ids):
+            miss_p = sorted(plan_ids - line_ids) if strict_plan else []
+            extra_p = sorted(line_ids - plan_ids) if strict_plan else []
+            msg_parts = []
+            if open_q:
+                msg_parts.append("结构化发现账本存在未关闭阻断 ID：" + "、".join(open_q))
+            if miss_p:
+                msg_parts.append("PENDING 缺少冻结判据 ID：" + "、".join(miss_p))
+            if extra_p:
+                msg_parts.append("PENDING 多出未登记冻结判据 ID：" + "、".join(extra_p))
+            return {**result, "decision": "CONTINUE", "open": len(open_items) or len(open_q),
+                    "open_finding_ids": sorted(set(open_q) | set(miss_p)),
+                    "next_id": "QUALITY-FINDINGS", "ready": ["QUALITY-FINDINGS"],
+                    "reason": "待返工/未验收（GATE-01 待办与发现闭环未齐）：" + "；".join(msg_parts)}
     return {**result,"decision":"VERIFY","reason":"待办已核齐，转本次成品验收。完成状态由接收端给出。"}
 
 
