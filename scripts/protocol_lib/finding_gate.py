@@ -941,11 +941,15 @@ def check_budget_for_publish(base: Path, review_mode: str, candidate_sig: str, b
                     if unchanged:
                         raise ValueError("已知阻断项证据内容未更新（仅改路径/文字说明/换票不算新证据）：" + "、".join(unchanged[:6]))
         else:
-            # Ordinary publish: batch_round >= 3 blocks 4th ordinary submit (redundant safety net with candidate)
-            if ord_used >= MAX_ROUNDS and (not isinstance((batch_snap or {}).get("closure"), dict) or not (proof.get("closure_request"))):
-                # caller (quality.candidate) already handles CONVERGING ordinary rejection with exact error message;
-                # only raise when draft did NOT provide closure (review_mode == 'ordinary')
-                pass
+            # Ordinary publish: bottom-level gate ALSO refuses 4th ordinary submission directly.
+            # Never rely solely on quality.candidate CONVERGING wrapper: direct callers of check_budget_for_publish
+            # with review_mode='ordinary' and ord_used >= MAX_ROUNDS must fail closed.
+            if ord_used >= MAX_ROUNDS:
+                raise ValueError(
+                    f"GATE-02/HYG-17：持久普通审核失败轮数预算已耗尽（ord_used={ord_used} >= max_rounds={MAX_ROUNDS}），"
+                    "底层发布预算门直接拒绝第 4 次普通送审（换 ticket/session/version/repack、篡改 batch_round 或直接调用底层入口均不可绕过）。"
+                    "须改用独立结案核验 closure（受 max_closure_attempts=3 约束）或 owner 显式授权的新 batchID。"
+                )
 
         r2 = conn.execute("SELECT * FROM budget_state WHERE scope_key=?", (key,)).fetchone()
         st = _row_to_state(r2)

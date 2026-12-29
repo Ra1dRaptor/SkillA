@@ -109,6 +109,7 @@ def run_cli(script: Path, args: list[str], env_add: dict, stdin_text: str | None
 
 @case("HYG-01-NEG")
 def hyg01_neg():
+    import sqlite3
     with isolated_env() as (b, _, _):
         work = b / "work"
         victim = work / ".scratch" / "older-active-task"
@@ -121,7 +122,6 @@ def hyg01_neg():
             sh.register_disposable(work, [".scratch/older-active-task"], sid)
         except ValueError:
             rejected = True
-        # Also test direct hand-written hygiene-owned.json forgery (no MAC/SQLite record) is ignored by closeout
         od = work / ".protocol-state" / "hygiene-owned.json"
         od.parent.mkdir(parents=True, exist_ok=True)
         od.write_text(json.dumps({"items": {".scratch/older-active-task": {"session_id": sid}}}), encoding="utf-8")
@@ -129,7 +129,67 @@ def hyg01_neg():
         assert rejected, "register_disposable accepted pre-existing non-owned scratch directory"
         assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "pre-existing active data", "sentinel was deleted!"
         assert not any("older-active-task" in str(x.get("path")) for x in receipt.get("removed_items", []))
-        return "pre-existing & forged-ledger scratch rejected and sentinel bytes intact"
+
+        # NEW Codex blocker negative A: attacker INSERTS a forged SQLite `disposable` row for a PRE-EXISTING directory
+        # with real volume/fileID, session_id = attacker sid, and a fake `mac` (no valid HMAC, no .erp-owner.json).
+        work_a = b / "work-forge-row"
+        v_a = work_a / ".scratch" / "preexisting-forge"
+        v_a.mkdir(parents=True)
+        s_a = v_a / "keep.txt"
+        s_a.write_text("precious pre-existing sentinel A", encoding="utf-8")
+        sri = sh._handle_identity(work_a / ".scratch")
+        cid = sh._handle_identity(v_a)
+        norm_a = os.path.normcase(os.path.abspath(str(v_a)))
+        conn = sqlite3.connect(str(sh._db_path()))
+        conn.execute("INSERT OR REPLACE INTO disposable(norm_path, session_id, task_id, scratch_vol, scratch_fid, scratch_fp, child_vol, child_fid, child_fp, mac, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     (norm_a, "attacker-sid-forge", "evil-task", str(sri["volume"]), str(sri["file_id"]), sri["final_path"],
+                      str(cid["volume"]), str(cid["file_id"]), cid["final_path"], "a" * 64, sh._now()))
+        conn.commit()
+        conn.close()
+        reg_a_rejected = False
+        try:
+            sh.register_disposable(work_a, [".scratch/preexisting-forge"], "attacker-sid-forge")
+        except ValueError:
+            reg_a_rejected = True
+        assert reg_a_rejected, "forged SQLite disposable row allowed ratifying a pre-existing directory!"
+
+        # NEW Codex blocker negative B: legitimate disposable of sidA has its SQLite row session_id + owned entry
+        # tampered to attacker sidB (file identity unchanged!). Must still fail HMAC + .erp-owner.json cross-check.
+        work_b = b / "work-cross-sess"
+        d_b = sh.create_disposable(work_b, ".scratch/creator-owned", "original-sid-A", "task-A")
+        p_b = Path(d_b["path"]) / "payload.bin"
+        p_b.write_bytes(b"belongs to session A only")
+        conn = sqlite3.connect(str(sh._db_path()))
+        conn.execute("UPDATE disposable SET session_id=? WHERE norm_path=?", ("attacker-sid-B", os.path.normcase(os.path.abspath(d_b["path"]))))
+        conn.commit()
+        conn.close()
+        od_b = work_b / ".protocol-state" / "hygiene-owned.json"
+        doc_b = json.loads(od_b.read_text("utf-8"))
+        doc_b["items"][".scratch/creator-owned"]["session_id"] = "attacker-sid-B"
+        od_b.write_text(json.dumps(doc_b), encoding="utf-8")
+        reg_b_rejected = False
+        try:
+            sh.register_disposable(work_b, [".scratch/creator-owned"], "attacker-sid-B")
+        except ValueError:
+            reg_b_rejected = True
+        assert reg_b_rejected, "DB session_id + owned session_id tamper bypassed HMAC/.erp-owner.json binding!"
+        rec_b = sh.closeout(work_b, session_id="attacker-sid-B", archive_root=str(b / "archive"), apply=True)
+        assert p_b.is_file() and p_b.read_bytes() == b"belongs to session A only", "cross-session tamper deleted original session's file!"
+        assert not any(str(x.get("path")) == d_b["path"] for x in rec_b.get("removed_items", [])), "forged entry was removed in receipt"
+
+        # NEW negative C: real disposable's .erp-owner.json marker deleted/tampered -> _verify_disposable_entry rejects & closeout refuses
+        work_c = b / "work-marker-tamper"
+        d_c = sh.create_disposable(work_c, ".scratch/marker-tamper", "sess-marker-c", "task-C")
+        c_path = Path(d_c["path"])
+        f_c = c_path / "inside.txt"
+        f_c.write_bytes(b"must survive without valid marker")
+        (c_path / sh.OWNER_FILE).unlink()
+        owned_c_meta = json.loads((work_c / ".protocol-state" / "hygiene-owned.json").read_text("utf-8"))["items"][".scratch/marker-tamper"]
+        ok_c, _why_c = sh._verify_disposable_entry(work_c, ".scratch/marker-tamper", "sess-marker-c", owned_c_meta)
+        assert not ok_c, "_verify_disposable_entry passed with missing .erp-owner.json!"
+        rec_c = sh.closeout(work_c, session_id="sess-marker-c", archive_root=str(b / "archive"), apply=True)
+        assert f_c.is_file() and f_c.read_bytes() == b"must survive without valid marker", "markerless disposable content deleted!"
+        return "pre-existing & forged SQLite row, cross-session DB/owned tamper and marker deletion all rejected; sentinels intact"
 
 
 @case("HYG-01-POS")
@@ -143,6 +203,8 @@ def hyg01_pos():
         p.write_bytes(b"disposable payload")
         reg = sh.register_disposable(work, [".scratch/owned-run"], sid)
         assert reg == [".scratch/owned-run"], reg
+        odoc = json.loads((Path(d["path"]) / sh.OWNER_FILE).read_text("utf-8"))
+        assert odoc.get("schema") == sh.OWNER_SCHEMA and odoc.get("kind") == "scratch-disposable" and odoc.get("disposable_mac") == d["mac"] and len(odoc.get("mac") or "") == 64, odoc
         rec = sh.closeout(work, session_id=sid, archive_root=str(b / "archive"), apply=True)
         assert rec["state"] == "DONE" and not Path(d["path"]).exists(), rec
         return f"session-created disposable registered & cleaned (removed_count={rec['removed_count']})"
@@ -238,7 +300,81 @@ def hyg03_neg():
         (work2 / "CURRENT.json").write_text(json.dumps({"state": "AWAIT_USER_REVIEW", "snapshot_files": ["rel/cand-r10/candidate.zip"]}), encoding="utf-8")
         rr2 = sh.archive_old_releases(rel2, b / "archive2", keep=1)
         assert (a2 / "candidate.zip").exists() and not (rel2 / "z-old").exists(), rr2
-        return "active TASK_FLOW reviewing & CURRENT AWAIT_USER_REVIEW candidates both protected regardless of mtime"
+
+        # NEW Codex blocker race A: NEW ACTIVE reference appears AFTER initial scan, DURING staging copy (post-copy, pre-remove).
+        work3 = b / "work-race-post-stage"
+        rel3 = work3 / "rel"
+        rel3.mkdir(parents=True)
+        for i in range(3):
+            d = rel3 / f"rel-cand-{i}"
+            d.mkdir()
+            (d / "candidate.zip").write_bytes(f"race-A-pkg-{i}".encode())
+            os.utime(d, (100 + i, 100 + i))  # rel-cand-0 oldest
+        arc3 = b / "archive-race-a"
+        real_stage = sh._safe_copy_tree_staging
+        fired = {"n": 0}
+        fired_info = {}
+
+        def stage_then_publish_ref(src, dst_parent, dst_name):
+            out = real_stage(src, dst_parent, dst_name)
+            if fired["n"] == 0:
+                fired["n"] += 1
+                fired_info["src"] = Path(src)
+                fired_info["bytes"] = (Path(src) / "candidate.zip").read_bytes()
+                # Simulate another process concurrently publishing ACTIVE CURRENT.json pointing at THIS package
+                (work3 / "CURRENT.json").write_text(json.dumps({
+                    "state": "ACTIVE", "owner": "concurrent-writer", "ticket": "race-a-ticket",
+                    "candidate_package": str(Path(src) / "candidate.zip"), "name": Path(src).name,
+                }), encoding="utf-8")
+            return out
+
+        sh._safe_copy_tree_staging = stage_then_publish_ref
+        try:
+            rr3 = sh.archive_old_releases(rel3, arc3, keep=1, work=work3)
+        finally:
+            sh._safe_copy_tree_staging = real_stage
+        assert fired_info.get("src") is not None, "race A injection never fired"
+        d_hit = fired_info["src"]
+        assert d_hit.is_dir() and (d_hit / "candidate.zip").read_bytes() == fired_info["bytes"], f"race A deleted newly referenced source: {rr3}"
+        assert str(d_hit) in rr3.get("protected_active", []), rr3
+        leftover_staging = [p.name for p in (arc3 / "old-releases").iterdir() if p.name.startswith(".staging-")] if (arc3 / "old-releases").exists() else []
+        assert not leftover_staging, f"staging leftovers after race A abort: {leftover_staging}"
+        aborted_hit_to = [x for x in (arc3 / "old-releases").glob(d_hit.name + "*") if x.is_dir()]
+        assert not aborted_hit_to, f"aborted archive copy still left in old-releases for race A: {aborted_hit_to}"
+
+        # NEW Codex blocker race B: reference appears DURING native source removal -> post-remove CAS restores source from verified copy.
+        work4 = b / "work-race-during-remove"
+        rel4 = work4 / "rel"
+        target4 = rel4 / "victim-rm"
+        target4.mkdir(parents=True)
+        (target4 / "candidate.zip").write_bytes(b"RACE-B-CRITICAL-CANDIDATE-BYTES" * 50)
+        other4 = rel4 / "other-keep"
+        other4.mkdir()
+        (other4 / "candidate.zip").write_bytes(b"other-keep-payload")
+        os.utime(target4, (100, 100))
+        os.utime(other4, (500, 500))
+        real_rm_report = sh.remove_tree_report
+        injected = {"done": False}
+
+        def rm_then_inject_ref(path_arg):
+            if (not injected["done"]) and os.path.normcase(os.path.abspath(str(path_arg))) == os.path.normcase(os.path.abspath(str(target4))):
+                injected["done"] = True
+                (work4 / "TASK_FLOW.json").write_text(json.dumps({
+                    "task_id": "concurrent-task", "state": "reviewing",
+                    "candidate": str(target4 / "candidate.zip"),
+                }), encoding="utf-8")
+            return real_rm_report(path_arg)
+
+        sh.remove_tree_report = rm_then_inject_ref
+        try:
+            rr4 = sh.archive_old_releases(rel4, b / "archive-race-b", keep=1, work=work4)
+        finally:
+            sh.remove_tree_report = real_rm_report
+        assert injected["done"], "race B injection never fired on source removal"
+        assert target4.is_dir() and (target4 / "candidate.zip").read_bytes() == b"RACE-B-CRITICAL-CANDIDATE-BYTES" * 50, f"race B source not restored intact: {rr4}"
+        assert str(target4) in rr4.get("protected_active", []), rr4
+
+        return "active refs protected; race A (ref added during staging) aborts & keeps source; race B (ref added during removal) restores source byte-identical"
 
 
 @case("HYG-03-POS")
@@ -518,6 +654,11 @@ def hyg07_neg():
         ra = sh.init_session(task_a, sid, work=work_a)
         rb = sh.init_session(task_b, sid, work=work_b)
         da, db = Path(ra["temp_dir"]), Path(rb["temp_dir"])
+        import hashlib as _hl
+        exp_a_name = _hl.sha256(sh._canon_json([task_a, sid])).hexdigest()
+        exp_b_name = _hl.sha256(sh._canon_json([task_b, sid])).hexdigest()
+        assert da.name == exp_a_name and db.name == exp_b_name and len(da.name) == 64 and len(db.name) == 64, (da.name, db.name)
+        assert sh._session_dir_name("any-task", "any-sess") == _hl.sha256(sh._canon_json(["any-task", "any-sess"])).hexdigest()
         assert da != db and ra["owner_token"] != rb["owner_token"], "collision in dir or token!"
         (da / "a.txt").write_text("task A data", encoding="utf-8")
         (db / "b.txt").write_text("task B precious data", encoding="utf-8")
@@ -1129,6 +1270,23 @@ def hyg17_neg():
         # Tamper QUALITY.json-like batch dict downward -> reconcile restores DB high-water
         rec = finding_gate.reconcile_batch_numbers(base, {"batch_round": 0, "closure": {"attempt": 0}})
         assert rec["batch_round"] >= 0 and rec["closure"]["attempt"] >= 3, rec
+
+        # NEW Codex blocker negative (HYG-17): bottom-level check_budget_for_publish in ORDINARY mode must ALSO reject 4th directly.
+        base_ord = b / "task-base-ordinary"
+        base_ord.mkdir()
+        for i in range(3):
+            finding_gate.record_ordinary_review_failure(base_ord, f"ord-fail-sig-{i}", ["HYG-17"])
+        ord4_rejected = False
+        try:
+            finding_gate.check_budget_for_publish(
+                base_ord, "ordinary", "brand-new-ordinary-sig-4",
+                {"batch_id": "batch-renamed-ordinary", "batch_round": 0, "closure": None},
+                {"checks": {}}, [], None)
+        except ValueError:
+            ord4_rejected = True
+        assert ord4_rejected, "check_budget_for_publish(review_mode='ordinary') allowed 4th ordinary submission when called directly!"
+        st_ord = finding_gate.get_budget_state(base_ord)
+        assert st_ord["ordinary_failures"] == 3 and st_ord["remaining_rounds"] == 0, st_ord
         # Owner new batch authorization requires real evidence file; fake path rejected
         try:
             finding_gate.authorize_owner_new_batch(base, b / "nonexistent-user-msg.md", "owner authorized new batch scope")
@@ -1161,8 +1319,20 @@ def hyg17_pos():
 # HYG-18 pre-write namespace hard binding
 # ---------------------------------------------------------------------------
 
+def _assert_host_blocked(p, host):
+    if host in ("workbuddy", "codebuddy"):
+        j = json.loads(p.stdout)
+        ok = (j.get("continue") is False) or ((j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny")
+        return ok and p.returncode == 0
+    if host == "codex":
+        j = json.loads(p.stdout) if p.stdout.strip() else {}
+        return (j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" and p.returncode == 0 and "continue" not in j
+    return p.returncode == 2 and bool(p.stderr.strip())
+
+
 @case("HYG-18-NEG")
 def hyg18_neg():
+    import sqlite3
     with isolated_env() as (b, env_add, _):
         sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
         proj = b / "bound-work"
@@ -1171,23 +1341,50 @@ def hyg18_neg():
         (proj / ".protocol-state" / "hygiene-session.json").write_text(json.dumps({"session_id": "owner-session-1"}), encoding="utf-8")
         target_file = proj / ".scratch" / "unauth-write.txt"
 
-        # Run PreToolUse write conflict on EVERY host via real CLI subprocess and verify host-specific block protocol
+        # Case 1: session-identity conflict on EVERY host via real CLI subprocess
         for host in ("workbuddy", "codebuddy", "codex", "qwen", "kimi"):
             ev = {"hook_event_name": "PreToolUse", "session_id": "intruder-session-2", "cwd": str(proj),
                   "tool_name": "Write", "tool_input": {"file_path": str(target_file), "content": "forbidden"}}
             p = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", host], env_add,
                         stdin_text=json.dumps(ev))
             assert not target_file.exists()
-            if host in ("workbuddy", "codebuddy"):
-                j = json.loads(p.stdout)
-                ok = (j.get("continue") is False) or ((j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny")
-            elif host == "codex":
-                j = json.loads(p.stdout) if p.stdout.strip() else {}
-                ok = (j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
-            else:
-                ok = (p.returncode == 2 and bool(p.stderr.strip()))
-            assert ok and p.returncode == 0 if host in ("workbuddy", "codebuddy", "codex") else (ok and p.returncode == 2), (host, p.returncode, p.stdout, p.stderr)
-        return "PreToolUse session-identity conflict blocked on ALL 5 hosts via real CLI with exact per-host block schema"
+            assert _assert_host_blocked(p, host), (host, p.returncode, p.stdout, p.stderr)
+
+        # Case 2 (Codex blocker negative): COMPLETELY UNREGISTERED session (no hygiene-session.json) writing into temp_root/.scratch
+        # must be BLOCKED on all 5 hosts and MUST NOT auto-init/auto-register a namespace row!
+        proj_unreg = b / "unregistered-work"
+        proj_unreg.mkdir()
+        for idx, host in enumerate(("workbuddy", "codebuddy", "codex", "qwen", "kimi")):
+            usid = f"unregistered-sess-{idx}"
+            ev = {"hook_event_name": "PreToolUse", "session_id": usid, "cwd": str(proj_unreg),
+                  "tool_name": "Write", "tool_input": {"file_path": str(b / "troot" / f"unreg-ns-{idx}" / "x.txt"), "content": "unauth"}}
+            p = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", host], env_add,
+                        stdin_text=json.dumps(ev))
+            assert _assert_host_blocked(p, host), f"unregistered write NOT blocked for {host}: rc={p.returncode} out={p.stdout} err={p.stderr}"
+        ev_s = {"hook_event_name": "PreToolUse", "session_id": "unreg-scratch-sess", "cwd": str(proj_unreg),
+                "tool_name": "Write", "tool_input": {"file_path": str(proj_unreg / ".scratch" / "s.txt"), "content": "x"}}
+        p_s = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "workbuddy"], env_add, stdin_text=json.dumps(ev_s))
+        assert _assert_host_blocked(p_s, "workbuddy"), (p_s.returncode, p_s.stdout)
+
+        conn = sqlite3.connect(str(sh._db_path()))
+        ns_unreg = conn.execute("SELECT COUNT(*) FROM namespaces WHERE session_id LIKE 'unregistered-sess-%'").fetchone()[0]
+        conn.close()
+        assert ns_unreg == 0, f"PreToolUse auto-registered {ns_unreg} unregistered namespaces!"
+        assert not (proj_unreg / ".protocol-state" / "hygiene-session.json").exists(), "PreToolUse created binding file for unregistered session"
+
+        # Case 3: forged hygiene-session.json claiming sid matches but pointing to dir without valid HMAC owner marker
+        proj_fake = b / "forged-binding-work"
+        proj_fake.mkdir()
+        fake_ns = b / "troot" / "forged-fake-ns"
+        fake_ns.mkdir(parents=True)
+        (proj_fake / ".protocol-state").mkdir()
+        (proj_fake / ".protocol-state" / "hygiene-session.json").write_text(
+            json.dumps({"session_id": "forged-sess-99", "temp_dir": str(fake_ns)}), encoding="utf-8")
+        ev_f = {"hook_event_name": "PreToolUse", "session_id": "forged-sess-99", "cwd": str(proj_fake),
+                "tool_name": "Write", "tool_input": {"file_path": str(fake_ns / "x.txt"), "content": "abc"}}
+        p_f = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev_f))
+        assert _assert_host_blocked(p_f, "codex"), f"forged binding without HMAC owner was allowed: {p_f.stdout}"
+        return "PreToolUse blocked on all 5 hosts for identity conflict, UNREGISTERED missing binding (0 auto-init), and forged binding without HMAC owner"
 
 
 @case("HYG-18-POS")
@@ -1196,18 +1393,25 @@ def hyg18_pos():
         sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
         proj = b / "clean-work"
         proj.mkdir()
-        # Fresh session writing into temp_root auto-registers namespace & lease before write
+        # Explicit registration FIRST via init_session (creates lease + namespaces row + hygiene-session.json binding)
+        init_res = sh.init_session("task-hyg18", "new-sess-18", work=proj)
+        ns_dir = Path(init_res["temp_dir"])
         ev = {"hook_event_name": "PreToolUse", "session_id": "new-sess-18", "cwd": str(proj),
-              "tool_name": "Write", "tool_input": {"file_path": str(b / "troot" / "new-ns" / "x.txt"), "content": "hello"}}
+              "tool_name": "Write", "tool_input": {"file_path": str(ns_dir / "sub" / "x.txt"), "content": "hello"}}
         p = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev))
-        assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+        assert p.returncode == 0 and (json.loads(p.stdout or "{}").get("hookSpecificOutput") or {}).get("permissionDecision") != "deny", (p.returncode, p.stdout, p.stderr)
+        # Also session-bound workspace .scratch write is allowed once binding & owner HMAC verified
+        ev_s = {"hook_event_name": "PreToolUse", "session_id": "new-sess-18", "cwd": str(proj),
+                "tool_name": "Write", "tool_input": {"file_path": str(proj / ".scratch" / "ok.txt"), "content": "ok"}}
+        p2 = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", "workbuddy"], env_add, stdin_text=json.dumps(ev_s))
+        assert p2.returncode == 0 and (json.loads(p2.stdout or "{}").get("hookSpecificOutput") or {}).get("permissionDecision") != "deny", (p2.returncode, p2.stdout)
         import sqlite3
-        conn = sqlite3.connect(str(Path(env_add["ERP_HYGIENE_STATE_DIR"]) / "hygiene_state.db"))
+        conn = sqlite3.connect(str(sh._db_path()))
         rows = conn.execute("SELECT session_id, state FROM sessions WHERE session_id='new-sess-18'").fetchall()
         ns_rows = conn.execute("SELECT session_id FROM namespaces WHERE session_id='new-sess-18'").fetchall()
         conn.close()
         assert rows and rows[0][1] == "active" and ns_rows, (rows, ns_rows)
-        return "PreToolUse on managed temp path auto-registers active lease & namespace ledger before allowing write"
+        return "PreToolUse allows write ONLY after explicit init_session binding with valid HMAC owner + active lease verified"
 
 
 # ---------------------------------------------------------------------------
@@ -1269,7 +1473,44 @@ def hyg19_pos():
         rec = sh.closeout(work, session_id="s-sp", apply=True)
         sa = rec["space_accounting"]
         assert sa["allocated_bytes_status"] in ("OK", "UNVERIFIABLE") and "volume_free_before" in sa and "volume_free_after_pre_receipt" in sa
-        return f"hardlink allocated dedup verified (allocated={ms['allocated_bytes']} == single-link {ms_single['allocated_bytes']}); receipt fields complete"
+
+        # NEW Codex blocker (HYG-19): CROSS-DIRECTORY hardlink shared between TWO different namespaces in ONE closeout receipt.
+        work_x = b / "work-cross-hl"
+        work_x.mkdir()
+        sh.save_config(str(b / "arch-hl"), str(b / "troot-hl"), quota_gib=2.0)
+        ia = sh.init_session("task-cross-hl-A", "same-cross-hl-sess", work=work_x)
+        ib = sh.init_session("task-cross-hl-B", "same-cross-hl-sess", work=b / "work-cross-hl-b")
+        nsa, nsb = Path(ia["temp_dir"]), Path(ib["temp_dir"])
+        assert nsa != nsb
+        data_blob = os.urandom(131072)  # 128 KiB random (incompressible)
+        f1 = nsa / "shared.bin"
+        f2 = nsb / "cross-hardlink.bin"
+        f1.write_bytes(data_blob)
+        cross_hl_ok = False
+        try:
+            os.link(str(f1), str(f2))
+            cross_hl_ok = True
+        except OSError:
+            pass
+        assert cross_hl_ok, "failed to create cross-directory hardlink"
+
+        # Independent naive per-directory sum (fresh seen_ids per call) double-counts the shared inode's allocation
+        naive_sum = sh.measure_space(nsa)["allocated_bytes"] + sh.measure_space(nsb)["allocated_bytes"]
+        # Expected receipt-level deduped total computed with a shared seen_ids set BEFORE deletion
+        pre_seen = set()
+        m_a = sh.measure_space(nsa, seen_ids=pre_seen)
+        m_b = sh.measure_space(nsb, seen_ids=pre_seen)
+        expected_dedup_total = m_a["allocated_bytes"] + m_b["allocated_bytes"]
+        assert expected_dedup_total < naive_sum, (expected_dedup_total, naive_sum)
+
+        # closeout with task_id=None collects BOTH namespaces owned by same session id
+        rec_x = sh.closeout(work_x, task_id=None, session_id="same-cross-hl-sess", archive_root=str(b / "arch-hl"), apply=True)
+        sa_x = rec_x["space_accounting"]
+        assert rec_x["state"] == "DONE" and not nsa.exists() and not nsb.exists(), rec_x
+        assert sa_x["allocated_bytes_status"] == "OK" and sa_x["allocated_bytes_before"] == expected_dedup_total, (sa_x, expected_dedup_total)
+        assert sa_x["allocated_bytes_before"] < naive_sum and sa_x["hardlinks_deduped_across_dirs"] >= 1, sa_x
+        assert "receipt-global" in sa_x.get("hardlink_dedup_scope", ""), sa_x
+        return f"single-dir hardlink + CROSS-DIR hardlink receipt dedup verified (receipt allocated={sa_x['allocated_bytes_before']} < naive sum {naive_sum}; hardlinks_deduped={sa_x['hardlinks_deduped_across_dirs']})"
 
 
 def run_suite(json_out: str | None = None) -> int:

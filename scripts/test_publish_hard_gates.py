@@ -582,6 +582,22 @@ def test_closure_budget_persistent_and_race():
             check("gate02-concurrent-two-publish-exactly-one-wins-and-sqlite-counter-atomic",
                   ok_race and st_db["ordinary_failures"] == 40, f"rcs={(r_1[0], r_2[0])} inspect={rc_ins2} st={ins2.get('state')} db_ord={st_db['ordinary_failures']}")
 
+            # Bottom-level ordinary budget gate must directly refuse a 4th ordinary submission (HYG-17 / GATE-02)
+            bdb_ord4 = b2 / "budget-ord4-direct"
+            bdb_ord4.mkdir()
+            for k in range(3):
+                finding_gate.record_ordinary_review_failure(bdb_ord4, f"ord-{k}", ["HYG-17"])
+            ord4_direct_rejected = False
+            try:
+                finding_gate.check_budget_for_publish(bdb_ord4, "ordinary", "ord-4-brand-new",
+                                                      {"batch_id": "batch-fake-reset", "batch_round": 0, "closure": None},
+                                                      {"checks": {}}, [])
+            except ValueError:
+                ord4_direct_rejected = True
+            check("gate02-hyg17-ordinary-4th-refused-at-bottom-budget-gate",
+                  ord4_direct_rejected and finding_gate.get_budget_state(bdb_ord4)["ordinary_failures"] == 3,
+                  f"ord4_direct_rejected={ord4_direct_rejected}")
+
 
 # ---------------------------------------------------------------------------
 # Test 4: GATE-03 host states, fake 100%, crash os._exit(9), report split, ledger tamper

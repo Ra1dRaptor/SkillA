@@ -707,9 +707,8 @@ def configure_interactive(archive_root=None, temp_root=None, quota_gib=None, io_
 # ---------------------------------------------------------------------------
 
 def _session_dir_name(task_id: str, session_id: str) -> str:
-    full_digest = hashlib.sha256(_canon_json([str(task_id), str(session_id)])).hexdigest()[:24]
-    prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(task_id)).strip("-.")[:20] or "task"
-    return f"{prefix}-{full_digest}"
+    """Full untruncated SHA-256 (64 hex chars) of canonical [task_id, session_id]; never truncated."""
+    return hashlib.sha256(_canon_json([str(task_id), str(session_id)])).hexdigest()
 
 
 def session_dir_for(task_id: str, session_id: str, cfg: dict | None = None) -> Path:
@@ -944,6 +943,7 @@ def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str |
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id 必须非空")
     work_abs = Path(os.path.abspath(str(work)))
+    eff_task = str(task_id).strip() if (task_id is not None and str(task_id).strip()) else (work_abs.name or "scratch-disposable")
     key = _normalize_scratch_rel(rel_path)
     child_name = key.split("/", 1)[1]
     scratch = work_abs / ".scratch"
@@ -958,12 +958,13 @@ def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str |
         row = _disposable_ledger_row(os.path.normcase(os.path.abspath(str(child))))
         if row and row["session_id"] == session_id:
             meta = {
-                "session_id": row["session_id"],
+                "session_id": row["session_id"], "task_id": row["task_id"], "created_at": row["created_at"],
+                "mac": row["mac"],
                 "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
                 "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
             }
             live_ok, _why = _verify_disposable_entry(work_abs, key, session_id, meta)
-            if live_ok and _valid_owner(child, session_id):
+            if live_ok:
                 return {"rel": key, "path": str(child), "already_owned": True}
         raise ValueError(f"拒绝登记或占用预存非空/未归属目录（本函数只创建本session全新目录）：{child}")
 
@@ -972,16 +973,12 @@ def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str |
         child_ident = _handle_identity(child)
         if child_ident["is_reparse"]:
             raise TransactionIdentityError("新建子目录为 reparse")
-        mac_doc_base = {
-            "schema": 2, "kind": "scratch-disposable", "session_id": str(session_id),
-            "task_id": str(task_id or ""), "rel": key, "created_at": now,
-            "scratch_root_id": scratch_ident, "child_id": child_ident,
-        }
+        mac_doc_base = _disposable_mac_payload(key, session_id, eff_task, now, scratch_ident, child_ident)
         entry_mac = _sign_payload(mac_doc_base)
         token = uuid.uuid4().hex
         unsigned_owner = {
             "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "scratch-disposable",
-            "owner_token": token, "task_id": str(task_id or ""), "session_id": str(session_id),
+            "owner_token": token, "task_id": eff_task, "session_id": str(session_id),
             "generation": uuid.uuid4().hex[:16], "created_at": now,
             "root": os.path.normcase(os.path.abspath(str(child))),
             "root_final_path": child_ident["final_path"],
@@ -997,14 +994,14 @@ def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str |
             conn.execute(
                 "INSERT OR REPLACE INTO disposable(norm_path, session_id, task_id, scratch_vol, scratch_fid, scratch_fp, child_vol, child_fid, child_fp, mac, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (os.path.normcase(os.path.abspath(str(child))), str(session_id), str(task_id or ""),
+                (os.path.normcase(os.path.abspath(str(child))), str(session_id), eff_task,
                  str(scratch_ident["volume"]), str(scratch_ident["file_id"]), scratch_ident["final_path"],
                  str(child_ident["volume"]), str(child_ident["file_id"]), child_ident["final_path"], entry_mac, now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO namespaces(owner_token, mac, task_id, session_id, norm_root, volume, file_id, final_path, generation, created_at, quota_bytes, kind) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (token, owner_doc["mac"], str(task_id or ""), str(session_id), os.path.normcase(os.path.abspath(str(child))),
+                (token, owner_doc["mac"], eff_task, str(session_id), os.path.normcase(os.path.abspath(str(child))),
                  str(child_ident["volume"]), str(child_ident["file_id"]), child_ident["final_path"],
                  owner_doc["generation"], now, DEFAULT_QUOTA_BYTES, "scratch-disposable"),
             )
@@ -1019,7 +1016,7 @@ def create_disposable(work: Path, rel_path: str, session_id: str, task_id: str |
         doc = _read_json(owned_path) or {"schema": 2, "items": {}}
         doc.setdefault("schema", 2)
         doc.setdefault("items", {})[key] = {
-            "session_id": str(session_id), "task_id": str(task_id or ""), "created_at": now,
+            "session_id": str(session_id), "task_id": eff_task, "created_at": now,
             "scratch_root_id": scratch_ident, "child_id": child_ident, "mac": entry_mac,
         }
         _atomic_json(owned_path, doc)
@@ -1046,8 +1043,40 @@ def _disposable_ledger_row(norm_path: str) -> dict | None:
         conn.close()
 
 
+def _pin_id(d: dict) -> dict:
+    """Canonical identity dict for HMAC payload (fixed key set regardless of source dict extras)."""
+    return {
+        "volume": str(d["volume"]), "file_id": str(d["file_id"]),
+        "final_path": str(d["final_path"]), "is_reparse": bool(d.get("is_reparse", False)),
+    }
+
+
+def _disposable_mac_payload(key: str, session_id: str, task_id: str, created_at, srid: dict, cid: dict) -> dict:
+    """Canonical signed payload binding rel, task/session, created_at and pinned root/child identities."""
+    return {
+        "schema": 2, "kind": "scratch-disposable", "session_id": str(session_id),
+        "task_id": str(task_id or ""), "rel": key, "created_at": float(created_at),
+        "scratch_root_id": _pin_id(srid), "child_id": _pin_id(cid),
+    }
+
+
+def _verify_disposable_mac(entry_mac, key: str, sid: str, tid: str, created_at, srid: dict, cid: dict) -> bool:
+    if not isinstance(entry_mac, str) or len(entry_mac) != 64 or created_at is None:
+        return False
+    try:
+        expected = _sign_payload(_disposable_mac_payload(key, sid, tid, created_at, srid, cid))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, entry_mac)
+
+
 def _verify_disposable_entry(work_abs: Path, key: str, expected_session: str | None, meta: dict) -> tuple[bool, str]:
-    """Re-verify pinned .scratch root and child handle identities without resolve-then-compare."""
+    """Cryptographic + ledger + handle-identity verification for a disposable directory.
+
+    Never trusts SQLite `disposable` row or hygiene-owned.json fields by themselves:
+    requires valid HMAC of entry `mac`, matching `disposable` row, matching HMAC-signed
+    `.erp-owner.json` (schema/HMAC + namespaces ledger) and live no-follow handle identities.
+    """
     if not isinstance(meta, dict):
         return False, "元数据非对象"
     sid = meta.get("session_id")
@@ -1057,8 +1086,10 @@ def _verify_disposable_entry(work_abs: Path, key: str, expected_session: str | N
     child = scratch / key.split("/", 1)[1]
     srid = meta.get("scratch_root_id")
     cid = meta.get("child_id")
-    if not srid or not cid:
+    if not isinstance(srid, dict) or not isinstance(cid, dict):
         return False, "缺少根/子目录身份记录"
+    if any(srid.get(k) is None or cid.get(k) is None for k in ("volume", "file_id", "final_path")):
+        return False, "根/子目录身份字段不全"
     ok_root, why_root = _identity_matches(scratch, srid)
     if not ok_root:
         return False, f".scratch 根身份已变化或含 reparse：{why_root}"
@@ -1082,11 +1113,28 @@ def _verify_disposable_entry(work_abs: Path, key: str, expected_session: str | N
             or str(row["scratch_vol"]) != str(srid["volume"]) or str(row["child_fid"]) != str(cid["file_id"])
             or str(row["child_vol"]) != str(cid["volume"])):
         return False, "SQLite disposable 台账身份与登记不一致"
+    if str(row.get("scratch_fp") or "") != str(srid["final_path"]) or str(row.get("child_fp") or "") != str(cid["final_path"]):
+        return False, "SQLite disposable 台账 final_path 与身份记录不一致"
+    if row.get("mac") != meta.get("mac") or str(row.get("task_id") or "") != str(meta.get("task_id") or ""):
+        return False, "登记记录与 disposable 台账的 mac/task_id 不一致"
+    if meta.get("created_at") is None or float(row["created_at"]) != float(meta["created_at"]):
+        return False, "登记记录与 disposable 台账的 created_at 不一致"
+
+    # Cryptographic HMAC check on entry mac AND on .erp-owner.json (plus namespaces ledger inside _valid_owner).
+    if not _verify_disposable_mac(meta.get("mac"), key, str(sid), str(row["task_id"] or ""), row["created_at"], srid, cid):
+        return False, "disposable_mac HMAC 校验失败（台账或 owned 记录被篡改/伪造）"
+    odoc = _valid_owner(child, str(sid))
+    if not odoc or odoc.get("kind") != "scratch-disposable":
+        return False, ".erp-owner.json 缺失或 schema/HMAC/台账校验未通过（kind 非 scratch-disposable）"
+    if (odoc.get("disposable_mac") != meta.get("mac") or str(odoc.get("task_id") or "") != str(row["task_id"] or "")
+            or str(odoc.get("root_file_id")) != str(cid["file_id"]) or str(odoc.get("root_volume")) != str(cid["volume"])
+            or odoc.get("root") != norm_p):
+        return False, ".erp-owner.json 绑定字段与 disposable 登记不一致"
     return True, ""
 
 
 def register_disposable(work: Path, rel_paths: list[str], session_id: str) -> list[str]:
-    """Register disposable dirs — ONLY ones already created by this session via create_disposable."""
+    """Register disposable dirs — ONLY ones cryptographically proven created by this session."""
     work_abs = Path(os.path.abspath(str(work)))
     if not isinstance(rel_paths, list) or not rel_paths:
         raise ValueError("rel_paths 必须为非空数组")
@@ -1101,21 +1149,18 @@ def register_disposable(work: Path, rel_paths: list[str], session_id: str) -> li
         row = _disposable_ledger_row(norm_p)
         if not row or str(row["session_id"]) != str(session_id):
             raise ValueError(f"拒绝追认非本 session 通过 create_disposable 创建的目录（预存目录/他人 session 目录）：{rel}")
-        ok, why = _verify_disposable_entry(work_abs, key, session_id, {
-            "session_id": row["session_id"],
+        meta_check = {
+            "session_id": row["session_id"], "task_id": row["task_id"], "created_at": row["created_at"],
+            "mac": row["mac"],
             "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
             "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
-        })
+        }
+        ok, why = _verify_disposable_entry(work_abs, key, session_id, meta_check)
         if not ok:
-            raise ValueError(f"目录身份或归属校验失败（{rel}）：{why}")
+            raise ValueError(f"目录凭证/HMAC/身份或归属校验失败（{rel}）：{why}")
         owned_path = work_abs / ".protocol-state" / "hygiene-owned.json"
         doc = _read_json(owned_path) or {"schema": 2, "items": {}}
-        doc.setdefault("items", {})[key] = {
-            "session_id": str(session_id), "task_id": row["task_id"], "created_at": row["created_at"],
-            "scratch_root_id": {"volume": row["scratch_vol"], "file_id": row["scratch_fid"], "final_path": row["scratch_fp"]},
-            "child_id": {"volume": row["child_vol"], "file_id": row["child_fid"], "final_path": row["child_fp"]},
-            "mac": row["mac"],
-        }
+        doc.setdefault("items", {})[key] = meta_check
         _atomic_json(owned_path, doc)
         added.append(key)
     return added
@@ -1157,8 +1202,12 @@ def _win_allocated_and_links(p: Path) -> tuple[int, int]:
         k32.CloseHandle(h)
 
 
-def measure_space(path: Path) -> dict:
-    """Measure logical and allocated bytes deduplicating hardlinks by (volume, file_id)."""
+def measure_space(path: Path, seen_ids: set | None = None) -> dict:
+    """Measure logical and allocated bytes deduplicating hardlinks by (volume, file_id).
+
+    When `seen_ids` (shared set) is supplied, hardlink deduplication spans every directory
+    measured with that same set (receipt-level cross-directory deduplication).
+    """
     p = Path(path)
     if not os.path.lexists(native_path(p)):
         return {"exists": False, "logical_bytes": 0, "allocated_bytes": 0, "allocated_status": "OK",
@@ -1168,7 +1217,7 @@ def measure_space(path: Path) -> dict:
     files = 0
     hardlinks = 0
     alloc_ok = True
-    seen_ids = set()
+    seen = seen_ids if seen_ids is not None else set()
     targets = []
     if _is_reparse(p):
         st = os.lstat(native_path(p))
@@ -1210,10 +1259,10 @@ def measure_space(path: Path) -> dict:
                 if blocks is None:
                     raise OSError("st_blocks unavailable")
                 ab = int(blocks) * 512
-            if key in seen_ids:
+            if key in seen:
                 hardlinks += 1
                 continue
-            seen_ids.add(key)
+            seen.add(key)
             allocated += int(ab)
         except OSError:
             alloc_ok = False
@@ -1533,6 +1582,115 @@ def _collect_active_release_references(search_roots: list[Path], extra_reference
     return texts
 
 
+def _is_release_referenced(p: Path, active_texts: list[str]) -> bool:
+    name = p.name
+    absp = os.path.normcase(os.path.abspath(str(p)))
+    absfwd = absp.replace("\\", "/")
+    for t in active_texts:
+        tl_low = t.replace("\\", "/").lower()
+        if (name and (name in t or name.lower() in tl_low)) or (absp.lower() in tl_low) or (absfwd.lower() in tl_low):
+            return True
+    return False
+
+
+def _reference_files_digest(search_roots: list[Path], extra_references: list[str] | None = None) -> dict:
+    """Hash every active-state reference file read by _collect_active_release_references to detect mid-commit edits."""
+    names = ("CURRENT.json", "QUALITY.json", "TASK_FLOW.json", "HANDOFF.md", "MANIFEST.json",
+             "PENDING.md", "REPAIR_CONTRACT.md", "delivery-brief.json")
+    digest = {}
+    seen = set()
+    for root in search_roots:
+        try:
+            r = Path(os.path.abspath(str(root)))
+            if not r.exists():
+                continue
+            candidates = []
+            if r.is_file():
+                candidates = [r]
+            else:
+                base_depth = len(r.parts)
+                for dirpath, dirnames, filenames in os.walk(native_path(r), followlinks=False):
+                    dp = Path(dirpath)
+                    if len(dp.parts) - base_depth >= 3:
+                        dirnames[:] = []
+                    dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".scratch", "snapshots", "files", "old-releases", "90_archive")]
+                    for fn in filenames:
+                        if fn in names or fn.endswith("-manifest.json"):
+                            candidates.append(dp / fn)
+            for fp in candidates:
+                key = os.path.normcase(os.path.abspath(str(fp)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    if fp.stat().st_size > 8 * 1024 * 1024:
+                        continue
+                    raw = fp.read_bytes()
+                    low = raw.decode("utf-8-sig", errors="replace").lower()
+                    has_active_state = any(f'"state": "{s}"' in low or f'"state":"{s}"' in low or s in low for s in ACTIVE_STATES)
+                    if fp.name in ("CURRENT.json", "TASK_FLOW.json", "PENDING.md", "HANDOFF.md", "MANIFEST.json", "REPAIR_CONTRACT.md") or has_active_state:
+                        digest[key] = hashlib.sha256(raw).hexdigest()
+                except OSError:
+                    digest[key] = "UNREADABLE"
+        except OSError:
+            continue
+    extra_sha = hashlib.sha256(json.dumps(extra_references or [], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"files": digest, "extra_sha": extra_sha}
+
+
+class _ArchiveRotationLock:
+    """Cross-process advisory lock serializing archive_old_releases commit loops on the same archive_root."""
+
+    def __init__(self, ar: Path):
+        self.ar = Path(ar)
+        self.lock_file = self.ar / ".erp-archive-rotation.lock"
+        self.fh = None
+
+    def __enter__(self):
+        _ensure_dir_no_reparse(self.ar)
+        self.fh = open(native_path(self.lock_file), "a+b")
+        if os.name == "nt":
+            import msvcrt
+            self.fh.seek(0, os.SEEK_END)
+            if self.fh.tell() < 1:
+                self.fh.write(b"0")
+                self.fh.flush()
+            deadline = time.monotonic() + 20.0
+            while True:
+                try:
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        self.fh.close()
+                        self.fh = None
+                        raise RuntimeError("获取归档轮换互斥锁超时（20s），拒绝在未串行保护下轮换")
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
 def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFAULT_KEEP_RELEASES,
                          work: Path | None = None, active_references: list[str] | None = None) -> dict:
     release_dir_abs = Path(os.path.abspath(str(release_dir)))
@@ -1570,14 +1728,8 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
         reasons = []
         if not normal:
             reasons.append("reparse entry protected")
-        name = p.name
-        absp = os.path.normcase(os.path.abspath(str(p)))
-        absfwd = absp.replace("\\", "/")
-        for t in active_texts:
-            tl_low = t.replace("\\", "/").lower()
-            if (name and (name in t or name.lower() in tl_low)) or (absp.lower() in tl_low) or (absfwd.lower() in tl_low):
-                reasons.append("被活动状态/任务流/交接/清单文本引用")
-                break
+        if _is_release_referenced(p, active_texts):
+            reasons.append("被活动状态/任务流/交接/清单文本引用")
         if reasons:
             protected_active.append(str(p))
             kept.append(str(p))
@@ -1590,35 +1742,134 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
 
     archived = []
     failed_archive = []
+    race_deferred = []
     dest_base = ar / "old-releases"
-    for p in eligible_old[remaining_keep:]:
-        try:
-            assert_safe_target(release_dir_abs, p)
-            _dir_sha_manifest(p)  # pre-scan rejects junction/symlink BEFORE any archive bytes written
-            dst_name = p.name
-            if os.path.lexists(native_path(dest_base / dst_name)):
-                dst_name = f"{p.name}-arch-{int(_now())}-{uuid.uuid4().hex[:6]}"
-            dst_final, manifest = _safe_copy_tree_staging(p, dest_base, dst_name)
-            rep = remove_tree_report(p)
-            if not rep["ok"]:
-                raise RuntimeError(f"归档副本已校验但源目录移除未完全成功：{rep['errors'][:3]}")
-            archived.append({
-                "from": str(p), "to": str(dst_final), "files": rep["files_removed"],
-                "logical_bytes": rep["logical_bytes_removed"], "verified_sha": True,
-                "manifest_files": len(manifest),
-            })
-        except Exception as exc:
-            failed_archive.append({"path": str(p), "error": f"{type(exc).__name__}: {exc}", "source_preserved": p.exists()})
-            kept.append(str(p))
-    kept = sorted(set(kept))
+    protected_set = set(protected_active)
+    kept_set = set(kept)
+
+    def _remove_staged_copy(dst_final):
+        if dst_final is not None and os.path.lexists(native_path(dst_final)):
+            cl = remove_tree_report(dst_final)
+            return bool(cl.get("ok") and not cl.get("exists_after")), cl.get("errors") or []
+        return True, []
+
+    with _ArchiveRotationLock(ar):
+        for p in eligible_old[remaining_keep:]:
+            dst_final = None
+            try:
+                assert_safe_target(release_dir_abs, p)
+                src_manifest = _dir_sha_manifest(p)  # pre-scan rejects junction/symlink BEFORE any archive bytes written
+                pre_digest = _reference_files_digest(search_roots, active_references)
+                dst_name = p.name
+                if os.path.lexists(native_path(dest_base / dst_name)):
+                    dst_name = f"{p.name}-arch-{int(_now())}-{uuid.uuid4().hex[:6]}"
+                dst_final, manifest = _safe_copy_tree_staging(p, dest_base, dst_name)
+
+                # CAS recheck 1: right after staging copy verification, BEFORE any source mutation
+                mid_texts = _collect_active_release_references(search_roots, active_references)
+                mid_digest = _reference_files_digest(search_roots, active_references)
+                if _is_release_referenced(p, mid_texts) or mid_digest != pre_digest:
+                    removed_ok, cerr = _remove_staged_copy(dst_final)
+                    dst_final = None if removed_ok else dst_final
+                    kept_set.add(str(p))
+                    if _is_release_referenced(p, mid_texts):
+                        protected_set.add(str(p))
+                    race_deferred.append({
+                        "path": str(p), "stage": "post-staging-pre-source-cas",
+                        "reason": "staging 核验后、源目录改动前二次读取活动引用：发现新增引用/状态文件变化（引用竞态），已撤销本次归档副本并保留源原路径",
+                        "staged_copy_removed": removed_ok, "source_preserved": p.exists(),
+                    })
+                    if not removed_ok:
+                        failed_archive.append({"path": str(p), "error": f"竞态中止后清理已生成归档副本不完全：{cerr[:2]}", "source_preserved": p.exists()})
+                    continue
+                if manifest != src_manifest or _dir_sha_manifest(p) != src_manifest:
+                    removed_ok, cerr = _remove_staged_copy(dst_final)
+                    failed_archive.append({"path": str(p), "error": "源目录在归档复制期间发生变化（源清单 CAS 不一致），已取消归档并保留源",
+                                           "source_preserved": p.exists(), "staged_copy_removed": removed_ok})
+                    kept_set.add(str(p))
+                    continue
+
+                # CAS recheck 2: immediately before native source removal
+                pre_rm_texts = _collect_active_release_references(search_roots, active_references)
+                if _is_release_referenced(p, pre_rm_texts):
+                    removed_ok, cerr = _remove_staged_copy(dst_final)
+                    kept_set.add(str(p))
+                    protected_set.add(str(p))
+                    race_deferred.append({
+                        "path": str(p), "stage": "immediate-pre-remove-recheck",
+                        "reason": "源目录移除前最后一次读取活动引用命中该包：保留原路径并清理未提交归档副本",
+                        "staged_copy_removed": removed_ok, "source_preserved": p.exists(),
+                    })
+                    continue
+
+                rep = remove_tree_report(p)
+
+                # Post-remove CAS verification + compensation: if a reference appeared DURING removal, restore source from verified copy
+                post_texts = _collect_active_release_references(search_roots, active_references)
+                if _is_release_referenced(p, post_texts):
+                    restored_ok = False
+                    restore_err = None
+                    try:
+                        if os.path.lexists(native_path(p)):
+                            rp = remove_tree_report(p)
+                            if not rp.get("ok"):
+                                raise RuntimeError(f"补偿恢复前清理残留源目录失败：{rp.get('errors')[:2]}")
+                        restored_dst, _m = _safe_copy_tree_staging(dst_final, p.parent, p.name)
+                        restored_ok = (_dir_sha_manifest(restored_dst) == src_manifest)
+                    except Exception as r_exc:
+                        restore_err = f"{type(r_exc).__name__}: {r_exc}"
+                    backup_left = None
+                    if restored_ok and os.path.lexists(native_path(dst_final)):
+                        _remove_staged_copy(dst_final)
+                    else:
+                        backup_left = str(dst_final) if dst_final and os.path.lexists(native_path(dst_final)) else None
+                    kept_set.add(str(p))
+                    protected_set.add(str(p))
+                    race_deferred.append({
+                        "path": str(p), "stage": "post-remove-compensation",
+                        "reason": "删除源期间新增 ACTIVE/AWAIT_USER_REVIEW 等引用，已从预核验副本补偿恢复源目录与原路径",
+                        "source_restored": restored_ok, "source_manifest_matches": restored_ok,
+                        "restore_error": restore_err, "verified_backup_left_for_recovery": backup_left,
+                    })
+                    if not restored_ok:
+                        failed_archive.append({"path": str(p), "error": f"竞态补偿恢复未完全成功：{restore_err}", "complete_verified_backup": backup_left})
+                    continue
+
+                if rep["ok"] and not rep["exists_after"] and not os.path.lexists(native_path(p)):
+                    archived.append({
+                        "from": str(p), "to": str(dst_final), "files": rep["files_removed"],
+                        "logical_bytes": rep["logical_bytes_removed"], "verified_sha": True,
+                        "manifest_files": len(manifest), "cas_recheck_passed": True,
+                    })
+                    kept_set.discard(str(p))
+                else:
+                    failed_archive.append({"path": str(p),
+                                           "error": f"归档副本已校验但源目录移除未完全成功：{rep['errors'][:3]}",
+                                           "source_preserved": p.exists(), "complete_verified_backup": str(dst_final)})
+                    kept_set.add(str(p))
+            except Exception as exc:
+                leftover_note = None
+                if dst_final is not None and os.path.lexists(native_path(dst_final)):
+                    removed_ok, _ce = _remove_staged_copy(dst_final)
+                    if not removed_ok:
+                        leftover_note = str(dst_final)
+                err_item = {"path": str(p), "error": f"{type(exc).__name__}: {exc}", "source_preserved": p.exists()}
+                if leftover_note:
+                    err_item["unremoved_staged_copy"] = leftover_note
+                failed_archive.append(err_item)
+                kept_set.add(str(p))
+
+    kept = sorted(kept_set)
+    protected_active = sorted(protected_set)
     archived.sort(key=lambda x: x["from"])
+    race_deferred.sort(key=lambda x: x["path"])
     if archived:
         idx_path = dest_base / "INDEX.json"
         idx = _read_json(idx_path) or {"records": []}
         idx["records"].append({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "archived": archived, "kept": kept,
-                               "protected_active": protected_active})
+                               "protected_active": protected_active, "race_deferred": race_deferred})
         _atomic_json(idx_path, idx)
-    out = {"archived": archived, "kept": kept, "protected_active": sorted(protected_active)}
+    out = {"archived": archived, "kept": kept, "protected_active": protected_active, "race_deferred": race_deferred}
     if failed_archive:
         out["state"] = "PARTIAL"
         out["failed"] = failed_archive
@@ -1807,10 +2058,13 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
     allocated_before_total = 0
     allocated_all_verified = True
     logical_before_total = 0
+    shared_alloc_seen = set()  # receipt-level (volume, file_id) hardlink dedup set shared across ALL dirs
+    hardlinks_deduped_total = 0
 
     removed_norm_roots = []
     for d in temp_candidates:
-        space_before = measure_space(d)
+        space_before = measure_space(d, seen_ids=shared_alloc_seen)
+        hardlinks_deduped_total += int(space_before.get("hardlinks_deduped") or 0)
         logical_before_total += space_before["logical_bytes"]
         if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
             allocated_all_verified = False
@@ -1851,7 +2105,8 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
             failed_items.append({"path": str(child), "kind": "scratch-disposable", "exists_after": True,
                                  "errors": [{"path": str(child), "op": "identity-verify", "error": why_ver}]})
             continue
-        space_before = measure_space(child)
+        space_before = measure_space(child, seen_ids=shared_alloc_seen)
+        hardlinks_deduped_total += int(space_before.get("hardlinks_deduped") or 0)
         logical_before_total += space_before["logical_bytes"]
         if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
             allocated_all_verified = False
@@ -1923,10 +2178,13 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
         "space_accounting": {
             "allocated_bytes_before": allocated_before_total if allocated_all_verified else None,
             "allocated_bytes_status": "OK" if allocated_all_verified else "UNVERIFIABLE",
+            "allocated_bytes_released_for_removed": sum(int(r["allocated_bytes"]) for r in removed if r.get("allocated_bytes") is not None) if allocated_all_verified else None,
+            "hardlink_dedup_scope": "receipt-global (volume,file_id) across all measured namespaces/directories",
+            "hardlinks_deduped_across_dirs": hardlinks_deduped_total,
             "volume_free_before": tracked_volumes,
             "volume_free_after_pre_receipt": vol_free_after_pre_receipt,
             "volume_free_delta_bytes": volume_deltas,
-            "note": "released_logical_bytes 仅为逻辑字节口径，不等于磁盘分配释放量；分配量按 hardlink 去重，不可核验时标 UNVERIFIABLE",
+            "note": "released_logical_bytes 仅为逻辑字节口径，不等于磁盘分配释放量；分配量按 receipt 级共享 (volume,file_id) 跨目录 hardlink 去重，不可核验时标 UNVERIFIABLE",
         },
         "pycache_dirs_removed": pyc_cleaned, "snapshots": snapshots, "release_archive": rel_report,
         "note": "仅返回 DONE 当所有计划目标实测消失、无残留错误且回执原子写盘读回一致；失败项保留可重试。",
@@ -2268,22 +2526,57 @@ def evaluate_pretooluse_namespace(event: dict, cfg: dict, cwd: Path, sid: str) -
     if bind_info and bind_info.get("session_id") and str(bind_info["session_id"]) != sid:
         return "block", f"工作区已绑定到另一 session_id={bind_info['session_id']}，当前 session={sid} 拒绝写入受管临时路径（HYG-18 身份冲突）"
 
-    task_id = _task_id_for_work(_project_dir(cwd) or cwd)
+    # HYG-18 hard rule: NEVER auto-init / auto-register an unbound session on PreToolUse write.
+    # Session must ALREADY be explicitly bound (init_session / `init` CLI) with a cryptographically valid namespace.
+    if (not isinstance(bind_info, dict) or str(bind_info.get("session_id") or "") != str(sid)
+            or not bind_info.get("temp_dir")):
+        return "block", ("未注册的受管临时写入：工作区无当前 session_id 的已初始化 namespace 绑定"
+                         "（.protocol-state/hygiene-session.json 缺失、伪造或未绑定本 session）；"
+                         "禁止 PreToolUse 自动追认注册，请先显式执行 session_hygiene.py init 建立绑定")
+
+    ns_dir = Path(str(bind_info["temp_dir"]))
     try:
-        r = init_session(task_id, sid, work=cwd, cfg=cfg if cfg.get("temp_root") else None)
+        ns_abs = Path(os.path.abspath(str(ns_dir)))
+        # Bound namespace must live under the configured temp_root (or configured default) and have valid HMAC owner.
+        troot_abs = Path(os.path.abspath(str(troot)))
+        if not (os.path.normcase(str(ns_abs)).startswith(os.path.normcase(str(troot_abs)) + os.sep)):
+            return "block", f"绑定 temp_dir 不在受管临时根内（拒绝可疑绑定）：{ns_abs}"
+        odoc = _valid_owner(ns_abs, sid)
+        if not odoc or odoc.get("kind") != "session-temp":
+            return "block", f"绑定命名空间缺少有效 HMAC/台账 owner 凭证或 session 不符（拒绝伪造绑定写入）：{ns_abs}"
+    except Exception as exc:
+        return "block", f"受管临时命名空间凭证核验失败（拒绝未认证临时写入）：{type(exc).__name__}: {exc}"
+
+    ns_norm = os.path.normcase(os.path.abspath(str(ns_abs)))
+    # Writes into temp_root must target THIS session's own bound namespace (or another namespace with valid HMAC owner for THIS sid).
+    for mt in managed_targets:
+        if mt == troot_norm or mt.startswith(troot_norm + os.sep):
+            if mt == ns_norm or mt.startswith(ns_norm + os.sep):
+                continue
+            own_ns_ok = False
+            rel_to_troot = mt[len(troot_norm):].lstrip(os.sep) if mt != troot_norm else ""
+            top_name = rel_to_troot.split(os.sep)[0] if rel_to_troot else ""
+            if top_name:
+                cand_top = Path(os.path.abspath(str(troot_abs))) / top_name
+                cand_owner = _valid_owner(cand_top, sid) if os.path.isdir(native_path(cand_top)) and not _is_reparse(cand_top) else None
+                if cand_owner and cand_owner.get("kind") == "session-temp":
+                    own_ns_ok = True
+            if not own_ns_ok:
+                return "block", f"拒绝写入非本 session 所有的受管临时目录（不在已绑定命名空间内）：{mt}"
+
+    try:
         content = None
         if isinstance(tool_input.get("content"), str):
             content = tool_input["content"].encode("utf-8")
         elif isinstance(tool_input.get("new_string"), str):
             content = tool_input["new_string"].encode("utf-8")
         if content is not None:
-            ns_dir = Path(r["temp_dir"])
-            lim = int(r.get("temp_quota_bytes") or DEFAULT_QUOTA_BYTES)
-            cur = measure_space(ns_dir)["logical_bytes"]
+            lim = int(odoc.get("quota_bytes") or DEFAULT_QUOTA_BYTES)
+            cur = measure_space(ns_abs)["logical_bytes"]
             if cur + len(content) > lim:
                 return "block", f"受管临时命名空间配额不足：当前 {cur} + 预计写入 {len(content)} > 限额 {lim}"
     except Exception as exc:
-        return "block", f"受管临时写入前 namespace 注册/身份核验失败（拒绝未绑定临时写入）：{type(exc).__name__}: {exc}"
+        return "block", f"受管临时写入配额核验失败（拒绝未核验临时写入）：{type(exc).__name__}: {exc}"
     return "allow", ""
 
 
