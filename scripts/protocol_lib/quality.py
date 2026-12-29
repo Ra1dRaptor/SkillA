@@ -1675,8 +1675,14 @@ def view(data, mark, ticket, task_status, base=None, head=None):
     host_hooks_view = None
     if isinstance(hg_view, dict):
         hg_summary = hg_view.get('summary') or {}
+        hg_hosts_detail = [
+            {'host': h.get('host'), 'verified': h.get('verified'), 'overall': h.get('overall'),
+             'loaded': h.get('loaded'), 'invoked': h.get('invoked')}
+            for h in (hg_view.get('hosts') or []) if isinstance(h, dict)
+        ]
         host_hooks_view = {'summary': hg_summary, 'all_pass': bool(hg_view.get('all_pass')),
                            'status': 'PASS' if hg_view.get('all_pass') else 'UNVERIFIABLE',
+                           'hosts': hg_hosts_detail,
                            'unknown_or_unverified_present': not bool(hg_view.get('all_pass'))}
     if open_ids_all and phase == 'verified':
         phase = 'repairing'

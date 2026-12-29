@@ -574,6 +574,60 @@ def verify_run_receipts_recompute(work: Path, proof: dict) -> None:
 HOST_REQUIRED_KEYS = ("configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event")
 
 
+_GATE03_VALID_EVENTS = {
+    "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+    "Stop", "SessionHeartbeat", "PermissionRequest",
+}
+_GATE03_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_hex64(v) -> bool:
+    return isinstance(v, str) and bool(_GATE03_HEX64.match(v))
+
+
+def _validate_trusted_live_event(last_event, host_name: str, h: dict, rep: dict, request_or_proof: dict) -> None:
+    """Strictly verify last_event provenance for verified=True claims (GATE-03)."""
+    if not isinstance(last_event, dict) or not last_event:
+        raise ValueError(f"GATE-03 host {host_name} verified=True 但 last_event 不是非空对象")
+    if any(v == "UNKNOWN" for v in last_event.values()):
+        raise ValueError(f"GATE-03 host {host_name} last_event 含 UNKNOWN 字段，不可信")
+    if last_event.get("trigger_class") != "host_live":
+        raise ValueError(
+            f"GATE-03 host {host_name} verified=True 但 last_event.trigger_class={last_event.get('trigger_class')!r}："
+            "仅接受真实宿主进程触发（trigger_class='host_live'），adapter_selftest/脚本直调/fixture 一律不得标 PASS"
+        )
+    ev_nm = last_event.get("hook_event_name") or last_event.get("event_name") or last_event.get("event")
+    if not isinstance(ev_nm, str) or ev_nm not in _GATE03_VALID_EVENTS:
+        raise ValueError(f"GATE-03 host {host_name} last_event 事件名 {ev_nm!r} 非法或为 fixture，拒绝")
+    sid = last_event.get("session_id")
+    if not isinstance(sid, str) or not sid.strip() or sid == "UNKNOWN":
+        raise ValueError(f"GATE-03 host {host_name} last_event 缺少真实宿主 session_id")
+    if not _is_hex64(last_event.get("config_sha256")) or not _is_hex64(last_event.get("script_sha256")):
+        raise ValueError(f"GATE-03 host {host_name} last_event 缺少有效 config_sha256 / script_sha256 绑定摘要")
+    ts_val = last_event.get("timestamp", last_event.get("at"))
+    if ts_val is None or ts_val == "" or ts_val == "UNKNOWN":
+        raise ValueError(f"GATE-03 host {host_name} last_event 缺少时间戳")
+    le_host = last_event.get("host")
+    if le_host is not None and str(le_host) != str(host_name):
+        raise ValueError(f"GATE-03 host {host_name} last_event 的 host={le_host} 与本行宿主不符（跨宿主冒用）")
+    for key in ("config_sha256", "script_sha256", "session_id"):
+        if key in h and h.get(key) is not None and str(h.get(key)) != str(last_event.get(key)):
+            raise ValueError(f"GATE-03 host {host_name} 行级 {key} 与 last_event.{key} 不一致")
+    # Bind to current session / config / script when caller explicitly declares expected values.
+    expected_bindings = {}
+    for src in (rep, request_or_proof):
+        if isinstance(src, dict):
+            for k in ("expected_session_id", "expected_config_sha256", "expected_script_sha256"):
+                if src.get(k):
+                    expected_bindings[k] = str(src[k])
+    if expected_bindings.get("expected_session_id") and sid != expected_bindings["expected_session_id"]:
+        raise ValueError(f"GATE-03 host {host_name} last_event.session_id 与当前期望会话不符（错误会话事件）")
+    if expected_bindings.get("expected_config_sha256") and last_event.get("config_sha256") != expected_bindings["expected_config_sha256"]:
+        raise ValueError(f"GATE-03 host {host_name} last_event.config_sha256 与当前配置摘要不符（旧配置触发）")
+    if expected_bindings.get("expected_script_sha256") and last_event.get("script_sha256") != expected_bindings["expected_script_sha256"]:
+        raise ValueError(f"GATE-03 host {host_name} last_event.script_sha256 与当前脚本定义不符")
+
+
 def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) -> dict | None:
     strict = bool(plan.get("strict_gates"))
     need = strict or "GATE-03" in (plan.get("items") or {}) or "host_gate_report" in request_or_proof or "host_gate" in request_or_proof
@@ -592,7 +646,7 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) ->
     summary = {"pass": 0, "fail": 0, "unverifiable": 0, "not_configured": 0}
     norm_hosts = []
     for h in hosts:
-        if not isinstance(h, dict) or not isinstance(h.get("host"), str):
+        if not isinstance(h, dict) or not isinstance(h.get("host"), str) or not h.get("host").strip():
             raise ValueError("GATE-03 host 条目必须为含 host 名的对象")
         missing = [k for k in HOST_REQUIRED_KEYS if k not in h]
         if missing:
@@ -600,22 +654,26 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) ->
         ver = h.get("verified")
         if not isinstance(ver, bool):
             raise ValueError(f"GATE-03 host {h['host']} verified 必须为布尔值")
-        if ver:
-            bad = [k for k in ("configured", "enabled", "approved_or_trusted", "invoked") if h.get(k) is not True]
-            if bad or not isinstance(h.get("last_event"), dict) or not h.get("last_event"):
-                raise ValueError(f"GATE-03 host {h['host']} verified=True 但子状态 {bad} 或 last_event 未实测通过（UNKNOWN 不得冒充 PASS）")
         ov = h.get("overall")
-        if ov == "PASS" and not ver:
-            raise ValueError(f"GATE-03 host {h['host']} overall=PASS 但 verified=False")
+        if ver:
+            bad = [k for k in ("configured", "enabled", "approved_or_trusted", "loaded", "invoked") if h.get(k) is not True]
+            if bad:
+                raise ValueError(
+                    f"GATE-03 host {h['host']} verified=True 但子状态 {bad} 非 True（UNKNOWN/False 一律不得标为宿主通过）"
+                )
+            if ov != "PASS":
+                raise ValueError(f"GATE-03 host {h['host']} verified=True 但 overall={ov!r} 非 'PASS'，状态自相矛盾拒绝")
+            _validate_trusted_live_event(h.get("last_event"), h["host"], h, rep, request_or_proof)
+        else:
+            if ov == "PASS":
+                raise ValueError(f"GATE-03 host {h['host']} overall=PASS 但 verified=False")
+            if ov is not None and ov not in ("UNVERIFIABLE", "FAIL", "NOT_CONFIGURED"):
+                raise ValueError(f"GATE-03 host {h['host']} verified=False 但 overall={ov!r} 非法")
         if ov is not None and str(ov).lower() in summary:
             summary[str(ov).lower()] += 1
-        norm_hosts.append({k: h.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event", "overall")})
+        row_norm = {k: h.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event", "overall")}
+        norm_hosts.append(row_norm)
 
-    # Any simulated host verified=True entries must be backed by real invocation receipts in a journal if journal_path declared
-    if rep.get("require_real_journal"):
-        for h in norm_hosts:
-            if h["verified"] and not h["last_event"]:
-                raise ValueError(f"GATE-03 host {h['host']} 声称 verified 但无 last_event")
     return {"hosts": norm_hosts, "summary": summary, "all_pass": summary["pass"] == len(norm_hosts) and len(norm_hosts) > 0}
 
 

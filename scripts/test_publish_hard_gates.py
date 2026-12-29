@@ -617,6 +617,40 @@ def test_host_gate_fake100_crash_and_tamper():
     good_hg = {"hosts": [dict(bad_hg["hosts"][0], verified=False, overall="UNVERIFIABLE")]}
     out_g3 = finding_gate.validate_host_gate_report(w_tmp, {"strict_gates": True, "items": {}}, {"host_gate_report": good_hg})
     check("gate03-host-unknown-cannot-be-verified-pass", ok_g3 and out_g3["all_pass"] is False and out_g3["summary"]["unverifiable"] == 1, out_g3)
+
+    # GATE-03 minimal-delta & provenance matrix: every verified=True claim missing ANY required truth/provenance must raise
+    def _refuses(h_row, extra_proof=None):
+        try:
+            res = finding_gate.validate_host_gate_report(w_tmp, {"strict_gates": True, "items": {"GATE-03": "x"}}, {"host_gate_report": {"hosts": [h_row], **(extra_proof or {})}})
+            return (not res["all_pass"]), f"not-rejected all_pass={res['all_pass']}"
+        except ValueError as e:
+            return True, str(e)[:90]
+
+    valid_le = {
+        "trigger_class": "host_live", "host": "codex", "hook_event_name": "Stop", "event_name": "Stop",
+        "session_id": "sess-live-current-1", "at": "2026-12-30 05:00:00", "timestamp": 1798600000.0,
+        "config_sha256": "a" * 64, "script_sha256": "b" * 64,
+    }
+    base_live_row = {"host": "codex", "configured": True, "enabled": True, "approved_or_trusted": True,
+                     "loaded": True, "invoked": True, "verified": True, "last_event": valid_le, "overall": "PASS"}
+    scenarios_g3 = {
+        "loaded_UNKNOWN": (dict(base_live_row, loaded="UNKNOWN"), {}),
+        "fixture_last_event": (dict(base_live_row, last_event={"event": "fixture"}), {}),
+        "adapter_selftest_last_event": (dict(base_live_row, last_event=dict(valid_le, trigger_class="adapter_selftest")), {}),
+        "missing_config_sha": (dict(base_live_row, last_event={k: v for k, v in valid_le.items() if k != "config_sha256"}), {}),
+        "wrong_session": (base_live_row, {"expected_session_id": "sess-DIFFERENT"}),
+        "old_config": (base_live_row, {"expected_config_sha256": "c" * 64}),
+        "overall_not_pass": (dict(base_live_row, overall="UNVERIFIABLE"), {}),
+    }
+    sc_results = {k: _refuses(v[0], v[1]) for k, v in scenarios_g3.items()}
+    ok_live, live_res = None, None
+    try:
+        live_res = finding_gate.validate_host_gate_report(w_tmp, {"strict_gates": True, "items": {"GATE-03": "x"}}, {"host_gate_report": {"hosts": [base_live_row]}})
+        ok_live = live_res["all_pass"] is True and live_res["summary"]["pass"] == 1
+    except ValueError:
+        ok_live = False
+    check("gate03-minimal-delta-and-fake-last-event-rejected-live-accepted",
+          all(v[0] for v in sc_results.values()) and ok_live, sc_results)
     shutil.rmtree(w_tmp, ignore_errors=True)
 
     # 2) Fake 100% + open finding ledger across quality.view, progress_view, task_guard.decision

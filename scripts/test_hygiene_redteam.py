@@ -374,7 +374,68 @@ def hyg03_neg():
         assert target4.is_dir() and (target4 / "candidate.zip").read_bytes() == b"RACE-B-CRITICAL-CANDIDATE-BYTES" * 50, f"race B source not restored intact: {rr4}"
         assert str(target4) in rr4.get("protected_active", []), rr4
 
-        return "active refs protected; race A (ref added during staging) aborts & keeps source; race B (ref added during removal) restores source byte-identical"
+        # Codex r3 official-outgoing negative: .protocol-state/relay-outgoing.json -> task CURRENT.json candidate pointer
+        r5 = b / "h03-official"
+        for sub in ("temp", "ar"):
+            (r5 / sub).mkdir(parents=True, exist_ok=True)
+        rel5 = r5 / "out" / "releases"
+        w5 = r5 / "work"
+        (w5 / ".protocol-state").mkdir(parents=True, exist_ok=True)
+        shared5 = r5 / "relay-archive"
+        base5 = shared5 / "projects" / "demo" / "handoffs" / "review-task"
+        base5.mkdir(parents=True)
+        a5, b5, vc5 = rel5 / "older-active-fixture", rel5 / "newer-inactive-fixture", rel5 / "old-unreferenced-fixture"
+        for d, tick in ((a5, 1700000000), (b5, 1700000100), (vc5, 1699999900)):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "candidate.zip").write_bytes(("fixture " + d.name).encode())
+            os.utime(str(d), (tick, tick))
+        sha5_a = hashlib.sha256((a5 / "candidate.zip").read_bytes()).hexdigest()
+        (w5 / ".protocol-state" / "relay-outgoing.json").write_text(json.dumps({
+            "archive": str(shared5), "base": str(base5), "project": "demo", "task": "review-task", "ticket": "synthetic-ticket",
+        }), encoding="utf-8")
+        (base5 / "CURRENT.json").write_text(json.dumps({"state": "ACTIVE", "candidate": str(a5 / "candidate.zip")}), encoding="utf-8")
+        ans5 = sh.archive_old_releases(rel5, r5 / "ar", keep=1, work=w5)
+        assert (a5 / "candidate.zip").is_file() and hashlib.sha256((a5 / "candidate.zip").read_bytes()).hexdigest() == sha5_a, f"official-outgoing active pkg was moved: {ans5}"
+        assert not vc5.exists(), f"unreferenced virgin pkg should be archived in official-outgoing: {ans5}"
+
+        # Official-outgoing race: CURRENT pointer appears in another task's .protocol-state/relay-outgoing.json DURING staging
+        r6 = b / "h03-official-race"
+        rel6 = r6 / "out" / "releases"
+        w6 = r6 / "work"
+        (w6 / ".protocol-state").mkdir(parents=True, exist_ok=True)
+        for idx, nm in enumerate(("old-0", "old-1", "keep-newest")):
+            d6 = rel6 / nm
+            d6.mkdir(parents=True)
+            (d6 / "candidate.zip").write_bytes(f"race-official-payload-{nm}".encode() * 100)
+            os.utime(str(d6), (1700000000 + idx * 100, 1700000000 + idx * 100))
+        real_stage6 = sh._safe_copy_tree_staging
+        fired6 = {"n": 0, "src": None}
+        base6 = r6 / "shared" / "projects" / "demo" / "handoffs" / "race-task"
+
+        def inject_outgoing_ref(src, dst_parent, dst_name):
+            out = real_stage6(src, dst_parent, dst_name)
+            if fired6["n"] == 0:
+                fired6["n"] += 1
+                fired6["src"] = Path(src)
+                base6.mkdir(parents=True, exist_ok=True)
+                (w6 / ".protocol-state" / "relay-outgoing.json").write_text(json.dumps({
+                    "archive": str(r6 / "shared"), "base": str(base6), "project": "demo", "task": "race-task", "ticket": "race-t",
+                }), encoding="utf-8")
+                (base6 / "CURRENT.json").write_text(json.dumps({
+                    "state": "AWAIT_USER_REVIEW", "candidate": str(Path(src) / "candidate.zip"),
+                }), encoding="utf-8")
+            return out
+
+        sh._safe_copy_tree_staging = inject_outgoing_ref
+        try:
+            ans6 = sh.archive_old_releases(rel6, r6 / "ar", keep=1, work=w6)
+        finally:
+            sh._safe_copy_tree_staging = real_stage6
+        hit_src = fired6["src"]
+        assert hit_src is not None and hit_src.is_dir() and (hit_src / "candidate.zip").read_bytes().startswith(b"race-official-payload-"), (hit_src, ans6)
+        assert str(hit_src) not in [x["from"] for x in ans6.get("archived", [])], f"official-outgoing race pkg still moved: {ans6}"
+
+        return "active refs protected (TASK_FLOW, CURRENT, official .protocol-state/relay-outgoing.json); staging & removal races aborted/compensated with source SHA intact"
 
 
 @case("HYG-03-POS")
@@ -633,8 +694,17 @@ def hyg06_pos():
                         dict(os.environ), stdin_text=json.dumps({"hook_event_name": "SessionEnd", "session_id": "s-end-test", "cwd": str(b)}))
         obj = json.loads(p_end.stdout) if p_end.stdout.strip() else {}
         assert p_end.returncode == 0 and (obj is None or obj == {}), (p_end.returncode, obj, p_end.stderr)
-        assert not d.exists(), "SessionEnd hook did not clean its own session namespace"
-        return "SessionEnd hook (Codex host format) exits 0 and cleans own namespace"
+        sentinel_e = d / "s-end-sentinel.bin"
+        sentinel_e.write_bytes(b"session-end-observe-only-payload" * 32)
+        sha_se = hashlib.sha256(sentinel_e.read_bytes()).hexdigest()
+        p_end = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "codex"],
+                        dict(os.environ), stdin_text=json.dumps({"hook_event_name": "SessionEnd", "session_id": "s-end-test", "cwd": str(b)}))
+        obj = json.loads(p_end.stdout) if p_end.stdout.strip() else {}
+        assert p_end.returncode == 0 and (obj is None or obj == {}), (p_end.returncode, obj, p_end.stderr)
+        assert d.is_dir() and sentinel_e.is_file() and hashlib.sha256(sentinel_e.read_bytes()).hexdigest() == sha_se, "SessionEnd deleted local namespace (must be observe-only)"
+        sw_se = sh.sweep_stale(now=time.time() + 49 * 3600)
+        assert not d.exists(), f"ended session not cleaned by sweep_stale after grace: {sw_se}"
+        return "SessionEnd (Codex host format) is observe-only (exit 0, sentinel SHA intact); sweep_stale cleans after grace"
 
 
 # ---------------------------------------------------------------------------
@@ -664,7 +734,36 @@ def hyg07_neg():
         (db / "b.txt").write_text("task B precious data", encoding="utf-8")
         rec = sh.closeout(work_a, task_id=task_a, session_id=sid, archive_root=str(b / "arch"), apply=True)
         assert not da.exists() and (db / "b.txt").read_text(encoding="utf-8") == "task B precious data", (da.exists(), rec)
-        return f"same 32+ prefix tasks get distinct dirs ({da.name} vs {db.name}) & task B survives task A closeout"
+
+        # Codex r3 regression: CLI closeout omitting --task must use bound task ONLY, never sibling task of same session
+        sid2 = "one-session-with-two-tasks"
+        prefix2 = "相同任务标识前缀" * 9
+        a2, b2n = prefix2 + "-first", prefix2 + "-second"
+        w2a, w2b = b / "w2a", b / "w2b"
+        r2a = sh.init_session(a2, sid2, work=w2a)
+        r2b = sh.init_session(b2n, sid2, work=w2b)
+        da2, db2 = Path(r2a["temp_dir"]), Path(r2b["temp_dir"])
+        (da2 / "s.bin").write_bytes(b"A-task-payload")
+        sentinel_b = db2 / "keep.bin"
+        sentinel_b.write_bytes(b"B-task-precious-bytes")
+        sb_hash = hashlib.sha256(sentinel_b.read_bytes()).hexdigest()
+        cli_omit = subprocess.run([sys.executable, "-B", "-X", "utf8", str(HERE / "session_hygiene.py"),
+                                   "closeout", "--work", str(w2a), "--session", sid2, "--archive-root", str(b / "arch-omit"), "--apply"],
+                                  cwd=str(w2a), env=dict(os.environ), capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert cli_omit.returncode == 0, (cli_omit.returncode, cli_omit.stdout[-500:], cli_omit.stderr[-500:])
+        assert not da2.exists(), f"CLI closeout omitted --task deleted wrong task dir: {cli_omit.stdout[-500:]}"
+        assert sentinel_b.is_file() and hashlib.sha256(sentinel_b.read_bytes()).hexdigest() == sb_hash, "CLI closeout omitted --task deleted task B sentinel!"
+
+        # Explicit task conflicting with workspace binding must refuse without deleting
+        rec_conf = sh.closeout(w2b, task_id=a2, session_id=sid2, archive_root=str(b / "arch-conf"), apply=True)
+        assert rec_conf["state"] != "DONE" and rec_conf.get("exit_code", 0) != 0 and sentinel_b.is_file(), rec_conf
+
+        # Missing task binding (empty workspace, no task_id) must refuse
+        w_none = b / "w-no-binding"
+        w_none.mkdir()
+        rec_none = sh.closeout(w_none, session_id=sid2, archive_root=str(b / "arch-none"), apply=True)
+        assert rec_none["state"] != "DONE" and rec_none.get("exit_code", 0) != 0, rec_none
+        return f"64-hex full hash collision-free; task A closeout (explicit & CLI omitted --task) preserves task B; conflicting/unbound refused"
 
 
 @case("HYG-07-POS")
@@ -892,7 +991,7 @@ def hyg11_neg():
         work.mkdir()
         scratch = work / ".scratch"
         sid = "current-project-session-long-id"
-        created = sh.create_disposable(work, ".scratch/old-project", sid)
+        created = sh.create_disposable(work, ".scratch/old-project", sid, "current-project")
         local_child = Path(created["path"])
         (local_child / "temp-payload.bin").write_text("own temp payload", encoding="utf-8")
         registered = sh.register_disposable(work, [".scratch/old-project"], sid)
@@ -1057,11 +1156,37 @@ def hyg13_pos():
                             "--hook", "--erp-hygiene-hook", "--host", "codex"],
                            input=json.dumps(ev), capture_output=True, text=True, encoding="utf-8", env=env_sub, timeout=30)
         assert p.returncode == 0, (p.returncode, p.stderr)
+        # HYG-13 hard rule: script/adapter direct invocation is adapter_selftest ONLY and must NEVER set verified=True.
+        st_ad = hh.status_report(targets_override=specs)
+        row_ad = st_ad["targets"][0]
+        assert (row_ad["configured"] and row_ad["enabled"] is True and row_ad["approved_or_trusted"] is True
+                and row_ad["verified"] is False and row_ad["overall"] != "PASS" and row_ad["loaded"] == "UNKNOWN"), row_ad
+        assert row_ad.get("adapter_selftest", {}).get("observed") is True and row_ad.get("adapter_selftest", {}).get("count", 0) >= 1, row_ad
+
+        # Persist a verified-class host_live record matching CURRENT config_sha256 & script_sha256 (journal contract fixture),
+        # proving status_report promotes ONLY matching host_live provenance and drops it on config change.
+        cur_cfg_sha, _ = sh._config_fingerprint_for_host("codex", cfg_dir=cx_path.parent)
+        # Command in cx_path points to fscripts/session_hygiene.py (copy of HERE), so compute actual target script sha:
+        import re as _re
+        m_scr = _re.search(r'([A-Za-z]:[\\/][^\s"\']*session_hygiene\.py)', cx_path.read_text("utf-8"))
+        assert m_scr, cx_path.read_text("utf-8")
+        target_script_sha = hashlib.sha256(Path(m_scr.group(1)).read_bytes()).hexdigest()
+        live_ev = {
+            "trigger_class": "host_live", "host": "codex", "event_name": "Stop", "hook_event_name": "Stop",
+            "session_id": "cx-real-live-contract", "cwd": str(b), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": time.time(), "script_sha256": target_script_sha, "config_sha256": cur_cfg_sha,
+        }
+        inv_p = sh._state_dir() / "hook-invocations.json"
+        inv_p.parent.mkdir(parents=True, exist_ok=True)
+        inv_doc = json.loads(inv_p.read_text("utf-8")) if inv_p.is_file() else {"hosts": {"codex": {}}}
+        inv_doc.setdefault("hosts", {}).setdefault("codex", {})["host_live"] = {"count": 1, "last_event": live_ev, "last_invoked_at": time.time()}
+        inv_p.write_text(json.dumps(inv_doc), encoding="utf-8")
         st = hh.status_report(targets_override=specs)
         row = st["targets"][0]
         assert (row["configured"] and row["enabled"] is True and row["approved_or_trusted"] is True
                 and row["loaded"] is True and row["invoked"] is True and row["verified"] is True
-                and row["overall"] == "PASS" and isinstance(row["last_event"], dict)), row
+                and row["overall"] == "PASS" and isinstance(row["last_event"], dict)
+                and row["last_event"]["trigger_class"] == "host_live"), row
         # Change hook definition -> hash changes -> exact-hash trust no longer matches -> verified becomes False
         data["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "python changed.py"}]})
         # Modify our own handler timeout so hash of our handler changes instead:
@@ -1070,7 +1195,9 @@ def hyg13_pos():
         cx_path.write_text(json.dumps(data), encoding="utf-8")
         st2 = hh.status_report(targets_override=specs)
         assert st2["targets"][0]["approved_or_trusted"] is False and st2["targets"][0]["verified"] is False, st2["targets"][0]
-        return "Codex exact-hash trust + real hook CLI invocation -> verified=True PASS; hash change -> trust invalid & verified=False"
+        # Old live event also mismatches new config_sha256 -> loaded must drop to UNKNOWN (not stale True)
+        assert st2["targets"][0]["loaded"] == "UNKNOWN" and st2["targets"][0]["invoked"] is False, st2["targets"][0]
+        return "adapter direct call -> verified=False; matching host_live+config/script digest -> PASS; config/trust change -> verified=False & loaded=UNKNOWN"
 
 
 # ---------------------------------------------------------------------------
@@ -1105,7 +1232,30 @@ def hyg14_neg():
             assert isinstance(h["timeout"], int) and 1 <= h["timeout"] <= 600
             if h["event"] == "SessionEnd":
                 assert h["timeout"] <= 3
-        return "Kimi remote session preserves local files exit 0; Qwen onFailure:block on Stop rejected; Kimi TOML strict fields"
+
+        # Codex r3 lifecycle negative: LOCAL SessionEnd on BOTH Kimi and Codex must NOT delete sentinel bytes.
+        for hname in ("kimi", "codex"):
+            wl = b / f"local-se-{hname}"
+            wl.mkdir(parents=True)
+            rl = sh.init_session(f"local-task-{hname}", f"local-sess-{hname}", work=wl)
+            nsl = Path(rl["temp_dir"])
+            sfile = nsl / "sentinel-local.txt"
+            sfile.write_bytes(b"local-sessionend-must-preserve-this-byte-sequence" * 40)
+            sha_before_l = hashlib.sha256(sfile.read_bytes()).hexdigest()
+            ev_l = {"hook_event_name": "SessionEnd", "session_id": f"local-sess-{hname}", "cwd": str(wl)}
+            pl = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", hname], env_add, stdin_text=json.dumps(ev_l))
+            assert pl.returncode == 0 and sfile.is_file() and hashlib.sha256(sfile.read_bytes()).hexdigest() == sha_before_l, (hname, pl.returncode, pl.stdout, pl.stderr)
+            import sqlite3 as _sq
+            _c = _sq.connect(str(sh._db_path()))
+            _r = _c.execute("SELECT state, ended_at FROM sessions WHERE session_id=? AND task_id=?",
+                            (f"local-sess-{hname}", f"local-task-{hname}")).fetchone()
+            _c.close()
+            assert _r and _r[0] == "ended" and _r[1] is not None, (hname, _r)
+
+        # Kimi continue:false on exit 0 is NOT a valid Kimi block
+        fake_cp = subprocess.CompletedProcess(args=["x"], returncode=0, stdout='{"continue": false}', stderr="")
+        assert _assert_host_blocked(fake_cp, "kimi") is False
+        return "Local & remote Kimi/Codex SessionEnd observe-only (exit 0, sentinel SHA unchanged, lease ended); Kimi continue:false not treated as block"
 
 
 @case("HYG-14-POS")
@@ -1384,7 +1534,8 @@ def hyg18_neg():
                 "tool_name": "Write", "tool_input": {"file_path": str(fake_ns / "x.txt"), "content": "abc"}}
         p_f = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev_f))
         assert _assert_host_blocked(p_f, "codex"), f"forged binding without HMAC owner was allowed: {p_f.stdout}"
-        return "PreToolUse blocked on all 5 hosts for identity conflict, UNREGISTERED missing binding (0 auto-init), and forged binding without HMAC owner"
+        _hyg18_task_switch_body()
+        return "PreToolUse blocked on all 5 hosts for conflict/unregistered/forged AND TASK_FLOW task switch; explicit rebind restores only new task namespace"
 
 
 @case("HYG-18-POS")
@@ -1412,6 +1563,48 @@ def hyg18_pos():
         conn.close()
         assert rows and rows[0][1] == "active" and ns_rows, (rows, ns_rows)
         return "PreToolUse allows write ONLY after explicit init_session binding with valid HMAC owner + active lease verified"
+
+
+def _hyg18_task_switch_body():
+    with isolated_env() as (b, env_add, _):
+        sh.save_config(str(b / "arch"), str(b / "troot"), quota_gib=2.0)
+        w = b / "task-switch-work"
+        w.mkdir()
+        a_task, b_task, sid = "finance-task", "engineering-task", "stable-session"
+        (w / "TASK_FLOW.json").write_text(json.dumps({"task_id": a_task}), encoding="utf-8")
+        (w / "PENDING.md").write_text("# Review fixture\n", encoding="utf-8")
+        bind_a = sh.init_session(a_task, sid, work=w)
+        ns_a_target = Path(bind_a["temp_dir"]) / "old-task-write.txt"
+        ev_a = {"hook_event_name": "PreToolUse", "tool_name": "Write",
+                "tool_input": {"file_path": str(ns_a_target), "content": "x"}, "session_id": sid, "cwd": str(w)}
+        rc0, _o0, _e0, st0 = sh.process_hook_event(ev_a, host="codex")
+        assert st0 == "pretooluse-allow", (st0, _o0)
+
+        # Switch authoritative TASK_FLOW to another real task WITHOUT re-binding session hygiene binding
+        (w / "TASK_FLOW.json").write_text(json.dumps({"task_id": b_task}), encoding="utf-8")
+        sh.process_hook_event({"hook_event_name": "UserPromptSubmit", "cwd": str(w), "session_id": sid}, host="codex")
+        # All 5 hosts through process_hook_event must block old task namespace
+        for hname in ("codex", "kimi", "qwen", "workbuddy", "codebuddy"):
+            _rc, _obj, _err, _st = sh.process_hook_event(ev_a, host=hname)
+            assert _st == "pretooluse-blocked", (hname, _st, _obj)
+        # Real CLI subprocesses for codex/kimi/workbuddy verify protocol-level block & no file write
+        for hname in ("codex", "kimi", "workbuddy"):
+            pc = run_cli(HERE / "session_hygiene.py", ["--hook", "--host", hname], env_add, stdin_text=json.dumps(ev_a))
+            if hname == "kimi":
+                ok_blk = (pc.returncode == 2 and bool(pc.stderr.strip()))
+            else:
+                j = json.loads(pc.stdout) if pc.stdout.strip() else {}
+                ok_blk = (j.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" or (hname == "workbuddy" and j.get("continue") is False)
+            assert ok_blk and not ns_a_target.exists(), (hname, pc.returncode, pc.stdout, pc.stderr)
+
+        # Explicit rebind to current task allows NEW task namespace but STILL refuses old task namespace
+        bind_b = sh.init_session(b_task, sid, work=w)
+        ns_b_target = Path(bind_b["temp_dir"]) / "new-task-write.txt"
+        ev_b = dict(ev_a, tool_input={"file_path": str(ns_b_target), "content": "y"})
+        _rc_b, _o_b, _e_b, st_b = sh.process_hook_event(ev_b, host="codex")
+        assert st_b == "pretooluse-allow", (st_b, _o_b)
+        _rc_old, _o_old, _e_old, st_old = sh.process_hook_event(ev_a, host="codex")
+        assert st_old == "pretooluse-blocked" and not ns_a_target.exists() and not ns_b_target.exists(), (st_old, _o_old)
 
 
 # ---------------------------------------------------------------------------
@@ -1443,7 +1636,75 @@ def hyg19_neg():
         rec = sh.closeout(work, session_id="s-sacc", apply=True)
         assert rec["released_logical_bytes"] >= 0 and "volume_free_delta_bytes" in rec["space_accounting"]
         assert "逻辑" in rec["space_accounting"]["note"] and "不等于磁盘分配" in rec["space_accounting"]["note"]
-        return f"allocation query failure -> status={ms.get('allocated_status')} allocated_bytes={ms.get('allocated_bytes')} (no fabricated number)"
+
+        # Real NTFS sparse file negative (Codex r3 exact probe): must be UNVERIFIABLE and never credited as released
+        sparse_obs = "skipped-non-nt"
+        if os.name == "nt":
+            ws_dir = b / "ws-sparse"
+            ws_dir.mkdir()
+            sh.save_config(str(b / "arch-sp"), str(b / "troot-sp"), quota_gib=2.0)
+            sh.create_disposable(ws_dir, ".scratch/sparse", "sparse-sid-r3", "sparse-task-r3")
+            sf = ws_dir / ".scratch" / "sparse" / "real-sparse.bin"
+            sf.write_bytes(b"")
+            fsutil = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "fsutil.exe")
+            sp = subprocess.run([fsutil, "sparse", "setflag", str(sf)], capture_output=True, timeout=20)
+            with sf.open("r+b") as fh:
+                fh.seek(8 * 1024 * 1024)
+                fh.write(b"end")
+            attrs_sp = int(getattr(sf.stat(), "st_file_attributes", 0) or 0)
+            assert sp.returncode == 0 and (attrs_sp & 0x200), f"could not create real NTFS sparse file: rc={sp.returncode} attrs={attrs_sp}"
+            ms_sp = sh.measure_space(sf)
+            assert str(ms_sp["allocated_status"]).startswith("UNVERIFIABLE") and ms_sp["allocated_bytes"] is None, ms_sp
+            rec_sp = sh.closeout(ws_dir, "sparse-task-r3", "sparse-sid-r3", apply=True)
+            assert rec_sp["space_accounting"]["allocated_bytes_released_for_removed"] is None, rec_sp["space_accounting"]
+
+            # Compressed file branch: try real NTFS compression via FSCTL_SET_COMPRESSION (0x9C040); also test code branch via attribute patch
+            cf_dir = b / "cf-test"
+            cf_dir.mkdir()
+            cf = cf_dir / "compressed-test.bin"
+            cf.write_bytes(b"compressible-payload-" * 4000)
+            import ctypes as _ct
+            import struct as _struct
+            k32 = _ct.windll.kernel32
+            h_cf = k32.CreateFileW(str(cf), 0xC0000000, 0x1 | 0x2 | 0x4, None, 3, 0x02000000, None)  # GENERIC_READ|WRITE, OPEN_EXISTING, OPEN_REPARSE
+            comp_rc = 0
+            try:
+                if h_cf not in (0, -1, None):
+                    ret_bytes = _ct.c_ulong(0)
+                    comp_val = _struct.pack("<H", 1)
+                    buf_c = _ct.create_string_buffer(comp_val, 2)
+                    comp_rc = k32.DeviceIoControl(h_cf, 0x9C040, buf_c, 2, None, 0, _ct.byref(ret_bytes), None)
+                    k32.CloseHandle(h_cf)
+            except Exception:
+                comp_rc = 0
+            comp_note = "real-fsctl"
+            if comp_rc and (int(getattr(cf.stat(), "st_file_attributes", 0) or 0) & 0x800):
+                ms_cf = sh.measure_space(cf)
+                assert str(ms_cf["allocated_status"]).startswith("UNVERIFIABLE") and ms_cf["allocated_bytes"] is None, ms_cf
+            else:
+                # Deterministic branch verification when volume policy disallows compression
+                comp_note = "attr-branch-mock"
+                orig_lstat = os.lstat
+                real_st = orig_lstat(str(cf))
+
+                class _FakeStat:
+                    st_size = real_st.st_size
+                    st_mode = real_st.st_mode
+                    st_file_attributes = int(getattr(real_st, "st_file_attributes", 0)) | 0x800
+                sh_os_lstat = sh.os.lstat
+
+                def _patched_lstat(p, *a, **kw):
+                    if str(p) == str(cf):
+                        return _FakeStat()
+                    return orig_lstat(p, *a, **kw)
+                sh.os.lstat = _patched_lstat
+                try:
+                    ms_cf = sh.measure_space(cf)
+                finally:
+                    sh.os.lstat = sh_os_lstat
+                assert str(ms_cf["allocated_status"]).startswith("UNVERIFIABLE") and ms_cf["allocated_bytes"] is None, ms_cf
+            sparse_obs = f"real sparse verified UNVERIFIABLE; compression checked via {comp_note}"
+        return f"allocation failure & sparse/compressed files -> UNVERIFIABLE allocated_bytes=None (never claimed released); {sparse_obs}"
 
 
 @case("HYG-19-POS")
@@ -1474,43 +1735,62 @@ def hyg19_pos():
         sa = rec["space_accounting"]
         assert sa["allocated_bytes_status"] in ("OK", "UNVERIFIABLE") and "volume_free_before" in sa and "volume_free_after_pre_receipt" in sa
 
-        # NEW Codex blocker (HYG-19): CROSS-DIRECTORY hardlink shared between TWO different namespaces in ONE closeout receipt.
+        # HYG-19 cross-directory hardlink WITHIN one task (two .scratch disposable dirs of same task+session),
+        # plus HYG-07 sibling task preservation on omitted task_id.
         work_x = b / "work-cross-hl"
         work_x.mkdir()
         sh.save_config(str(b / "arch-hl"), str(b / "troot-hl"), quota_gib=2.0)
-        ia = sh.init_session("task-cross-hl-A", "same-cross-hl-sess", work=work_x)
-        ib = sh.init_session("task-cross-hl-B", "same-cross-hl-sess", work=b / "work-cross-hl-b")
-        nsa, nsb = Path(ia["temp_dir"]), Path(ib["temp_dir"])
-        assert nsa != nsb
-        data_blob = os.urandom(131072)  # 128 KiB random (incompressible)
+        ib_other = sh.init_session("task-other-sibling", "same-cross-hl-sess", work=b / "work-other-sibling")
+        ns_other = Path(ib_other["temp_dir"])
+        sibling_sentinel = ns_other / "other-task-sentinel.bin"
+        sibling_sentinel.write_bytes(b"must-survive-task-bound-closeout")
+        # Explicit binding file of work_x points to task-cross-hl (init_session called with task-cross-hl)
+        sh.init_session("task-cross-hl", "same-cross-hl-sess", work=work_x)
+        sh.create_disposable(work_x, ".scratch/d-one", "same-cross-hl-sess", "task-cross-hl")
+        sh.create_disposable(work_x, ".scratch/d-two", "same-cross-hl-sess", "task-cross-hl")
+        nsa, nsb = work_x / ".scratch" / "d-one", work_x / ".scratch" / "d-two"
+        data_blob = os.urandom(131072)
         f1 = nsa / "shared.bin"
         f2 = nsb / "cross-hardlink.bin"
         f1.write_bytes(data_blob)
-        cross_hl_ok = False
-        try:
-            os.link(str(f1), str(f2))
-            cross_hl_ok = True
-        except OSError:
-            pass
-        assert cross_hl_ok, "failed to create cross-directory hardlink"
+        os.link(str(f1), str(f2))
 
-        # Independent naive per-directory sum (fresh seen_ids per call) double-counts the shared inode's allocation
-        naive_sum = sh.measure_space(nsa)["allocated_bytes"] + sh.measure_space(nsb)["allocated_bytes"]
-        # Expected receipt-level deduped total computed with a shared seen_ids set BEFORE deletion
+        ns_sess = Path(sh.session_dir_for("task-cross-hl", "same-cross-hl-sess", sh.load_config()))
+        pre_dirs = [p for p in (ns_sess, nsa, nsb) if p.is_dir()]
+        naive_sum = sum(sh.measure_space(p)["allocated_bytes"] for p in pre_dirs)
         pre_seen = set()
-        m_a = sh.measure_space(nsa, seen_ids=pre_seen)
-        m_b = sh.measure_space(nsb, seen_ids=pre_seen)
-        expected_dedup_total = m_a["allocated_bytes"] + m_b["allocated_bytes"]
+        expected_dedup_total = 0
+        for p in pre_dirs:
+            expected_dedup_total += sh.measure_space(p, seen_ids=pre_seen)["allocated_bytes"]
         assert expected_dedup_total < naive_sum, (expected_dedup_total, naive_sum)
 
-        # closeout with task_id=None collects BOTH namespaces owned by same session id
+        # closeout with task_id omitted on bound task-cross-hl workspace cleans ONLY task-cross-hl targets
         rec_x = sh.closeout(work_x, task_id=None, session_id="same-cross-hl-sess", archive_root=str(b / "arch-hl"), apply=True)
         sa_x = rec_x["space_accounting"]
         assert rec_x["state"] == "DONE" and not nsa.exists() and not nsb.exists(), rec_x
+        assert sibling_sentinel.is_file(), f"sibling task namespace was deleted by omitted-task closeout: {rec_x}"
+        # Every link of every removed inode reached zero -> physically released bytes == deduplicated pre-removal allocation
         assert sa_x["allocated_bytes_status"] == "OK" and sa_x["allocated_bytes_before"] == expected_dedup_total, (sa_x, expected_dedup_total)
-        assert sa_x["allocated_bytes_before"] < naive_sum and sa_x["hardlinks_deduped_across_dirs"] >= 1, sa_x
-        assert "receipt-global" in sa_x.get("hardlink_dedup_scope", ""), sa_x
-        return f"single-dir hardlink + CROSS-DIR hardlink receipt dedup verified (receipt allocated={sa_x['allocated_bytes_before']} < naive sum {naive_sum}; hardlinks_deduped={sa_x['hardlinks_deduped_across_dirs']})"
+        assert sa_x["allocated_bytes_released_for_removed"] == expected_dedup_total, (sa_x, expected_dedup_total)
+        assert sa_x["hardlinks_deduped_across_dirs"] >= 1 and "receipt-global" in sa_x.get("hardlink_dedup_scope", ""), sa_x
+
+        # Surviving link OUTSIDE cleanup scope: payload allocation must NOT be reported as released
+        w_ext = b / "work-ext-link"
+        sh.create_disposable(w_ext, ".scratch/owned-ext", "ext-sid", "ext-task")
+        f_ext = w_ext / ".scratch" / "owned-ext" / "data.bin"
+        f_ext.write_bytes(os.urandom(262144))
+        outside_link = b / "unmanaged-original.bin"
+        os.link(str(f_ext), str(outside_link))
+        before_ext_sha = hashlib.sha256(outside_link.read_bytes()).hexdigest()
+        alloc_before_ext = sh.measure_space(f_ext)["allocated_bytes"]
+        rec_ext = sh.closeout(w_ext, "ext-task", "ext-sid", apply=True)
+        acct_ext = rec_ext["space_accounting"]
+        assert rec_ext["state"] == "DONE" and not f_ext.exists() and outside_link.is_file() and hashlib.sha256(outside_link.read_bytes()).hexdigest() == before_ext_sha, rec_ext
+        rel_amt = acct_ext["allocated_bytes_released_for_removed"]
+        assert acct_ext["allocated_bytes_status"] == "OK" and rel_amt is not None and rel_amt < alloc_before_ext, acct_ext
+        assert (acct_ext.get("unreleased_surviving_hardlink_alloc_bytes") or 0) >= alloc_before_ext, acct_ext
+
+        return f"cross-dir hardlink in ONE task dedup & link-to-zero release verified; sibling task survived; external surviving link not credited (released={rel_amt} < {alloc_before_ext})"
 
 
 def run_suite(json_out: str | None = None) -> int:

@@ -723,10 +723,69 @@ def _codex_trust_status(spec: dict, data: dict) -> tuple[object, str]:
     return "UNKNOWN", "Codex 非托管钩子需在 /hooks 按精确 hash 信任；磁盘信任库格式未公开核验 -> UNKNOWN（不报 PASS）"
 
 
+def _read_invocation_journals_merged() -> dict:
+    """Read hook-invocations.json from all known state-dir layouts and merge by host_live recency."""
+    sdir_base = _state_base()
+    cands = [sdir_base / "hook-invocations.json", sdir_base / "hygiene" / "hook-invocations.json"]
+    env_sd = os.environ.get("ERP_HYGIENE_STATE_DIR")
+    if env_sd and env_sd.strip():
+        cands.insert(0, Path(env_sd).expanduser() / "hook-invocations.json")
+    merged: dict = {}
+    for p in cands:
+        doc = _read_sidecar(p) or {}
+        hosts = doc.get("hosts") if isinstance(doc, dict) else None
+        if not isinstance(hosts, dict):
+            continue
+        for hname, hdata in hosts.items():
+            if not isinstance(hdata, dict):
+                continue
+            slot = merged.setdefault(hname, {"host_live": {"count": 0, "last_event": None}, "adapter_selftest": {"count": 0, "last_event": None}})
+            hl = hdata.get("host_live") if isinstance(hdata.get("host_live"), dict) else {}
+            hl_ev = hl.get("last_event") if isinstance(hl.get("last_event"), dict) else None
+            cur_ev = slot["host_live"].get("last_event")
+            slot["host_live"]["count"] += int(hl.get("count") or 0)
+            if hl_ev and (cur_ev is None or float(hl_ev.get("timestamp") or 0) >= float(cur_ev.get("timestamp") or 0)):
+                slot["host_live"]["last_event"] = hl_ev
+            by_cfg_src = hl.get("by_config") if isinstance(hl.get("by_config"), dict) else {}
+            slot_bc = slot["host_live"].setdefault("by_config", {})
+            for bk, bv in by_cfg_src.items():
+                if not isinstance(bv, dict):
+                    continue
+                bev = bv.get("last_event") if isinstance(bv.get("last_event"), dict) else None
+                cur_bv = slot_bc.get(bk) or {}
+                cur_bev = cur_bv.get("last_event") if isinstance(cur_bv.get("last_event"), dict) else None
+                new_slot_b = {"count": int(cur_bv.get("count") or 0) + int(bv.get("count") or 0),
+                              "last_event": cur_bev, "session_ids": sorted(set((cur_bv.get("session_ids") or []) + (bv.get("session_ids") or [])))[:32]}
+                if bev and (cur_bev is None or float(bev.get("timestamp") or 0) >= float(cur_bev.get("timestamp") or 0)):
+                    new_slot_b["last_event"] = bev
+                slot_bc[bk] = new_slot_b
+            ad = hdata.get("adapter_selftest") if isinstance(hdata.get("adapter_selftest"), dict) else {}
+            ad_ev = ad.get("last_event") if isinstance(ad.get("last_event"), dict) else None
+            cur_ad = slot["adapter_selftest"].get("last_event")
+            slot["adapter_selftest"]["count"] += int(ad.get("count") or 0)
+            if ad_ev and (cur_ad is None or float(ad_ev.get("timestamp") or 0) >= float(cur_ad.get("timestamp") or 0)):
+                slot["adapter_selftest"]["last_event"] = ad_ev
+    return merged
+
+
+def _extract_target_script_sha256(commands: list[str]) -> str | None:
+    for cmd in commands:
+        if not isinstance(cmd, str):
+            continue
+        m = re.search(r'([A-Za-z]:[\\/][^\s"\']*session_hygiene\.py|/[^\s"\']*session_hygiene\.py)', cmd)
+        if m:
+            sp = Path(m.group(1))
+            try:
+                if sp.is_file() and not os.path.islink(sp):
+                    return hashlib.sha256(sp.read_bytes()).hexdigest()
+            except OSError:
+                continue
+    return None
+
+
 def status_report(only_existing_dirs: bool = False, home: Path | None = None, targets_override: list[dict] | None = None) -> dict:
     specs = targets_override if targets_override is not None else target_specs(home=home)
-    inv_doc = _read_sidecar(_state_base() / "hook-invocations.json")
-    inv_hosts = inv_doc.get("hosts") or {}
+    inv_hosts = _read_invocation_journals_merged()
     rows = []
 
     for spec in specs:
@@ -852,20 +911,69 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
             enabled = bool(enabled and configured)
             approved_or_trusted = True if configured else False
 
-        # loaded & invoked from actual runtime invocation journal (never inferred from strings on disk)
+        # HYG-13: loaded & invoked & verified come ONLY from host_live invocations matching CURRENT config & script.
+        # Adapter/CLI direct invocations are reported separately in adapter_selftest and NEVER promote verified.
+        import session_hygiene as _sh
+        cfg_sha_now, _cfg_p = _sh._config_fingerprint_for_host(host, cfg_dir=p.parent)
+        cmd_list = []
+        if kind == "toml":
+            try:
+                import tomllib as _tl
+                _pt = _tl.loads(raw.decode("utf-8", errors="replace")) if raw is not None else {}
+                cmd_list = [h.get("command") for h in (_pt.get("hooks") or []) if isinstance(h, dict)]
+            except Exception:
+                cmd_list = []
+        else:
+            cmd_list = [h.get("command") for _ev, h, _g in our_defs if isinstance(h, dict)]
+        expected_script_sha = _extract_target_script_sha256(cmd_list)
+
         j = inv_hosts.get(host) if isinstance(inv_hosts, dict) else None
-        if isinstance(j, dict) and j.get("last_event") and int(j.get("invoked_count") or 0) > 0:
+        hl_block = (j or {}).get("host_live") if isinstance(j, dict) else None
+        ad_block = (j or {}).get("adapter_selftest") if isinstance(j, dict) else None
+        ad_summary = {
+            "observed": bool(isinstance(ad_block, dict) and int(ad_block.get("count") or 0) > 0),
+            "count": int(ad_block.get("count") or 0) if isinstance(ad_block, dict) else 0,
+            "last_event": ad_block.get("last_event") if isinstance(ad_block, dict) else None,
+            "scope": "adapter_selftest / 脚本直调自测记录：仅证明协议适配，不证明真实宿主已加载或触发，不计入 verified",
+        }
+
+        live_match = False
+        chosen_live_ev = None
+        if isinstance(hl_block, dict):
+            by_cfg = hl_block.get("by_config") if isinstance(hl_block.get("by_config"), dict) else {}
+            exact_key = f"{cfg_sha_now}:{expected_script_sha}" if (cfg_sha_now and expected_script_sha) else None
+            if exact_key and isinstance(by_cfg.get(exact_key), dict) and isinstance(by_cfg[exact_key].get("last_event"), dict):
+                cand_ev = by_cfg[exact_key]["last_event"]
+                if cand_ev.get("trigger_class") == "host_live":
+                    chosen_live_ev = cand_ev
+                    live_match = True
+            if not live_match and isinstance(hl_block.get("last_event"), dict):
+                hl_ev = hl_block["last_event"]
+                script_ok = bool(expected_script_sha and hl_ev.get("script_sha256") == expected_script_sha)
+                cfg_ok = bool(cfg_sha_now and hl_ev.get("config_sha256") == cfg_sha_now)
+                if hl_ev.get("trigger_class") == "host_live" and script_ok and cfg_ok:
+                    chosen_live_ev = hl_ev
+                    live_match = True
+                elif hl_ev.get("trigger_class") == "host_live" and not by_cfg:
+                    notes.append(f"存在历史 host_live 触发但与当前配置/脚本摘要不匹配（script_match={script_ok}, config_match={cfg_ok}），属旧配置/旧脚本事件，不计当前 verified")
+
+        if live_match and chosen_live_ev is not None:
+            hl_block = {"last_event": chosen_live_ev}
+
+        if live_match:
             invoked = True
-            last_event = j["last_event"]
-            # An actual invocation of our hook script proves code was loaded & executed in a runtime
+            last_event = hl_block["last_event"]
             loaded = True
         else:
             invoked = False
             last_event = None
-            loaded = "UNKNOWN"  # cannot see another host process's in-memory hook registry from disk
+            loaded = "UNKNOWN"  # only host_live of current config/script proves loaded; adapter calls never prove it
+            if ad_summary["observed"] and not live_match:
+                notes.append("仅有脚本直调/适配器自测记录（adapter_selftest），不据此判定宿主 loaded/invoked/verified")
 
         verified = bool(configured and enabled is True and approved_or_trusted is True
-                        and loaded is True and invoked is True and isinstance(last_event, dict))
+                        and loaded is True and invoked is True and isinstance(last_event, dict)
+                        and last_event.get("trigger_class") == "host_live")
         if not configured:
             overall = "NOT_CONFIGURED"
         elif any(v is False for v in (enabled, approved_or_trusted)) and not verified:
@@ -880,6 +988,9 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
                              "hygiene_hook_configured": configured,
                              "active": verified,  # legacy 'active' now strictly equals verified (never true from config string)
                              "definition_sha256": definition_digest,
+                             "config_sha256": cfg_sha_now,
+                             "script_sha256": expected_script_sha,
+                             "adapter_selftest": ad_summary,
                              "qwen_config_errors": qwen_errors if host == "qwen" else None,
                          }))
 

@@ -898,6 +898,12 @@ def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: d
                  str(ident["file_id"]), ident["final_path"], generation, created_at, quota_bytes, "session-temp"),
             )
             is_new = True
+        # Explicit init/rebind revives a previously ended lease into a fresh active lifecycle for THIS (session, task).
+        conn.execute(
+            "UPDATE sessions SET state='active', ended_at=NULL, last_heartbeat=?, lease_expires_at=?, lease_ttl=? "
+            "WHERE session_id=? AND task_id=? AND state='ended'",
+            (now, now + lease_ttl, lease_ttl, str(session_id), str(task_id)),
+        )
         _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
         conn.commit()
     except Exception:
@@ -910,11 +916,12 @@ def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: d
         conn.close()
 
     if work is not None:
-        w = Path(work)
+        w = Path(os.path.abspath(str(work)))
         w.mkdir(parents=True, exist_ok=True)
         _atomic_json(w / ".protocol-state" / "hygiene-session.json", {
             "schema": OWNER_SCHEMA, "task_id": str(task_id), "session_id": str(session_id),
             "temp_dir": str(d), "namespace_norm_root": norm_root,
+            "work_root": os.path.normcase(os.path.abspath(str(w))), "bound_at": now,
         })
     return {
         "temp_dir": str(d), "owner_token": token, "generation": generation, "is_new": is_new,
@@ -1202,27 +1209,36 @@ def _win_allocated_and_links(p: Path) -> tuple[int, int]:
         k32.CloseHandle(h)
 
 
-def measure_space(path: Path, seen_ids: set | None = None) -> dict:
+FILE_ATTRIBUTE_SPARSE_FILE = 0x0200
+FILE_ATTRIBUTE_COMPRESSED = 0x0800
+
+
+def measure_space(path: Path, seen_ids: set | None = None, file_records: list | None = None) -> dict:
     """Measure logical and allocated bytes deduplicating hardlinks by (volume, file_id).
 
-    When `seen_ids` (shared set) is supplied, hardlink deduplication spans every directory
-    measured with that same set (receipt-level cross-directory deduplication).
+    Sparse (0x200) and compressed (0x800) files are marked UNVERIFIABLE for allocation release
+    because NTFS AllocationSize on sparse/compressed data does not equal physically reclaimed bytes.
+    When `file_records` list is supplied, per-path link records (key/ab/links/path) are appended for
+    every link (including deduplicated ones) so closeout can verify true physical release via
+    remaining-link counting after deletion.
     """
     p = Path(path)
     if not os.path.lexists(native_path(p)):
         return {"exists": False, "logical_bytes": 0, "allocated_bytes": 0, "allocated_status": "OK",
-                "files": 0, "hardlinks_deduped": 0}
+                "files": 0, "hardlinks_deduped": 0, "unverifiable_reason": None}
     logical = 0
     allocated = 0
     files = 0
     hardlinks = 0
     alloc_ok = True
+    reason = None
     seen = seen_ids if seen_ids is not None else set()
     targets = []
     if _is_reparse(p):
         st = os.lstat(native_path(p))
-        return {"exists": True, "logical_bytes": int(st.st_size), "allocated_bytes": int(st.st_size),
-                "allocated_status": "UNVERIFIABLE_LINK", "files": 1, "hardlinks_deduped": 0}
+        return {"exists": True, "logical_bytes": int(st.st_size), "allocated_bytes": None,
+                "allocated_status": "UNVERIFIABLE_REPARSE", "files": 1, "hardlinks_deduped": 0,
+                "unverifiable_reason": "reparse-point"}
     if os.path.isfile(native_path(p)) or not os.path.isdir(native_path(p)):
         targets = [str(p)]
     else:
@@ -1242,23 +1258,37 @@ def measure_space(path: Path, seen_ids: set | None = None) -> dict:
                                 targets.append(e.path)
                         except OSError:
                             alloc_ok = False
+                            reason = reason or "scan-error"
             except OSError:
                 alloc_ok = False
+                reason = reason or "scan-error"
     for tp in targets:
         try:
             st = os.lstat(native_path(tp))
             logical += int(st.st_size)
             files += 1
+            attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+            if attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED):
+                alloc_ok = False
+                reason = "sparse-or-compressed"
+                if file_records is not None:
+                    file_records.append({"path": os.path.normcase(os.path.abspath(str(tp))), "ab": None,
+                                         "links": None, "special": "sparse-or-compressed", "key": None})
+                continue
             if os.name == "nt":
                 ident = _handle_identity(Path(tp))
                 key = (ident["volume"], ident["file_id"])
-                ab, _links = _win_allocated_and_links(Path(tp))
+                ab, links_n = _win_allocated_and_links(Path(tp))
             else:
                 key = (int(st.st_dev), int(st.st_ino))
                 blocks = getattr(st, "st_blocks", None)
                 if blocks is None:
                     raise OSError("st_blocks unavailable")
                 ab = int(blocks) * 512
+                links_n = int(getattr(st, "st_nlink", 1) or 1)
+            if file_records is not None:
+                file_records.append({"path": os.path.normcase(os.path.abspath(str(tp))), "ab": int(ab),
+                                     "links": int(links_n), "special": None, "key": list(key)})
             if key in seen:
                 hardlinks += 1
                 continue
@@ -1266,11 +1296,13 @@ def measure_space(path: Path, seen_ids: set | None = None) -> dict:
             allocated += int(ab)
         except OSError:
             alloc_ok = False
+            reason = reason or "allocation-query-failed"
     return {
         "exists": True, "logical_bytes": logical,
         "allocated_bytes": allocated if alloc_ok else None,
         "allocated_status": "OK" if alloc_ok else "UNVERIFIABLE",
         "files": files, "hardlinks_deduped": hardlinks,
+        "unverifiable_reason": (None if alloc_ok else (reason or "unverifiable")),
     }
 
 
@@ -1536,11 +1568,53 @@ ACTIVE_STATES = {"active", "reviewing", "closure_reviewing", "await_user_review"
                  "offered", "offer_held", "building", "repairing", "diagnose", "escalate", "converging"}
 
 
-def _collect_active_release_references(search_roots: list[Path], extra_references: list[str] | None = None) -> list[str]:
-    texts = []
+_REF_NAMES = ("CURRENT.json", "QUALITY.json", "TASK_FLOW.json", "HANDOFF.md", "MANIFEST.json",
+              "PENDING.md", "REPAIR_CONTRACT.md", "delivery-brief.json", "checkpoint.json")
+_RELAY_OUTGOING_RELS = (".protocol-state/relay-outgoing.json", "relay-outgoing.json", ".erp-handoffs/relay-outgoing.json")
+
+
+def _expand_outgoing_search_roots(work: Path | None, search_roots: list[Path]) -> list[Path]:
+    """Resolve official relay outgoing pointers (including .protocol-state/relay-outgoing.json) to task bases and snapshots."""
+    roots = list(search_roots)
+    seen_roots = {os.path.normcase(os.path.abspath(str(r))) for r in roots}
+    if work is None:
+        return roots
+    work_abs = Path(os.path.abspath(str(work)))
+    for rel_link in _RELAY_OUTGOING_RELS:
+        link = _read_json(work_abs / rel_link)
+        if not isinstance(link, dict):
+            continue
+        # The outgoing record file itself is a reference artifact that must also be hashed for CAS.
+        candidates_p = [work_abs / rel_link]
+        for k in ("base", "archive"):
+            if isinstance(link.get(k), str) and link[k].strip():
+                p = Path(link[k])
+                if p.is_absolute():
+                    roots.append(p)
+                    candidates_p.append(p)
+        # Follow task CURRENT.json snapshot pointer explicitly so nested snapshot dirs are included.
+        if isinstance(link.get("base"), str) and link["base"].strip():
+            bdir = Path(link["base"])
+            cur = _read_json(bdir / "CURRENT.json")
+            if isinstance(cur, dict) and isinstance(cur.get("snapshot"), str) and cur["snapshot"].strip():
+                snap_dir = (bdir / cur["snapshot"]).resolve() if not Path(cur["snapshot"]).is_absolute() else Path(cur["snapshot"])
+                roots.append(snap_dir)
+                roots.append(snap_dir / "files")
+            roots.append(bdir / "files")
+    # Add candidate release_dir's own directory parent records if any CURRENT.json files directly point into them
+    dedup = []
+    seen_n = set()
+    for r in roots:
+        k = os.path.normcase(os.path.abspath(str(r)))
+        if k not in seen_n:
+            seen_n.add(k)
+            dedup.append(r)
+    return dedup
+
+
+def _iter_reference_files(search_roots: list[Path]) -> list[Path]:
+    out = []
     seen = set()
-    names = ("CURRENT.json", "QUALITY.json", "TASK_FLOW.json", "HANDOFF.md", "MANIFEST.json",
-             "PENDING.md", "REPAIR_CONTRACT.md", "delivery-brief.json")
     for root in search_roots:
         try:
             r = Path(os.path.abspath(str(root)))
@@ -1549,7 +1623,7 @@ def _collect_active_release_references(search_roots: list[Path], extra_reference
             candidates = []
             if r.is_file():
                 candidates = [r]
-            else:
+            elif r.is_dir() and not _is_reparse(r):
                 base_depth = len(r.parts)
                 for dirpath, dirnames, filenames in os.walk(native_path(r), followlinks=False):
                     dp = Path(dirpath)
@@ -1557,85 +1631,117 @@ def _collect_active_release_references(search_roots: list[Path], extra_reference
                         dirnames[:] = []
                     dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".scratch", "snapshots", "files", "old-releases", "90_archive")]
                     for fn in filenames:
-                        if fn in names or fn.endswith("-manifest.json"):
+                        if fn in _REF_NAMES or fn.endswith("-manifest.json") or fn == "relay-outgoing.json":
                             candidates.append(dp / fn)
             for fp in candidates:
                 key = os.path.normcase(os.path.abspath(str(fp)))
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    if fp.stat().st_size > 8 * 1024 * 1024:
-                        continue
-                    raw = fp.read_text("utf-8-sig", errors="replace")
-                except OSError:
-                    continue
-                low = raw.lower()
-                has_active_state = any(f'"state": "{s}"' in low or f'"state":"{s}"' in low or s in low for s in ACTIVE_STATES)
-                if fp.name in ("CURRENT.json", "TASK_FLOW.json", "PENDING.md", "HANDOFF.md", "MANIFEST.json", "REPAIR_CONTRACT.md") or has_active_state:
-                    texts.append(raw)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(fp)
         except OSError:
             continue
+    return out
+
+
+def _collect_reference_payload(search_roots: list[Path], extra_references: list[str] | None = None) -> tuple[list[str], dict, list[str]]:
+    """Return (active_texts, file_digests_dict, normalized_referenced_path_strings)."""
+    texts: list[str] = []
+    digest: dict[str, str] = {}
+    norm_paths: set[str] = set()
+    for fp in _iter_reference_files(search_roots):
+        key = os.path.normcase(os.path.abspath(str(fp)))
+        try:
+            if fp.stat().st_size > 8 * 1024 * 1024:
+                continue
+            raw_b = fp.read_bytes()
+        except OSError:
+            digest[key] = "UNREADABLE"
+            continue
+        raw = raw_b.decode("utf-8-sig", errors="replace")
+        low = raw.lower()
+        has_active_state = any(f'"state": "{s}"' in low or f'"state":"{s}"' in low or s in low for s in ACTIVE_STATES)
+        if fp.name in _REF_NAMES or fp.name == "relay-outgoing.json" or has_active_state:
+            texts.append(raw)
+            digest[key] = hashlib.sha256(raw_b).hexdigest()
+        # Extract absolute Windows/POSIX-looking paths from both JSON values and raw text tokens.
+        strings_to_check: list[str] = []
+
+        def _collect_str(o):
+            if isinstance(o, str):
+                strings_to_check.append(o)
+            elif isinstance(o, dict):
+                for v in o.values():
+                    _collect_str(v)
+            elif isinstance(o, list):
+                for v in o:
+                    _collect_str(v)
+
+        try:
+            _collect_str(json.loads(raw))
+        except Exception:
+            pass
+        strings_to_check.extend(re.findall(r'[A-Za-z]:[\\/][^\s"\'<>|，。；,]+', raw))
+        for s in strings_to_check:
+            s_clean = s.strip().rstrip(")\\]")
+            if not s_clean or len(s_clean) < 4:
+                continue
+            if re.match(r'^[A-Za-z]:[\\/]', s_clean) or s_clean.startswith("\\\\"):
+                try:
+                    np = os.path.normcase(os.path.abspath(s_clean)).replace("/", "\\")
+                    norm_paths.add(np)
+                    norm_paths.add(np.replace("\\", "/").lower())
+                except OSError:
+                    pass
     for t in (extra_references or []):
         if isinstance(t, str):
             texts.append(t)
+            norm_paths.add(t.replace("/", "\\").lower())
+            for m in re.findall(r'[A-Za-z]:[\\/][^\s"\'<>|，。；,]+', t):
+                try:
+                    np = os.path.normcase(os.path.abspath(m)).replace("/", "\\")
+                    norm_paths.add(np)
+                    norm_paths.add(np.replace("\\", "/").lower())
+                except OSError:
+                    pass
+    extra_sha = hashlib.sha256(json.dumps(extra_references or [], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    digest["__extra_sha__"] = extra_sha
+    digest["__norm_paths_sha__"] = hashlib.sha256("\n".join(sorted(norm_paths)).encode("utf-8")).hexdigest()
+    return texts, digest, sorted(norm_paths)
+
+
+def _collect_active_release_references(search_roots: list[Path], extra_references: list[str] | None = None) -> list[str]:
+    texts, _dg, _np = _collect_reference_payload(search_roots, extra_references)
     return texts
 
 
-def _is_release_referenced(p: Path, active_texts: list[str]) -> bool:
+def _collect_referenced_paths(search_roots: list[Path], extra_references: list[str] | None = None) -> list[str]:
+    _tx, _dg, np = _collect_reference_payload(search_roots, extra_references)
+    return np
+
+
+def _is_release_referenced(p: Path, active_texts: list[str], active_paths: list[str] | None = None) -> bool:
     name = p.name
     absp = os.path.normcase(os.path.abspath(str(p)))
     absfwd = absp.replace("\\", "/")
+    np_bslash = absp.replace("/", "\\")
+    np_fwd = absfwd.lower()
+    if active_paths:
+        for rp in active_paths:
+            rl = str(rp).lower().replace("/", "\\")
+            if rl == np_bslash.lower() or rl.startswith(np_bslash.lower() + "\\"):
+                return True
     for t in active_texts:
         tl_low = t.replace("\\", "/").lower()
-        if (name and (name in t or name.lower() in tl_low)) or (absp.lower() in tl_low) or (absfwd.lower() in tl_low):
+        if (name and (name.lower() in tl_low)) or (np_bslash.lower() in t.lower()) or (np_fwd in tl_low):
             return True
     return False
 
 
 def _reference_files_digest(search_roots: list[Path], extra_references: list[str] | None = None) -> dict:
-    """Hash every active-state reference file read by _collect_active_release_references to detect mid-commit edits."""
-    names = ("CURRENT.json", "QUALITY.json", "TASK_FLOW.json", "HANDOFF.md", "MANIFEST.json",
-             "PENDING.md", "REPAIR_CONTRACT.md", "delivery-brief.json")
-    digest = {}
-    seen = set()
-    for root in search_roots:
-        try:
-            r = Path(os.path.abspath(str(root)))
-            if not r.exists():
-                continue
-            candidates = []
-            if r.is_file():
-                candidates = [r]
-            else:
-                base_depth = len(r.parts)
-                for dirpath, dirnames, filenames in os.walk(native_path(r), followlinks=False):
-                    dp = Path(dirpath)
-                    if len(dp.parts) - base_depth >= 3:
-                        dirnames[:] = []
-                    dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".scratch", "snapshots", "files", "old-releases", "90_archive")]
-                    for fn in filenames:
-                        if fn in names or fn.endswith("-manifest.json"):
-                            candidates.append(dp / fn)
-            for fp in candidates:
-                key = os.path.normcase(os.path.abspath(str(fp)))
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    if fp.stat().st_size > 8 * 1024 * 1024:
-                        continue
-                    raw = fp.read_bytes()
-                    low = raw.decode("utf-8-sig", errors="replace").lower()
-                    has_active_state = any(f'"state": "{s}"' in low or f'"state":"{s}"' in low or s in low for s in ACTIVE_STATES)
-                    if fp.name in ("CURRENT.json", "TASK_FLOW.json", "PENDING.md", "HANDOFF.md", "MANIFEST.json", "REPAIR_CONTRACT.md") or has_active_state:
-                        digest[key] = hashlib.sha256(raw).hexdigest()
-                except OSError:
-                    digest[key] = "UNREADABLE"
-        except OSError:
-            continue
-    extra_sha = hashlib.sha256(json.dumps(extra_references or [], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    return {"files": digest, "extra_sha": extra_sha}
+    """Hash every active-state reference file plus resolved normalized path set to detect mid-commit edits."""
+    _texts, digest, _paths = _collect_reference_payload(search_roots, extra_references)
+    files = {k: v for k, v in digest.items() if not k.startswith("__")}
+    return {"files": files, "extra_sha": digest.get("__extra_sha__"), "paths_sha": digest.get("__norm_paths_sha__")}
 
 
 class _ArchiveRotationLock:
@@ -1704,13 +1810,8 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
     search_roots = [release_dir_abs.parent, release_dir_abs]
     if work is not None:
         search_roots.append(Path(work))
-        for rel_link in ("relay-outgoing.json", ".erp-handoffs/relay-outgoing.json"):
-            link = _read_json(Path(work) / rel_link)
-            if isinstance(link, dict):
-                for k in ("archive", "base"):
-                    if isinstance(link.get(k), str):
-                        search_roots.append(Path(link[k]))
-    active_texts = _collect_active_release_references(search_roots, active_references)
+    search_roots = _expand_outgoing_search_roots(work, search_roots)
+    active_texts, _init_dg, active_paths = _collect_reference_payload(search_roots, active_references)
 
     subs = []
     for p in release_dir_abs.iterdir():
@@ -1728,8 +1829,8 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
         reasons = []
         if not normal:
             reasons.append("reparse entry protected")
-        if _is_release_referenced(p, active_texts):
-            reasons.append("被活动状态/任务流/交接/清单文本引用")
+        if _is_release_referenced(p, active_texts, active_paths):
+            reasons.append("被活动状态/任务流/官方出站CURRENT指针/交接/清单文本引用")
         if reasons:
             protected_active.append(str(p))
             kept.append(str(p))
@@ -1766,13 +1867,14 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
                 dst_final, manifest = _safe_copy_tree_staging(p, dest_base, dst_name)
 
                 # CAS recheck 1: right after staging copy verification, BEFORE any source mutation
-                mid_texts = _collect_active_release_references(search_roots, active_references)
-                mid_digest = _reference_files_digest(search_roots, active_references)
-                if _is_release_referenced(p, mid_texts) or mid_digest != pre_digest:
+                search_roots_mid = _expand_outgoing_search_roots(work, search_roots)
+                mid_texts, mid_dg, mid_paths = _collect_reference_payload(search_roots_mid, active_references)
+                mid_digest = _reference_files_digest(search_roots_mid, active_references)
+                if _is_release_referenced(p, mid_texts, mid_paths) or mid_digest != pre_digest:
                     removed_ok, cerr = _remove_staged_copy(dst_final)
                     dst_final = None if removed_ok else dst_final
                     kept_set.add(str(p))
-                    if _is_release_referenced(p, mid_texts):
+                    if _is_release_referenced(p, mid_texts, mid_paths):
                         protected_set.add(str(p))
                     race_deferred.append({
                         "path": str(p), "stage": "post-staging-pre-source-cas",
@@ -1790,8 +1892,9 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
                     continue
 
                 # CAS recheck 2: immediately before native source removal
-                pre_rm_texts = _collect_active_release_references(search_roots, active_references)
-                if _is_release_referenced(p, pre_rm_texts):
+                search_roots_rm = _expand_outgoing_search_roots(work, search_roots)
+                pre_rm_texts, _rm_dg, pre_rm_paths = _collect_reference_payload(search_roots_rm, active_references)
+                if _is_release_referenced(p, pre_rm_texts, pre_rm_paths):
                     removed_ok, cerr = _remove_staged_copy(dst_final)
                     kept_set.add(str(p))
                     protected_set.add(str(p))
@@ -1805,8 +1908,9 @@ def archive_old_releases(release_dir: Path, archive_root: Path, keep: int = DEFA
                 rep = remove_tree_report(p)
 
                 # Post-remove CAS verification + compensation: if a reference appeared DURING removal, restore source from verified copy
-                post_texts = _collect_active_release_references(search_roots, active_references)
-                if _is_release_referenced(p, post_texts):
+                search_roots_post = _expand_outgoing_search_roots(work, search_roots)
+                post_texts, _po_dg, post_paths = _collect_reference_payload(search_roots_post, active_references)
+                if _is_release_referenced(p, post_texts, post_paths):
                     restored_ok = False
                     restore_err = None
                     try:
@@ -1935,46 +2039,74 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
     cfg = load_config() or {}
     sd = work_abs / ".protocol-state"
     sess_info = _read_json(sd / "hygiene-session.json") or {}
-    tsid = session_id or sess_info.get("session_id")
-    eff_task = task_id or sess_info.get("task_id")
+    raw_tsid = session_id or sess_info.get("session_id")
+    tsid = str(raw_tsid).strip() if raw_tsid is not None and str(raw_tsid).strip() else None
+    sess_task = sess_info.get("task_id") if isinstance(sess_info.get("task_id"), str) and sess_info.get("task_id").strip() else None
+    sess_task = str(sess_task).strip() if sess_task else None
+
+    owned_path = sd / "hygiene-owned.json"
+    owned_doc = _read_json(owned_path) or {"schema": 2, "items": {}}
+
+    # HYG-07: resolve a single, unambiguous effective task selection domain.
+    bind_errors: list[str] = []
+    explicit_task = str(task_id).strip() if task_id is not None and str(task_id).strip() else None
+    eff_task = None
+    if explicit_task and sess_task and explicit_task != sess_task:
+        bind_errors.append(f"显式 task_id={explicit_task} 与工作区绑定任务 {sess_task} 不一致，拒绝收尾")
+    if explicit_task:
+        eff_task = explicit_task
+    elif sess_task:
+        eff_task = sess_task
+    else:
+        # Pure disposable-only workspace without init_session binding: only infer a task when ALL
+        # disposable entries of THIS session belong to exactly ONE task; multi-task ambiguity is refused.
+        same_sess_tasks = {
+            str(m.get("task_id")) for _k, m in (owned_doc.get("items") or {}).items()
+            if isinstance(m, dict) and (tsid is None or m.get("session_id") == tsid) and m.get("task_id")
+        }
+        if tsid and len(same_sess_tasks) == 1:
+            eff_task = next(iter(same_sess_tasks))
+        else:
+            bind_errors.append("缺少唯一有效任务绑定（未传 task_id 且无单一任务的工作区/disposable 归属），拒绝收尾以防跨任务误删")
+
+    if not tsid:
+        bind_errors.append("缺少有效 session_id 绑定，拒绝收尾")
+    eff_task = str(eff_task) if eff_task else None
 
     temp_candidates: list[Path] = []
     seen_temp = set()
+    disp_candidates = []
     cand_dirs = []
-    if sess_info.get("temp_dir"):
+    if sess_info.get("temp_dir") and sess_task and sess_task == eff_task:
         cand_dirs.append(Path(sess_info["temp_dir"]))
     if eff_task and tsid:
         cand_dirs.append(session_dir_for(eff_task, tsid, cfg))
     troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
-    if tsid and troot.is_dir() and not _is_reparse(troot):
+    if tsid and eff_task and troot.is_dir() and not _is_reparse(troot):
         for ch in list(troot.iterdir()):
             if ch.is_dir() and not _is_reparse(ch):
                 cand_dirs.append(ch)
-    for d in cand_dirs:
-        try:
-            key = os.path.normcase(os.path.abspath(str(d)))
-            if key in seen_temp:
-                continue
-            owner = _valid_owner(d, tsid) if tsid else None
-            if owner and owner.get("kind") == "session-temp":
-                if task_id and owner.get("task_id") != task_id:
+    if tsid and eff_task and not bind_errors:
+        for d in cand_dirs:
+            try:
+                key = os.path.normcase(os.path.abspath(str(d)))
+                if key in seen_temp:
                     continue
-                assert_safe_target(d.parent, d)
-                seen_temp.add(key)
-                temp_candidates.append(d)
-        except (ValueError, OSError):
-            continue
+                owner = _valid_owner(d, tsid)
+                if owner and owner.get("kind") == "session-temp" and str(owner.get("task_id")) == str(eff_task):
+                    assert_safe_target(d.parent, d)
+                    seen_temp.add(key)
+                    temp_candidates.append(d)
+            except (ValueError, OSError):
+                continue
 
-    # Also recover half-deleted namespaces of THIS session from SQLite issuance ledger (owner marker last-delete retry),
-    # matched strictly by issuance-time volume/fileID so foreign/replaced dirs are never claimed.
-    if tsid:
+        # Recover half-deleted namespaces strictly matching BOTH session_id AND effective task_id.
         try:
             conn = _connect_db()
-            rows = conn.execute("SELECT * FROM namespaces WHERE session_id=? AND kind='session-temp'", (str(tsid),)).fetchall()
+            rows = conn.execute("SELECT * FROM namespaces WHERE session_id=? AND task_id=? AND kind='session-temp'",
+                                (str(tsid), str(eff_task))).fetchall()
             conn.close()
             for r in rows:
-                if task_id and str(r["task_id"]) != str(task_id):
-                    continue
                 cand_d = Path(r["norm_root"])
                 key = os.path.normcase(os.path.abspath(str(cand_d)))
                 if key in seen_temp or not os.path.lexists(native_path(cand_d)):
@@ -1991,19 +2123,16 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
         except sqlite3.Error:
             pass
 
-    owned_path = sd / "hygiene-owned.json"
-    owned_doc = _read_json(owned_path) or {"schema": 2, "items": {}}
-    disp_candidates = []
-    for rel, meta in sorted((owned_doc.get("items") or {}).items()):
-        if not isinstance(meta, dict):
-            continue
-        if session_id and meta.get("session_id") != session_id:
-            continue
-        try:
-            norm_rel = _normalize_scratch_rel(rel)
-        except ValueError:
-            continue
-        disp_candidates.append((norm_rel, meta))
+        for rel, meta in sorted((owned_doc.get("items") or {}).items()):
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("session_id") != tsid or str(meta.get("task_id") or "") != str(eff_task):
+                continue
+            try:
+                norm_rel = _normalize_scratch_rel(rel)
+            except ValueError:
+                continue
+            disp_candidates.append((norm_rel, meta))
 
     if archive_root:
         ar = Path(os.path.abspath(str(archive_root)))
@@ -2015,10 +2144,16 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
 
     plan = {
         "work": str(work_abs), "archive_root": str(ar), "apply": bool(apply),
+        "task_id": eff_task, "session_id": tsid, "selection_task_id": eff_task,
         "temp_dirs_to_delete": [str(p) for p in temp_candidates],
         "disposable_scratch_dirs_to_delete": [rel for rel, _ in disp_candidates],
         "kept_releases": max(1, int(cfg.get("keep_latest_releases") or DEFAULT_KEEP_RELEASES)),
     }
+    if bind_errors:
+        plan.update({"state": "FAILED", "exit_code": 1, "state_reason": "task-binding-refused",
+                     "errors": bind_errors, "removed_items": [], "removed_count": 0,
+                     "note": "任务/会话绑定缺失或不一致，已拒绝收尾且未删除任何目录"})
+        return plan
     if not apply:
         return plan
 
@@ -2060,16 +2195,36 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
     logical_before_total = 0
     shared_alloc_seen = set()  # receipt-level (volume, file_id) hardlink dedup set shared across ALL dirs
     hardlinks_deduped_total = 0
+    file_records: list = []
+
+    # Pre-measure ALL planned targets before any deletion so cross-directory hardlinks are counted on the same snapshot.
+    pre_space_by_key: dict[str, dict] = {}
+    for d in temp_candidates:
+        sb = measure_space(d, seen_ids=shared_alloc_seen, file_records=file_records)
+        pre_space_by_key[os.path.normcase(os.path.abspath(str(d)))] = sb
+        hardlinks_deduped_total += int(sb.get("hardlinks_deduped") or 0)
+        logical_before_total += sb["logical_bytes"]
+        if sb["allocated_status"] != "OK" or sb["allocated_bytes"] is None:
+            allocated_all_verified = False
+        else:
+            allocated_before_total += sb["allocated_bytes"]
+    disp_pre: list[tuple[str, dict, Path, dict, bool]] = []
+    for rel, meta in disp_candidates:
+        child = work_abs / ".scratch" / rel.split("/", 1)[1]
+        ok_ver, why_ver = _verify_disposable_entry(work_abs, rel, tsid, meta)
+        if not os.path.lexists(native_path(child)):
+            disp_pre.append((rel, meta, child, {}, ok_ver))
+            continue
+        if not ok_ver:
+            disp_pre.append((rel, meta, child, {}, False))
+            continue
+        sb = measure_space(child, seen_ids=shared_alloc_seen, file_records=file_records)
+        pre_space_by_key[os.path.normcase(os.path.abspath(str(child)))] = sb
+        disp_pre.append((rel, meta, child, sb, True))
 
     removed_norm_roots = []
     for d in temp_candidates:
-        space_before = measure_space(d, seen_ids=shared_alloc_seen)
-        hardlinks_deduped_total += int(space_before.get("hardlinks_deduped") or 0)
-        logical_before_total += space_before["logical_bytes"]
-        if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
-            allocated_all_verified = False
-        else:
-            allocated_before_total += space_before["allocated_bytes"]
+        space_before = pre_space_by_key.get(os.path.normcase(os.path.abspath(str(d)))) or measure_space(d)
         try:
             assert_safe_target(d.parent, d)
             rep = remove_tree_report(d)
@@ -2094,18 +2249,16 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
             pass
 
     pruned_keys = set()
-    for rel, meta in disp_candidates:
-        child = work_abs / ".scratch" / rel.split("/", 1)[1]
-        ok_ver, why_ver = _verify_disposable_entry(work_abs, rel, session_id, meta)
+    for rel, meta, child, space_before, ok_ver in disp_pre:
         if not os.path.lexists(native_path(child)):
             if ok_ver:
                 pruned_keys.add(rel)
             continue
-        if not ok_ver:
+        if not ok_ver or not space_before:
+            ok_v2, why_v2 = _verify_disposable_entry(work_abs, rel, tsid, meta)
             failed_items.append({"path": str(child), "kind": "scratch-disposable", "exists_after": True,
-                                 "errors": [{"path": str(child), "op": "identity-verify", "error": why_ver}]})
+                                 "errors": [{"path": str(child), "op": "identity-verify", "error": why_v2 if not ok_v2 else "pre-measure skipped"}]})
             continue
-        space_before = measure_space(child, seen_ids=shared_alloc_seen)
         hardlinks_deduped_total += int(space_before.get("hardlinks_deduped") or 0)
         logical_before_total += space_before["logical_bytes"]
         if space_before["allocated_status"] != "OK" or space_before["allocated_bytes"] is None:
@@ -2138,8 +2291,8 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
                     failed_items.append({"path": ip, "kind": "residual-audit", "exists_after": True,
                                          "errors": [{"path": ip, "op": "residual-audit", "error": "计划删除的目标目录在收尾后仍存在"}]})
             for rel, meta in disp_candidates:
-                if str(work_abs / ".scratch" / rel.split("/", 1)[1]) == ip and session_id in (None, meta.get("session_id")):
-                    ok_v, _w = _verify_disposable_entry(work_abs, rel, session_id, meta)
+                if str(work_abs / ".scratch" / rel.split("/", 1)[1]) == ip and tsid in (None, meta.get("session_id")):
+                    ok_v, _w = _verify_disposable_entry(work_abs, rel, tsid, meta)
                     if ok_v or str(work_abs / rel) == ip:
                         failed_items.append({"path": ip, "kind": "residual-audit", "exists_after": True,
                                              "errors": [{"path": ip, "op": "residual-audit", "error": "计划删除的已登记目标在收尾后仍存在"}]})
@@ -2168,18 +2321,50 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
         state_name = "DONE"
         exit_code = 0
 
+    # HYG-19 physical release verification: an inode's allocation is reclaimed ONLY when its link count drops to 0.
+    inode_groups: dict = {}
+    has_special_unverifiable = False
+    for rec in file_records:
+        if rec.get("special") or rec.get("key") is None or rec.get("ab") is None:
+            has_special_unverifiable = True
+            continue
+        k = tuple(rec["key"])
+        g = inode_groups.setdefault(k, {"ab": int(rec["ab"]), "links": int(rec.get("links") or 1), "paths": set()})
+        g["paths"].add(rec["path"])
+    released_alloc_verified = 0
+    retained_surviving_alloc = 0
+    surviving_hardlinks = []
+    for k, g in inode_groups.items():
+        deleted_paths = {p for p in g["paths"] if not os.path.lexists(native_path(p))}
+        deleted_cnt = len(deleted_paths)
+        if deleted_cnt <= 0:
+            continue
+        remaining_links = int(g["links"]) - deleted_cnt
+        if remaining_links <= 0:
+            released_alloc_verified += g["ab"]
+        else:
+            retained_surviving_alloc += g["ab"]
+            surviving_hardlinks.append({"volume": k[0], "file_id": k[1], "allocation_bytes_still_in_use": g["ab"],
+                                        "links_before": g["links"], "links_deleted_in_scope": deleted_cnt,
+                                        "remaining_links": remaining_links})
+
+    alloc_status_final = "OK" if (allocated_all_verified and not has_special_unverifiable) else "UNVERIFIABLE"
+    allocated_released_final = released_alloc_verified if alloc_status_final == "OK" else None
+
     receipt = {
         "state": state_name, "exit_code": exit_code, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "task_id": eff_task, "session_id": tsid,
+        "task_id": eff_task, "session_id": tsid, "selection_task_id": eff_task,
         "removed_items": removed, "removed_count": len(removed), "failed_items": failed_items,
         "errors": all_errors,
         "logical_bytes_before": logical_before_total,
         "released_logical_bytes": sum(int(r["logical_bytes"]) for r in removed),
         "space_accounting": {
-            "allocated_bytes_before": allocated_before_total if allocated_all_verified else None,
-            "allocated_bytes_status": "OK" if allocated_all_verified else "UNVERIFIABLE",
-            "allocated_bytes_released_for_removed": sum(int(r["allocated_bytes"]) for r in removed if r.get("allocated_bytes") is not None) if allocated_all_verified else None,
-            "hardlink_dedup_scope": "receipt-global (volume,file_id) across all measured namespaces/directories",
+            "allocated_bytes_before": allocated_before_total if alloc_status_final == "OK" else None,
+            "allocated_bytes_status": alloc_status_final,
+            "allocated_bytes_released_for_removed": allocated_released_final,
+            "unreleased_surviving_hardlink_alloc_bytes": retained_surviving_alloc if alloc_status_final == "OK" else None,
+            "surviving_hardlinks_outside_scope": surviving_hardlinks,
+            "hardlink_dedup_scope": "receipt-global (volume,file_id) across all measured namespaces/directories; release credited only when OS link count reaches zero",
             "hardlinks_deduped_across_dirs": hardlinks_deduped_total,
             "volume_free_before": tracked_volumes,
             "volume_free_after_pre_receipt": vol_free_after_pre_receipt,
@@ -2289,15 +2474,26 @@ def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_
                     failed_sweeps.append({"path": str(ch), "errors": rep["errors"]})
             else:
                 kept += 1
-                reason = ("session still active / lease valid" if row and row["state"] == "active" and now < float(row["lease_expires_at"])
-                          else "no trustworthy SessionEnd receipt (missing/expired-unobservable/session state conflict) -> retained")
-                kept_details.append({"path": str(ch), "session_id": sid, "task_id": tid, "reason": reason})
+                if row and row["state"] == "active" and now < float(row["lease_expires_at"]):
+                    reason = "session still active / lease valid"
+                    lease_status_tag = "active-lease"
+                elif row and row["state"] == "ended":
+                    reason = "session ended but grace period not yet elapsed -> retained"
+                    lease_status_tag = "ended-grace-pending"
+                elif row and row["state"] == "active":
+                    reason = "lease expired without trustworthy SessionEnd (lease-expired-unobservable) -> retained"
+                    lease_status_tag = "lease-expired-unobservable"
+                else:
+                    reason = "no trustworthy SessionEnd receipt or lease state unobservable -> retained"
+                    lease_status_tag = "no-trustworthy-ended"
+                kept_details.append({"path": str(ch), "session_id": sid, "task_id": tid, "reason": reason,
+                                     "lease_status_tag": lease_status_tag})
     out = {
         "state": "OK" if not failed_sweeps else "PARTIAL",
         "swept_count": len(swept), "swept": swept,
         "unowned_skipped": unowned_skipped, "kept_count": kept,
         "retained_details": kept_details, "retained_unobservable_count": sum(
-            1 for r in kept_details if "no trustworthy SessionEnd" in r["reason"]),
+            1 for r in kept_details if r.get("lease_status_tag") in ("lease-expired-unobservable", "no-trustworthy-ended")),
     }
     if failed_sweeps:
         out["failed"] = failed_sweeps
@@ -2417,21 +2613,266 @@ def build_host_response(host: str, event_name: str, action: str, message: str = 
     return 0, {"continue": True}, ""
 
 
+def _process_ancestor_chain(max_depth: int = 10) -> list[dict]:
+    """Walk Windows Toolhelp32 parent-PID chain from this process without external dependencies."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    invalid = wintypes.HANDLE(-1).value
+    if snap in (None, invalid):
+        return []
+    pmap = {}
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                pmap[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile))
+                pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+
+    def _image_path(pid: int) -> str:
+        try:
+            hp = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not hp:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                sz = wintypes.DWORD(1024)
+                if k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)):
+                    return buf.value
+            finally:
+                k32.CloseHandle(hp)
+        except Exception:
+            pass
+        return ""
+
+    chain = []
+    cur = os.getpid()
+    visited = set()
+    for _ in range(max_depth):
+        if cur in visited or cur not in pmap or cur <= 0:
+            break
+        visited.add(cur)
+        ppid, name = pmap[cur]
+        chain.append({"pid": cur, "ppid": ppid, "name": name, "exe": _image_path(cur)})
+        if ppid <= 0 or ppid == cur:
+            break
+        cur = ppid
+    return chain
+
+
+_HOST_EXE_EXACT = {
+    "codex": {"codex.exe"},
+    "workbuddy": {"workbuddy-app.exe", "workbuddy.exe"},
+    "codebuddy": {"codebuddy.exe"},
+    "kimi": {"kimi.exe", "kimi-cli.exe", "kimi-code.exe"},
+    "qwen": {"qwen.exe", "qwen-cli.exe"},
+}
+
+
+def _config_fingerprint_for_host(host: str, cfg_dir: Path | None = None) -> tuple[str | None, str | None]:
+    """Return (combined config sha256, primary config path) for a host's hook configuration sources."""
+    try:
+        paths = []
+        if cfg_dir is not None:
+            cdir = Path(cfg_dir)
+            if host == "codex":
+                paths = [cdir / "hooks.json", cdir / "config.toml"]
+            elif host == "kimi":
+                paths = [cdir / "config.toml"]
+            else:
+                paths = [cdir / "settings.json"]
+        elif host == "codex":
+            chome = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+            paths = [chome / "hooks.json", chome / "config.toml"]
+        elif host == "workbuddy":
+            paths = [Path.home() / ".workbuddy" / "settings.json"]
+        elif host == "codebuddy":
+            paths = [Path.home() / ".codebuddy" / "settings.json"]
+        elif host == "qwen":
+            qhome = Path(os.environ.get("QWEN_HOME") or (Path.home() / ".qwen"))
+            paths = [qhome / "settings.json"]
+        elif host == "kimi":
+            khome = Path(os.environ.get("KIMI_CODE_HOME") or (Path.home() / ".kimi-code"))
+            paths = [khome / "config.toml"]
+        buf = b""
+        primary = None
+        for p in paths:
+            if p.is_file() and not _is_reparse(p):
+                b = p.read_bytes()
+                if primary is None:
+                    primary = str(p)
+                buf += str(p.name).encode("utf-8") + b"\x00" + hashlib.sha256(b).digest() + b"\x00"
+        if not buf:
+            return None, None
+        return hashlib.sha256(buf).hexdigest(), primary
+    except OSError:
+        return None, None
+
+
+def _capture_invocation_provenance(host: str, event: dict) -> dict:
+    chain = _process_ancestor_chain()
+    expected_names = _HOST_EXE_EXACT.get(host, set())
+    matched = None
+    for entry in chain[1:]:  # skip self (python.exe); parent and ancestors
+        nm = str(entry.get("name") or "").lower()
+        if nm in expected_names:
+            matched = entry
+            break
+    cfg_sha, cfg_path = _config_fingerprint_for_host(host)
+    script_path = Path(os.path.abspath(str(Path(__file__).resolve())))
+    try:
+        script_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
+    except OSError:
+        script_sha = None
+    host_build = None
+    if matched and matched.get("exe"):
+        try:
+            st = os.stat(matched["exe"])
+            host_build = hashlib.sha256(f"{st.st_size}:{int(st.st_mtime)}:{matched['exe']}".encode("utf-8")).hexdigest()[:16]
+        except OSError:
+            host_build = None
+    trigger_class = "host_live" if (matched is not None and host in _HOST_EXE_EXACT) else "adapter_selftest"
+    return {
+        "trigger_class": trigger_class,
+        "host": host,
+        "host_pid": matched["pid"] if matched else None,
+        "host_exe": (matched.get("exe") or matched.get("name")) if matched else None,
+        "host_build": host_build,
+        "process_chain_names": [e["name"] for e in chain],
+        "script_path": str(script_path),
+        "script_sha256": script_sha,
+        "config_sha256": cfg_sha,
+        "config_path": cfg_path,
+    }
+
+
+import contextlib as _contextlib
+
+
+@_contextlib.contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout_s: float = 20.0):
+    """Cross-process advisory lock for read-modify-write ledgers (prevents concurrent lost-updates)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(str(lock_path), "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() < 1:
+                fh.write(b"0")
+                fh.flush()
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"获取互斥文件锁超时：{lock_path}")
+                    time.sleep(0.03)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield fh
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+
+
 def _journal_invocation(host: str, event: dict) -> None:
     try:
-        sdir = _state_dir()
-        inv_path = sdir / "hook-invocations.json"
-        doc = _read_json(inv_path) or {"hosts": {}}
-        h = doc.setdefault("hosts", {}).setdefault(host, {})
-        h["invoked_count"] = int(h.get("invoked_count") or 0) + 1
-        h["last_invoked_at"] = _now()
-        h["last_event"] = {
-            "hook_event_name": event.get("hook_event_name") or event.get("event") or "",
-            "session_id": str(event.get("session_id") or ""),
-            "cwd": str(event.get("cwd") or ""),
-            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        _atomic_json(inv_path, doc)
+        with _exclusive_file_lock(_state_dir() / "hook-invocations.lock", timeout_s=20.0):
+            sdir = _state_dir()
+            inv_path = sdir / "hook-invocations.json"
+            doc = _read_json(inv_path) or {"hosts": {}}
+            if not isinstance(doc.get("hosts"), dict):
+                doc["hosts"] = {}
+            h = doc.setdefault("hosts", {}).setdefault(host, {})
+            prov = _capture_invocation_provenance(host, event)
+            ev_name = str(event.get("hook_event_name") or event.get("event") or "")
+            now_ts = _now()
+            base_rec = {
+                **prov,
+                "event_name": ev_name,
+                "hook_event_name": ev_name,
+                "session_id": str(event.get("session_id") or ""),
+                "cwd": str(event.get("cwd") or ""),
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp": now_ts,
+            }
+            if isinstance(event.get("transcript_path"), str) and event.get("transcript_path").strip():
+                base_rec["transcript_path"] = event["transcript_path"]
+            if isinstance(event.get("model"), str) and event.get("model").strip():
+                base_rec["model"] = event["model"]
+            if isinstance(event.get("turn_id"), str) and event.get("turn_id").strip():
+                base_rec["turn_id"] = event["turn_id"]
+
+            h["invoked_count"] = int(h.get("invoked_count") or 0) + 1
+            h["last_invoked_at"] = now_ts
+            if prov["trigger_class"] == "host_live":
+                hl = h.setdefault("host_live", {"count": 0, "by_session": {}})
+                hl["count"] = int(hl.get("count") or 0) + 1
+                hl["last_event"] = base_rec
+                hl["last_invoked_at"] = now_ts
+                cfg_key = f"{base_rec.get('config_sha256')}:{base_rec.get('script_sha256')}"
+                bc = hl.setdefault("by_config", {}).setdefault(cfg_key, {"count": 0, "last_event": None, "session_ids": []})
+                bc["count"] = int(bc.get("count") or 0) + 1
+                bc["last_event"] = base_rec
+                if base_rec["session_id"] and base_rec["session_id"] not in bc["session_ids"]:
+                    bc["session_ids"] = (bc["session_ids"] + [base_rec["session_id"]])[-32:]
+                sid_key = base_rec["session_id"] or "_no_session"
+                bs = hl.setdefault("by_session", {}).setdefault(sid_key, {"events": []})
+                bs["session_id"] = base_rec["session_id"]
+                bs["first_event"] = bs.get("first_event") or base_rec
+                bs["last_event"] = base_rec
+                bs.setdefault("events", []).append({"event": ev_name, "at": now_ts, "timestamp": now_ts})
+                if len(bs["events"]) > 64:
+                    bs["events"] = bs["events"][-64:]
+                h["last_event"] = base_rec
+            else:
+                ad = h.setdefault("adapter_selftest", {"count": 0})
+                ad["count"] = int(ad.get("count") or 0) + 1
+                ad["last_event"] = base_rec
+                h["adapter_last_event"] = base_rec
+            _atomic_json(inv_path, doc)
     except Exception:
         pass
 
@@ -2548,21 +2989,52 @@ def evaluate_pretooluse_namespace(event: dict, cfg: dict, cwd: Path, sid: str) -
         return "block", f"受管临时命名空间凭证核验失败（拒绝未认证临时写入）：{type(exc).__name__}: {exc}"
 
     ns_norm = os.path.normcase(os.path.abspath(str(ns_abs)))
-    # Writes into temp_root must target THIS session's own bound namespace (or another namespace with valid HMAC owner for THIS sid).
+
+    # HYG-18: bind FOUR dimensions simultaneously — current authoritative task, session, workspace and lease.
+    bound_task = str(bind_info.get("task_id") or odoc.get("task_id") or "").strip()
+    odoc_task = str(odoc.get("task_id") or "").strip()
+    if not bound_task or bound_task != odoc_task:
+        return "block", f"绑定任务与 owner 凭证任务不一致（bound={bound_task}, owner={odoc_task}），须显式 init 重绑"
+
+    # Authoritative current task from TASK_FLOW.json (nearest enclosing task dir or cwd TASK_FLOW.json).
+    auth_task = None
+    flow_p = cwd / "TASK_FLOW.json"
+    if not flow_p.is_file():
+        pdir = _project_dir(cwd)
+        if pdir is not None:
+            flow_p = pdir / "TASK_FLOW.json"
+    if flow_p.is_file() and not _is_reparse(flow_p):
+        flow_doc = _read_json(flow_p)
+        if isinstance(flow_doc, dict) and isinstance(flow_doc.get("task_id"), str) and flow_doc["task_id"].strip():
+            auth_task = flow_doc["task_id"].strip()
+    if auth_task and auth_task != bound_task:
+        return "block", (f"当前正式任务已变更为 {auth_task}，而工作区绑定凭证属于旧任务 {bound_task}；"
+                         f"同会话不得沿用旧任务命名空间（HYG-18），请先显式执行 session_hygiene.py init --task {auth_task} 重绑")
+
+    # Workspace identity check: binding must belong to this workspace directory.
+    bind_root = str(bind_info.get("work_root") or "")
+    if bind_root:
+        cwd_norm = os.path.normcase(os.path.abspath(str(cwd)))
+        if os.path.normcase(bind_root) != cwd_norm:
+            return "block", f"绑定工作区 {bind_root} 与当前事件工作区 {cwd_norm} 不一致，请在工作区内显式重绑"
+
+    # Lease must be active (not ended) in SQLite session registry for (session_id, task_id).
+    try:
+        conn_l = _connect_db()
+        lrow = conn_l.execute("SELECT state, lease_expires_at FROM sessions WHERE session_id=? AND task_id=?",
+                              (str(sid), str(bound_task))).fetchone()
+        conn_l.close()
+        if lrow is None or lrow["state"] != "active":
+            return "block", f"当前 (session={sid}, task={bound_task}) 在 SQLite 租约表中不存在或非 active 状态，请显式 init 重绑"
+    except sqlite3.Error as exc:
+        return "block", f"无法核验 SQLite 租约状态（拒绝未确认写入）：{exc}"
+
+    # Writes into temp_root must target ONLY the currently bound namespace of THIS (task, session).
     for mt in managed_targets:
         if mt == troot_norm or mt.startswith(troot_norm + os.sep):
             if mt == ns_norm or mt.startswith(ns_norm + os.sep):
                 continue
-            own_ns_ok = False
-            rel_to_troot = mt[len(troot_norm):].lstrip(os.sep) if mt != troot_norm else ""
-            top_name = rel_to_troot.split(os.sep)[0] if rel_to_troot else ""
-            if top_name:
-                cand_top = Path(os.path.abspath(str(troot_abs))) / top_name
-                cand_owner = _valid_owner(cand_top, sid) if os.path.isdir(native_path(cand_top)) and not _is_reparse(cand_top) else None
-                if cand_owner and cand_owner.get("kind") == "session-temp":
-                    own_ns_ok = True
-            if not own_ns_ok:
-                return "block", f"拒绝写入非本 session 所有的受管临时目录（不在已绑定命名空间内）：{mt}"
+            return "block", f"拒绝写入不在当前绑定任务命名空间内的受管临时目录（拒绝沿用同 session 旧任务/其它 namespace）：{mt}"
 
     try:
         content = None
@@ -2606,7 +3078,35 @@ def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict,
 
     _journal_invocation(host, event)
 
+    if name == "SessionEnd":
+        # HYG-14 hard rule: SessionEnd is advisory OBSERVE-ONLY on BOTH local and remote.
+        # It records trustworthy ended lifecycle in SQLite lease registry only and NEVER deletes files.
+        # Physical cleanup happens exclusively via explicit authorized closeout or sweep_stale after grace expiry.
+        ended_info = {}
+        bind_info_se = _read_json(cwd_abs / ".protocol-state" / "hygiene-session.json")
+        se_task = None
+        if isinstance(bind_info_se, dict) and str(bind_info_se.get("session_id") or "") == sid:
+            se_task = str(bind_info_se.get("task_id") or "") or None
+        try:
+            ended_info = end_session(sid, se_task)
+        except sqlite3.Error as exc:
+            ended_info = {"error": f"{type(exc).__name__}: {exc}"}
+        _append_event(sdir, {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "SessionEnd", "host": host,
+            "session_id": sid, "task_id": se_task, "mode": "observe-only", "cleanup_performed": False,
+            "ended_recorded": bool(ended_info.get("ended_count") is not None),
+        })
+        rc, obj, err = build_host_response(host, name, "allow")
+        return rc, obj, err, "session-end-observe-only"
+
     if name in ("SessionStart", "UserPromptSubmit", "SessionHeartbeat"):
+        if name == "SessionStart" and cfg.get("temp_root"):
+            try:
+                # SessionStart registers lease AND creates the owned namespace for the host-supplied real session_id.
+                # Never touches UserPromptSubmit rebinding (task change still requires explicit rebind via HYG-18).
+                init_session(_task_id_for_work(cwd_abs), sid, work=cwd_abs, cfg=cfg, host=host)
+            except Exception:
+                pass
         try:
             heartbeat(sid, _task_id_for_work(_project_dir(cwd_abs)) if _project_dir(cwd_abs) else None,
                       host=host, workspace=cwd_abs)
@@ -2645,32 +3145,6 @@ def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict,
         rc, obj, err = build_host_response(host, name, "context" if ctx else "allow", context_msg=ctx)
         return rc, obj, err, "lifecycle-start"
 
-    if name == "SessionEnd":
-        end_session(sid)
-        removed_ok = True
-        removed_dirs = []
-        if cfg.get("temp_root"):
-            troot = Path(cfg["temp_root"])
-            if troot.is_dir() and not _is_reparse(troot):
-                for ch in list(troot.iterdir()):
-                    if ch.is_dir() and not _is_reparse(ch) and _valid_owner(ch, sid):
-                        rep = remove_tree_report(ch)
-                        if rep["ok"] and not rep["exists_after"]:
-                            removed_dirs.append(os.path.normcase(os.path.abspath(str(ch))))
-                        else:
-                            removed_ok = False
-        if removed_dirs:
-            try:
-                conn = _connect_db()
-                conn.executemany("DELETE FROM namespaces WHERE norm_root=?", [(r,) for r in removed_dirs])
-                conn.commit()
-                conn.close()
-            except sqlite3.Error:
-                pass
-        _append_event(sdir, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "event": "SessionEnd", "host": host, "session_id": sid, "clean_ok": removed_ok})
-        rc, obj, err = build_host_response(host, name, "allow")
-        return rc, obj, err, "session-end-recorded"
-
     if name == "PreToolUse":
         decision, reason = evaluate_pretooluse_namespace(event, cfg, cwd_abs, sid)
         try:
@@ -2685,17 +3159,27 @@ def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict,
 
     if name == "Stop":
         session_tmp = []
+        proj = _project_dir(cwd_abs)
+        bind_st = _read_json(cwd_abs / ".protocol-state" / "hygiene-session.json") or {}
+        stop_task = None
+        if isinstance(bind_st, dict) and str(bind_st.get("session_id") or "") == sid and bind_st.get("task_id"):
+            stop_task = str(bind_st["task_id"])
+        elif proj is not None:
+            tf_doc = _read_json(proj / "TASK_FLOW.json") or {}
+            if isinstance(tf_doc, dict) and tf_doc.get("task_id"):
+                stop_task = str(tf_doc["task_id"])
         troot = Path(cfg["temp_root"]) if cfg.get("temp_root") else (Path(tempfile.gettempdir()) / "erp-run")
         if troot.is_dir() and not _is_reparse(troot):
             for ch in list(troot.iterdir()):
-                if ch.is_dir() and not _is_reparse(ch) and _valid_owner(ch, sid):
-                    session_tmp.append(ch)
-        proj = _project_dir(cwd_abs)
+                if ch.is_dir() and not _is_reparse(ch):
+                    ow = _valid_owner(ch, sid)
+                    if ow and (stop_task is None or str(ow.get("task_id")) == str(stop_task)):
+                        session_tmp.append(ch)
         owned_pending = []
         if proj is not None:
             od = _read_json(proj / ".protocol-state" / "hygiene-owned.json") or {"items": {}}
             for rel, meta in (od.get("items") or {}).items():
-                if isinstance(meta, dict) and meta.get("session_id") == sid:
+                if isinstance(meta, dict) and meta.get("session_id") == sid and (stop_task is None or str(meta.get("task_id") or "") == str(stop_task)):
                     try:
                         norm_rel = _normalize_scratch_rel(rel)
                     except ValueError:
@@ -2722,7 +3206,7 @@ def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict,
         active_reentry = bool(event.get("stop_hook_active"))
         rem_marker = sdir / f"stop-reminded-{_sha8(sid)}.json"
         if active_reentry or rem_marker.is_file():
-            res = closeout(proj, session_id=sid, apply=True)
+            res = closeout(proj, task_id=stop_task, session_id=sid, apply=True)
             try:
                 if rem_marker.is_file():
                     rem_marker.unlink()

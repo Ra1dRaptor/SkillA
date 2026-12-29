@@ -248,7 +248,10 @@ def main_suite() -> int:
                 ea = Path(sh.init_session("ea", "s-ea")["temp_dir"])
                 eb = Path(sh.init_session("eb", "s-eb")["temp_dir"])
                 rc_e, _, _ = run_hook({"hook_event_name": "SessionEnd", "session_id": "s-ea", "cwd": str(b2)})
-                check("tsh-27-sessionend-cleans-only-own", rc_e == 0 and not ea.exists() and eb.exists())
+                alive_after_end = ea.is_dir() and eb.is_dir()
+                sw_after_end = sh.sweep_stale(now=time.time() + 49 * 3600)
+                check("tsh-27-sessionend-observe-only-then-sweep-cleans-only-ended",
+                      rc_e == 0 and alive_after_end and not ea.exists() and eb.exists(), sw_after_end)
 
                 proj = b2 / "proj-stop"
                 proj.mkdir()
