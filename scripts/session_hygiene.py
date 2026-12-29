@@ -2737,15 +2737,33 @@ def _config_fingerprint_for_host(host: str, cfg_dir: Path | None = None) -> tupl
         return None, None
 
 
+_NATIVE_HOOK_SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
+
+
+def _classify_trigger_from_chain(chain: list, host: str) -> tuple[str, dict | None, int | None]:
+    """Strictly classify host_live ONLY when the host binary spawned this hook directly (0 hops) or via ONE native shell (1 hop).
+
+    This prevents test runners (python.exe/bash.exe scripts running inside a WorkBuddy or Codex desktop session) from
+    being misclassified as host_live merely because the host application sits several layers above the test runner.
+    """
+    expected_names = _HOST_EXE_EXACT.get(host, set())
+    if not expected_names or not isinstance(chain, list) or len(chain) < 2:
+        return "adapter_selftest", None, None
+    nm1 = str(chain[1].get("name") or "").lower()
+    # 0 hops: parent process IS the host executable itself
+    if nm1 in expected_names:
+        return "host_live", chain[1], 0
+    # 1 hop: parent is a native command shell spawned directly by the host executable
+    if nm1 in _NATIVE_HOOK_SHELLS and len(chain) >= 3:
+        nm2 = str(chain[2].get("name") or "").lower()
+        if nm2 in expected_names:
+            return "host_live", chain[2], 1
+    return "adapter_selftest", None, None
+
+
 def _capture_invocation_provenance(host: str, event: dict) -> dict:
     chain = _process_ancestor_chain()
-    expected_names = _HOST_EXE_EXACT.get(host, set())
-    matched = None
-    for entry in chain[1:]:  # skip self (python.exe); parent and ancestors
-        nm = str(entry.get("name") or "").lower()
-        if nm in expected_names:
-            matched = entry
-            break
+    trigger_class, matched, hops = _classify_trigger_from_chain(chain, host)
     cfg_sha, cfg_path = _config_fingerprint_for_host(host)
     script_path = Path(os.path.abspath(str(Path(__file__).resolve())))
     try:
@@ -2759,9 +2777,9 @@ def _capture_invocation_provenance(host: str, event: dict) -> dict:
             host_build = hashlib.sha256(f"{st.st_size}:{int(st.st_mtime)}:{matched['exe']}".encode("utf-8")).hexdigest()[:16]
         except OSError:
             host_build = None
-    trigger_class = "host_live" if (matched is not None and host in _HOST_EXE_EXACT) else "adapter_selftest"
     return {
         "trigger_class": trigger_class,
+        "host_spawn_hop": hops,
         "host": host,
         "host_pid": matched["pid"] if matched else None,
         "host_exe": (matched.get("exe") or matched.get("name")) if matched else None,

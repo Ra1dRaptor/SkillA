@@ -1163,6 +1163,14 @@ def hyg13_pos():
                 and row_ad["verified"] is False and row_ad["overall"] != "PASS" and row_ad["loaded"] == "UNKNOWN"), row_ad
         assert row_ad.get("adapter_selftest", {}).get("observed") is True and row_ad.get("adapter_selftest", {}).get("count", 0) >= 1, row_ad
 
+        # Chain-hop classification negatives: host binary several layers above via bash/python test runners is NOT host_live
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "bash.exe"}, {"name": "python.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "adapter_selftest"
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "python.exe"}, {"name": "codex.exe"}], "codex")[0] == "adapter_selftest"
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "powershell.exe"}, {"name": "bash.exe"}, {"name": "codex.exe"}], "codex")[0] == "adapter_selftest"
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "cmd.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "host_live"
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "powershell.exe"}, {"name": "codex.exe"}], "codex")[0] == "host_live"
+        assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "host_live"
+
         # Persist a verified-class host_live record matching CURRENT config_sha256 & script_sha256 (journal contract fixture),
         # proving status_report promotes ONLY matching host_live provenance and drops it on config change.
         cur_cfg_sha, _ = sh._config_fingerprint_for_host("codex", cfg_dir=cx_path.parent)
