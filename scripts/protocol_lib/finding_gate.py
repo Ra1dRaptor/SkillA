@@ -628,7 +628,192 @@ def _validate_trusted_live_event(last_event, host_name: str, h: dict, rep: dict,
         raise ValueError(f"GATE-03 host {host_name} last_event.script_sha256 与当前脚本定义不符")
 
 
-def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) -> dict | None:
+def _fs_read_bytes(p: Path) -> bytes:
+    """Read file bytes using Windows extended-length path when needed."""
+    s = str(p)
+    if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\?\\"):
+        s = "\\\\?\\" + os.path.abspath(s)
+    return Path(s).read_bytes() if not s.startswith("\\\\?\\") else open(s, "rb").read()
+
+
+def _resolve_evidence_fs_path(work: Path, raw_path, field_name: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"GATE-03 evidence_source 缺少有效路径字段 {field_name}")
+    rp = Path(raw_path.strip())
+    fp = rp if rp.is_absolute() else (Path(work) / rp)
+    try:
+        _fs_read_bytes(fp)  # existence + readability probe via native/long path
+    except OSError as exc:
+        raise ValueError(f"GATE-03 evidence_source.{field_name} 磁盘原文件不存在或不可读（{fp}）：{exc}") from exc
+    return fp
+
+
+def _load_scripts_sibling_module(mod_name: str):
+    """Load a sibling top-level script (session_hygiene / hygiene_hooks) from this package's scripts dir."""
+    import importlib.util
+    key = f"_erp_gate_{mod_name}_{id(_fs_read_bytes)}"
+    sp = Path(__file__).resolve().parents[1] / f"{mod_name}.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(sp))
+    mod = importlib.util.module_from_spec(spec)
+    # Ensure dataclass/module globals work and internal imports of session_hygiene resolve to the same module
+    import sys as _sys
+    if mod_name == "hygiene_hooks" and "session_hygiene" not in _sys.modules:
+        _load_scripts_sibling_module("session_hygiene")
+    _sys.modules.setdefault(mod_name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _verify_host_evidence_sources(work: Path, host_name: str, h: dict, artifact_shas: set | None) -> dict:
+    """Independently re-read ORIGINAL on-disk sources for a verified=True host row (GATE-03).
+
+    Never trusts self-reported booleans in the report alone:
+      1. journal_path: exact last_event must exist as a host_live record in the original journal on disk;
+      2. script_path: executed script file SHA-256 == last_event.script_sha256 AND equals the byte content
+         of scripts/session_hygiene.py inside candidate_zip_path;
+      3. candidate_zip_path: SHA-256 == evidence_source.candidate_sha256 AND (when artifact_shas given)
+         belongs to the CURRENT self-check/publish candidate artifact digests;
+      4. rollout_transcript_path (Codex): host-written rollout file on disk contains this exact session_id;
+         immutable rollout_copy_path (if given) SHA-256 matches recorded rollout_transcript_sha256;
+      5. Codex native trust: live config.toml [hooks.state] + official hooks/list RPC must still verify
+         trustStatus=trusted and current config_sha256 must equal last_event.config_sha256 (no stale config).
+    """
+    le = h.get("last_event") or {}
+    es = h.get("evidence_source")
+    if not isinstance(es, dict):
+        raise ValueError(f"GATE-03 host {host_name} verified=True 但缺少 evidence_source 原始来源路径对象（禁止仅凭报告自报通过）")
+
+    j_path = _resolve_evidence_fs_path(work, es.get("journal_path"), "journal_path")
+    try:
+        jdoc = json.loads(_fs_read_bytes(j_path).decode("utf-8-sig"))
+    except Exception as exc:
+        raise ValueError(f"GATE-03 host {host_name} 原始调用日志 JSON 解析失败：{exc}") from exc
+    jhl = (((jdoc.get("hosts") or {}).get(host_name) or {}).get("host_live") or {})
+    pool = []
+    if isinstance(jhl.get("recent_events"), list):
+        pool.extend(r for r in jhl["recent_events"] if isinstance(r, dict))
+    if isinstance(jhl.get("last_event"), dict):
+        pool.append(jhl["last_event"])
+    by_cfg = jhl.get("by_config") or {}
+    cfg_k = f"{le.get('config_sha256')}:{le.get('script_sha256')}"
+    if isinstance(by_cfg.get(cfg_k), dict) and isinstance(by_cfg[cfg_k].get("last_event"), dict):
+        pool.append(by_cfg[cfg_k]["last_event"])
+
+    def _same_record(rec: dict) -> bool:
+        if rec.get("trigger_class") != "host_live":
+            return False
+        if str(rec.get("session_id")) != str(le.get("session_id")):
+            return False
+        ev_a = rec.get("hook_event_name") or rec.get("event_name")
+        ev_b = le.get("hook_event_name") or le.get("event_name")
+        if str(ev_a) != str(ev_b):
+            return False
+        if rec.get("script_sha256") != le.get("script_sha256") or rec.get("config_sha256") != le.get("config_sha256"):
+            return False
+        try:
+            return abs(float(rec.get("timestamp")) - float(le.get("timestamp"))) < 1e-3
+        except (TypeError, ValueError):
+            return False
+
+    if not any(_same_record(r) for r in pool):
+        raise ValueError(
+            f"GATE-03 host {host_name} 报告的 last_event（session={str(le.get('session_id'))[:12]}…）在原始磁盘日志 "
+            f"{j_path} 的 host_live 台账中找不到逐字段对应记录（拒绝自报 JSON 冒充原始回执）"
+        )
+
+    script_path = _resolve_evidence_fs_path(work, es.get("script_path"), "script_path")
+    script_disk_sha = hashlib.sha256(_fs_read_bytes(script_path)).hexdigest()
+    if script_disk_sha != le.get("script_sha256"):
+        raise ValueError(f"GATE-03 host {host_name} 当前脚本文件 SHA({script_disk_sha[:16]}…) 与触发时 script_sha256({str(le.get('script_sha256'))[:16]}…) 不一致")
+
+    cz_path = _resolve_evidence_fs_path(work, es.get("candidate_zip_path"), "candidate_zip_path")
+    import zipfile
+    cz_bytes = _fs_read_bytes(cz_path)
+    cand_zip_sha = hashlib.sha256(cz_bytes).hexdigest()
+    if es.get("candidate_sha256") and str(es.get("candidate_sha256")) != cand_zip_sha:
+        raise ValueError(f"GATE-03 host {host_name} evidence_source.candidate_sha256 与候选 ZIP 文件实际 SHA 不符")
+    if artifact_shas and cand_zip_sha not in artifact_shas:
+        raise ValueError(f"GATE-03 host {host_name} 绑定候选 ZIP SHA({cand_zip_sha[:16]}…) 不属于当前自检/发布候选成品（旧候选触发不可计入本次通过）")
+    try:
+        with zipfile.ZipFile(str(cz_path)) as zf:
+            names = [n for n in zf.namelist() if n.replace("\\", "/").endswith("scripts/session_hygiene.py")]
+            if not names:
+                raise ValueError("候选 ZIP 内未找到 scripts/session_hygiene.py")
+            zip_script_sha = hashlib.sha256(zf.read(names[0])).hexdigest()
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"GATE-03 candidate_zip_path 不是有效 ZIP：{cz_path}") from exc
+    if zip_script_sha != script_disk_sha or zip_script_sha != le.get("script_sha256"):
+        raise ValueError(
+            f"GATE-03 host {host_name} 触发执行的脚本与当前候选 ZIP 内脚本字节不一致"
+            f"（zip内={zip_script_sha[:12]}… disk={script_disk_sha[:12]}… event={str(le.get('script_sha256'))[:12]}…）"
+        )
+
+    rollout_sha_recorded = None
+    rollout_t_path = es.get("rollout_transcript_path")
+    if host_name == "codex" and (not isinstance(rollout_t_path, str) or not rollout_t_path.strip()):
+        raise ValueError("GATE-03 host codex verified=True 必须提供 rollout_transcript_path 宿主原生会话原件路径供回读")
+    if isinstance(rollout_t_path, str) and rollout_t_path.strip():
+        rt_path = _resolve_evidence_fs_path(work, rollout_t_path, "rollout_transcript_path")
+        rt_bytes = _fs_read_bytes(rt_path)
+        if str(le.get("session_id")).encode("utf-8") not in rt_bytes:
+            raise ValueError(f"GATE-03 host {host_name} rollout 原文件中未检索到 session_id（非本会话宿主原始记录）：{rt_path}")
+        if es.get("rollout_copy_path"):
+            rc_path = _resolve_evidence_fs_path(work, es.get("rollout_copy_path"), "rollout_copy_path")
+            rc_bytes = _fs_read_bytes(rc_path)
+            rollout_sha_recorded = hashlib.sha256(rc_bytes).hexdigest()
+            if es.get("rollout_transcript_sha256") and es["rollout_transcript_sha256"] != rollout_sha_recorded:
+                raise ValueError(f"GATE-03 host {host_name} rollout_copy_path 摘要与采集时记录的宿主原件 SHA 不符")
+        else:
+            rollout_sha_recorded = hashlib.sha256(rt_bytes).hexdigest()
+
+    config_toml_path = es.get("config_toml_path") or es.get("config_file_path")
+    if config_toml_path:
+        _resolve_evidence_fs_path(work, config_toml_path, "config_toml_path")
+
+    if host_name == "codex":
+        hooks_json_path = es.get("hooks_json_path")
+        if not isinstance(hooks_json_path, str) or not hooks_json_path.strip():
+            raise ValueError("GATE-03 host codex verified=True 缺少 hooks_json_path 以核验原生信任与配置摘要")
+        hj_path = _resolve_evidence_fs_path(work, hooks_json_path, "hooks_json_path")
+        cfg_dir = hj_path.parent
+        _resolve_evidence_fs_path(work, str(cfg_dir / "config.toml"), "config.toml(native trust source)")
+
+        sh_mod = _load_scripts_sibling_module("session_hygiene")
+        hh_mod = _load_scripts_sibling_module("hygiene_hooks")
+        cur_cfg_sha, _ = sh_mod._config_fingerprint_for_host("codex", cfg_dir=cfg_dir)
+        if cur_cfg_sha != le.get("config_sha256"):
+            raise ValueError(
+                f"GATE-03 host codex 当前配置联合摘要({str(cur_cfg_sha)[:12]}…)与触发时 config_sha256"
+                f"({str(le.get('config_sha256'))[:12]}…)不一致——旧配置/已改配置触发不得计入通过统计"
+            )
+        try:
+            hdata = json.loads(_fs_read_bytes(hj_path).decode("utf-8-sig"))
+        except Exception as exc:
+            raise ValueError(f"GATE-03 host codex hooks.json 解析失败：{exc}") from exc
+        native_status, native_note, native_details = hh_mod.verify_codex_native_trust(
+            {"path": str(hj_path), "host": "codex"}, hdata, run_rpc=True
+        )
+        if native_status is not True:
+            raise ValueError(f"GATE-03 host codex 原生信任实时回读未通过（native={native_status!r}）：{native_note}")
+
+    norm_es = {
+        "journal_path": str(es["journal_path"]),
+        "script_path": str(es["script_path"]),
+        "candidate_zip_path": str(es["candidate_zip_path"]),
+        "candidate_sha256": cand_zip_sha,
+        "config_toml_path": config_toml_path if isinstance(config_toml_path, str) else None,
+    }
+    if isinstance(es.get("hooks_json_path"), str):
+        norm_es["hooks_json_path"] = es["hooks_json_path"]
+    if isinstance(rollout_t_path, str) and rollout_t_path.strip():
+        norm_es["rollout_transcript_path"] = rollout_t_path
+        norm_es["rollout_transcript_sha256"] = rollout_sha_recorded
+    if isinstance(es.get("rollout_copy_path"), str):
+        norm_es["rollout_copy_path"] = es["rollout_copy_path"]
+    return norm_es
+
+
+def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict, artifact_shas: set | None = None) -> dict | None:
     strict = bool(plan.get("strict_gates"))
     need = strict or "GATE-03" in (plan.get("items") or {}) or "host_gate_report" in request_or_proof or "host_gate" in request_or_proof
     if not need:
@@ -642,6 +827,7 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) ->
     hosts = rep.get("hosts") or rep.get("targets")
     if not isinstance(hosts, list) or not hosts:
         raise ValueError("GATE-03 host_gate_report.hosts/targets 必须为非空数组")
+    eff_artifact_shas = artifact_shas if artifact_shas else None
 
     summary = {"pass": 0, "fail": 0, "unverifiable": 0, "not_configured": 0}
     norm_hosts = []
@@ -664,14 +850,18 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict) ->
             if ov != "PASS":
                 raise ValueError(f"GATE-03 host {h['host']} verified=True 但 overall={ov!r} 非 'PASS'，状态自相矛盾拒绝")
             _validate_trusted_live_event(h.get("last_event"), h["host"], h, rep, request_or_proof)
+            es_norm = _verify_host_evidence_sources(work, h["host"], h, eff_artifact_shas)
         else:
             if ov == "PASS":
                 raise ValueError(f"GATE-03 host {h['host']} overall=PASS 但 verified=False")
             if ov is not None and ov not in ("UNVERIFIABLE", "FAIL", "NOT_CONFIGURED"):
                 raise ValueError(f"GATE-03 host {h['host']} verified=False 但 overall={ov!r} 非法")
+            raw_es = h.get("evidence_source")
+            es_norm = json.loads(json.dumps(raw_es, ensure_ascii=False, sort_keys=True)) if isinstance(raw_es, dict) else None
         if ov is not None and str(ov).lower() in summary:
             summary[str(ov).lower()] += 1
         row_norm = {k: h.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event", "overall")}
+        row_norm["evidence_source"] = es_norm
         norm_hosts.append(row_norm)
 
     return {"hosts": norm_hosts, "summary": summary, "all_pass": summary["pass"] == len(norm_hosts) and len(norm_hosts) > 0}
@@ -1043,7 +1233,9 @@ def verify_publish_preflight(base: Path, work: Path, data: dict, assurance: dict
         hg = assurance.get('host_gate') or sc.get('host_gate')
         if not hg:
             raise ValueError('GATE-03 发布前硬门：缺少 host_gate 状态报告')
-        hg_val = validate_host_gate_report(work, plan, {'host_gate_report': hg})
+        hg_val = validate_host_gate_report(work, plan, {'host_gate_report': hg}, artifact_shas=art_shas)
+        if hg_val != hg:
+            raise ValueError('GATE-03 发布前硬门：host_gate 来源复核重算结果与自检记录不一致（自检后来源/配置/信任已变化）')
         if hg_val.get('summary', {}).get('pass', 0) < 0:
             raise ValueError('GATE-03 host_gate 汇总异常')
     # Reviewer -> owner final publish: extra check that review has zero blockers and zero non-pass checks

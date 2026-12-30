@@ -96,7 +96,7 @@ def augment_self_check(req: dict, work=None, plan_text: str = '', deliverable: s
                 'hypothesis': f'若 {c} 条件触发，当前交付可能出现与目标不符的异常（批次 {token}）',
                 'method': f'按 {c} 构造非 happy-path 输入并从真实入口核对结果（{token}）',
                 'evidence': rel,
-                'observed': f'{c} 核查日志已生成且结果符合预期，未见未处理异常（{token}）',
+                'observed': f'{c} 实测探针命令退出码为 0，非法/边界输入按断言拒绝且未产生意外文件，日志 {rel} 含 result expected（样本 {token}）',
                 'outcome': 'clean',
             })
         obj1_ev, obj2_ev = ev_list[0], ev_list[1]

@@ -643,14 +643,68 @@ def test_host_gate_fake100_crash_and_tamper():
         "overall_not_pass": (dict(base_live_row, overall="UNVERIFIABLE"), {}),
     }
     sc_results = {k: _refuses(v[0], v[1]) for k, v in scenarios_g3.items()}
-    ok_live, live_res = None, None
+
+    # Real on-disk evidence bundle for a verified host row: journal + executed script + candidate ZIP containing identical script.
+    # Non-codex host 'workbuddy' used here for fast deterministic unit matrix (Codex native RPC trust covered in redteam & live probes).
+    scripts_d = w_tmp / "pkg" / "scripts"
+    scripts_d.mkdir(parents=True)
+    s_src = Path(__file__).resolve().parent / "session_hygiene.py"
+    s_dst = scripts_d / "session_hygiene.py"
+    s_dst.write_bytes(s_src.read_bytes())
+    import zipfile as _zf
+    zip_p = w_tmp / "candidate.zip"
+    with _zf.ZipFile(str(zip_p), "w") as zf:
+        zf.write(str(s_dst), "engineering-research-protocol/scripts/session_hygiene.py")
+    zip_sha = hashlib.sha256(zip_p.read_bytes()).hexdigest()
+    le_wb = {
+        "trigger_class": "host_live", "host": "workbuddy", "hook_event_name": "Stop", "event_name": "Stop",
+        "session_id": "sess-wb-real-bundle-1", "at": "2026-12-30 19:00:00", "timestamp": 1798600000.5,
+        "config_sha256": "a" * 64, "script_sha256": hashlib.sha256(s_dst.read_bytes()).hexdigest(), "host_pid": 4242,
+    }
+    j_p = w_tmp / "journal.json"
+    j_p.write_text(json.dumps({"hosts": {"workbuddy": {"host_live": {"count": 1, "last_event": le_wb, "recent_events": [le_wb]}}}}), encoding="utf-8")
+    cfg_file = w_tmp / "settings.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    es_real = {"journal_path": str(j_p), "script_path": str(s_dst), "candidate_zip_path": str(zip_p),
+               "candidate_sha256": zip_sha, "config_toml_path": str(cfg_file)}
+    row_real = {"host": "workbuddy", "configured": True, "enabled": True, "approved_or_trusted": True,
+                "loaded": True, "invoked": True, "verified": True, "last_event": le_wb, "overall": "PASS",
+                "evidence_source": es_real}
+    plan_g3 = {"strict_gates": True, "items": {"GATE-03": "x"}}
+    ok_live, live_res = False, None
+    roundtrip_ok = False
     try:
-        live_res = finding_gate.validate_host_gate_report(w_tmp, {"strict_gates": True, "items": {"GATE-03": "x"}}, {"host_gate_report": {"hosts": [base_live_row]}})
+        live_res = finding_gate.validate_host_gate_report(w_tmp, plan_g3, {"host_gate_report": {"hosts": [row_real]}}, artifact_shas={zip_sha})
+        rt_res = finding_gate.validate_host_gate_report(w_tmp, plan_g3, {"host_gate_report": live_res}, artifact_shas={zip_sha})
         ok_live = live_res["all_pass"] is True and live_res["summary"]["pass"] == 1
+        roundtrip_ok = (rt_res == live_res)
     except ValueError:
         ok_live = False
+
+    # New independent-source negative matrix (all must be rejected by real file/journal/ZIP re-verification)
+    es_neg_checks = {}
+    for label, mod_fn in [
+        ("missing_evidence_source", lambda: {k: v for k, v in row_real.items() if k != "evidence_source"}),
+        ("session_not_in_journal", lambda: dict(row_real, last_event=dict(le_wb, session_id="sess-NOT-IN-JOURNAL"))),
+        ("wrong_script_sha_in_event", lambda: dict(row_real, last_event=dict(le_wb, script_sha256="c" * 64))),
+        ("sidecar_only_no_journal_match", lambda: dict(row_real, evidence_source=dict(es_real, journal_path=str(cfg_file)))),
+    ]:
+        es_neg_checks[label] = _refuses(mod_fn())[0]
+    # Old candidate binding: pass artifact_shas not containing this candidate ZIP
+    try:
+        finding_gate.validate_host_gate_report(w_tmp, plan_g3, {"host_gate_report": {"hosts": [row_real]}}, artifact_shas={"0" * 64})
+        es_neg_checks["old_candidate_binding"] = False
+    except ValueError:
+        es_neg_checks["old_candidate_binding"] = True
+    # Journal on disk modified AFTER report -> event removed -> re-validation must reject
+    j_orig = j_p.read_bytes()
+    j_p.write_text(json.dumps({"hosts": {"workbuddy": {"host_live": {"count": 0, "last_event": None, "recent_events": []}}}}), encoding="utf-8")
+    es_neg_checks["journal_tampered_after_report"] = _refuses(row_real)[0]
+    j_p.write_bytes(j_orig)
+
     check("gate03-minimal-delta-and-fake-last-event-rejected-live-accepted",
-          all(v[0] for v in sc_results.values()) and ok_live, sc_results)
+          all(v[0] for v in sc_results.values()) and ok_live and roundtrip_ok and all(es_neg_checks.values()),
+          {"schema_neg": sc_results, "live_ok": ok_live, "roundtrip_ok": roundtrip_ok, "source_neg": es_neg_checks})
     shutil.rmtree(w_tmp, ignore_errors=True)
 
     # 2) Fake 100% + open finding ledger across quality.view, progress_view, task_guard.decision

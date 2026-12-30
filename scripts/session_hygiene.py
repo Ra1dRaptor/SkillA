@@ -2876,6 +2876,10 @@ def _journal_invocation(host: str, event: dict) -> None:
                 bc["last_event"] = base_rec
                 if base_rec["session_id"] and base_rec["session_id"] not in bc["session_ids"]:
                     bc["session_ids"] = (bc["session_ids"] + [base_rec["session_id"]])[-32:]
+                re_list = hl.setdefault("recent_events", [])
+                re_list.append(base_rec)
+                if len(re_list) > 128:
+                    hl["recent_events"] = re_list[-128:]
                 sid_key = base_rec["session_id"] or "_no_session"
                 bs = hl.setdefault("by_session", {}).setdefault(sid_key, {"events": []})
                 bs["session_id"] = base_rec["session_id"]
@@ -3036,7 +3040,8 @@ def evaluate_pretooluse_namespace(event: dict, cfg: dict, cwd: Path, sid: str) -
         if os.path.normcase(bind_root) != cwd_norm:
             return "block", f"绑定工作区 {bind_root} 与当前事件工作区 {cwd_norm} 不一致，请在工作区内显式重绑"
 
-    # Lease must be active (not ended) in SQLite session registry for (session_id, task_id).
+    # Lease must be active (not ended) AND not expired in SQLite session registry for (session_id, task_id).
+    # Exact-expiry boundary: now >= lease_expires_at is EXPIRED (expiry-1s allows, exact-expiry and expiry+1s block).
     try:
         conn_l = _connect_db()
         lrow = conn_l.execute("SELECT state, lease_expires_at FROM sessions WHERE session_id=? AND task_id=?",
@@ -3044,6 +3049,14 @@ def evaluate_pretooluse_namespace(event: dict, cfg: dict, cwd: Path, sid: str) -
         conn_l.close()
         if lrow is None or lrow["state"] != "active":
             return "block", f"当前 (session={sid}, task={bound_task}) 在 SQLite 租约表中不存在或非 active 状态，请显式 init 重绑"
+        try:
+            exp_l = float(lrow["lease_expires_at"])
+        except (TypeError, ValueError):
+            return "block", f"租约 lease_expires_at 缺失或不可解析（租约有效性无法确认，拒绝受管写入）：{lrow['lease_expires_at']!r}"
+        now_l = _now()
+        if now_l >= exp_l:
+            return "block", (f"命名空间租约已到期（当前时钟 {now_l:.3f} >= lease_expires_at {exp_l:.3f}）："
+                             f"PreToolUse 写前租约核验未通过，请先通过真实 SessionStart/UserPromptSubmit 事件续租或显式执行 session_hygiene.py init 续期")
     except sqlite3.Error as exc:
         return "block", f"无法核验 SQLite 租约状态（拒绝未确认写入）：{exc}"
 
@@ -3164,11 +3177,11 @@ def process_hook_event(event: dict, host: str = "workbuddy") -> tuple[int, dict,
         return rc, obj, err, "lifecycle-start"
 
     if name == "PreToolUse":
+        # HYG-18: PreToolUse is a pure read-only lease/identity gate. It NEVER renews/extends lease_expires_at:
+        # otherwise a rejected expired-lease write would immediately renew the lease and allow the model's retry!
+        # Lease registration/renewal happens ONLY on real lifecycle events (SessionStart/UserPromptSubmit/SessionHeartbeat)
+        # or explicit `session_hygiene.py init` re-registration.
         decision, reason = evaluate_pretooluse_namespace(event, cfg, cwd_abs, sid)
-        try:
-            heartbeat(sid, None, host=host, workspace=cwd_abs)
-        except sqlite3.Error:
-            pass
         if decision == "block":
             rc, obj, err = build_host_response(host, "PreToolUse", "block", message=reason)
             return rc, obj, err, "pretooluse-blocked"

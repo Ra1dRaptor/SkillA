@@ -1125,7 +1125,7 @@ def self_check(base, data, work, actor, session, ticket, request, past):
     if open_finding_ids:
         raise ValueError('finding_ledger 存在未关闭条目，禁止 self-check 通过：' + '、'.join(open_finding_ids))
     rr_norm = finding_gate.validate_run_receipts(work, plan, request, value.get('checks') or {}, value.get('artifacts') or {})
-    host_norm = finding_gate.validate_host_gate_report(work, plan, request)
+    host_norm = finding_gate.validate_host_gate_report(work, plan, request, artifact_shas=set((value.get('artifacts') or {}).values()))
     if request.get('scope_coverage') is not None:
         sc_cov = request['scope_coverage']
         if not isinstance(sc_cov, dict):
@@ -1193,7 +1193,8 @@ def candidate(data, work, actor, session, ticket, past, draft=None, base=None):
         if _rec.get('candidate_sha256') not in art_shas_now:
             raise ValueError(f'自检日志绑定的 candidate_sha256 不属于当前候选（复用旧候选日志）：{_iid}')
     if data['plan'].get('strict_gates') or 'GATE-03' in (data['plan'].get('items') or {}):
-        hg_re = finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': proof.get('host_gate')})
+        hg_re = finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': proof.get('host_gate')},
+                                                       artifact_shas=set(((proof.get('binding') or {}).get('artifacts') or proof.get('artifacts') or {}).values()))
         if hg_re != proof.get('host_gate'):
             raise ValueError('GATE-03 host_gate 自检记录与发布复核重算不一致')
     contract = history.get('repair_contract') or {}
@@ -1548,7 +1549,8 @@ def verify_for_owner(base, data, work, actor, session, ticket, spec):
         if not ok_c:
             raise ValueError(f"GATE-01：finding {f_row.get('id')} 关闭证据复核未通过：{why_c}")
     if data['plan'].get('strict_gates') or 'GATE-03' in (data['plan'].get('items') or {}):
-        finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': quality['self_check'].get('host_gate')})
+        finding_gate.validate_host_gate_report(work, data['plan'], {'host_gate_report': quality['self_check'].get('host_gate')},
+                                               artifact_shas=set((quality['self_check'].get('artifacts') or {}).values()))
     if quality['self_check'].get('run_receipts'):
         finding_gate.verify_run_receipts_recompute(work, quality['self_check'])
     _pb_owner = finding_gate.get_budget_state(base)

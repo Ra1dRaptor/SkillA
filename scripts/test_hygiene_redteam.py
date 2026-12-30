@@ -75,24 +75,30 @@ def remove_junction_only(link: Path) -> None:
 
 @contextlib.contextmanager
 def isolated_env():
-    with tempfile.TemporaryDirectory(prefix="hyg-rt-") as td:
-        b = Path(td).resolve()
-        saved = dict(os.environ)
-        env_add = {
-            "ERP_HYGIENE_CONFIG": str(b / "cfg.json"),
-            "ERP_HYGIENE_STATE_DIR": str(b / "state"),
-            "USERPROFILE": str(b / "home"), "HOME": str(b / "home"),
-            "TEMP": str(b / "ostmp"), "TMP": str(b / "ostmp"),
-            "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "CODEBUDDY_SAFE_DELETE_ENABLED": "0",
-        }
-        for k in ("home", "ostmp"):
-            (b / ("home" if k == "home" else "ostmp")).mkdir(parents=True, exist_ok=True)
-        os.environ.update(env_add)
-        try:
-            yield b, env_add, saved
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
+    b = Path(tempfile.mkdtemp(prefix="hyg-rt-")).resolve()
+    saved = dict(os.environ)
+    env_add = {
+        "ERP_HYGIENE_CONFIG": str(b / "cfg.json"),
+        "ERP_HYGIENE_STATE_DIR": str(b / "state"),
+        "USERPROFILE": str(b / "home"), "HOME": str(b / "home"),
+        "TEMP": str(b / "ostmp"), "TMP": str(b / "ostmp"),
+        "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "CODEBUDDY_SAFE_DELETE_ENABLED": "0",
+    }
+    for k in ("home", "ostmp"):
+        (b / ("home" if k == "home" else "ostmp")).mkdir(parents=True, exist_ok=True)
+    os.environ.update(env_add)
+    try:
+        yield b, env_add, saved
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        for _attempt in range(15):
+            try:
+                sh.remove_tree_native(b)
+                break
+            except Exception:
+                time.sleep(0.2)
+
 
 
 def run_cli(script: Path, args: list[str], env_add: dict, stdin_text: str | None = None, timeout=60):
@@ -1104,6 +1110,88 @@ def hyg12_pos():
 # HYG-13 host status dimensions & exact-hash trust
 # ---------------------------------------------------------------------------
 
+def _secret_free_codex_test_env(ch: Path, state_d: Path, script_path: Path, work_dir: Path) -> dict:
+    """Build an isolated CODEX_HOME with secret-free config.toml (token & auth header injected ONLY via process env).
+
+    Uses official env_key / env_http_headers so ZERO API secrets are written to any config/log file on disk.
+    """
+    import tomllib as _toml
+    real_cfg_p = Path.home() / ".codex" / "config.toml"
+    real_cfg = _toml.loads(real_cfg_p.read_text("utf-8")) if real_cfg_p.is_file() else {}
+    mp = ((real_cfg.get("model_providers") or {}).get("custom") or {})
+    model = str(real_cfg.get("model") or "gpt-6.2-sol")
+    base_url = str(mp.get("base_url") or "https://api.openai.com/v1")
+    wire_api = str(mp.get("wire_api") or "responses")
+    ch.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH",)}
+    env["CODEX_HOME"] = str(ch.resolve())
+    env["ERP_HYGIENE_STATE_DIR"] = str(state_d.resolve())
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CODEBUDDY_SAFE_DELETE_ENABLED"] = "0"
+    env["RUST_LOG"] = "error"
+    if mp.get("experimental_bearer_token"):
+        env["ERP_CX_T_BEARER"] = str(mp["experimental_bearer_token"])
+        bearer_line = 'env_key = "ERP_CX_T_BEARER"\n'
+    else:
+        bearer_line = ""
+    hdr_lines = ""
+    hh_map = mp.get("http_headers") or {}
+    if isinstance(hh_map, dict) and hh_map.get("x-openai-actor-authorization"):
+        env["ERP_CX_T_ACTOR"] = str(hh_map["x-openai-actor-authorization"])
+        hdr_lines = 'env_http_headers = { "x-openai-actor-authorization" = "ERP_CX_T_ACTOR" }\n'
+    conf_txt = (
+        f'model_provider = "custom"\nmodel = "{model}"\nweb_search = "disabled"\n'
+        f'sandbox_mode = "danger-full-access"\napproval_policy = "never"\nmodel_reasoning_effort = "low"\n\n'
+        f'[features]\nhooks = true\n\n'
+        f'[model_providers.custom]\nname = "isolated-test-provider"\nbase_url = "{base_url}"\nwire_api = "{wire_api}"\n'
+        f'requires_openai_auth = false\n{bearer_line}{hdr_lines}'
+    )
+    (ch / "config.toml").write_text(conf_txt, encoding="utf-8")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def _space_free_python_fwd() -> str:
+    import shutil as _shu
+    la = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Local")
+    real_user_dir = Path(la).resolve().parent.parent
+    wb_py_root = real_user_dir / ".workbuddy" / "binaries" / "python"
+    # Do NOT call .resolve() on symlinked python launchers (resolving expands to 'C:/Program Files/...' with spaces);
+    # Codex executes the literal path via symlink just fine and _is_hygiene_command parses tokens cleanly.
+    cands = [Path(sys.executable)]
+    if wb_py_root.is_dir():
+        cands.extend(sorted(wb_py_root.glob("versions/*/python.exe"), reverse=True))
+    for p in (_shu.which("python"), _shu.which("python3")):
+        if p:
+            cands.append(Path(p))
+    for c in cands:
+        try:
+            cs = str(c)
+            if os.path.isfile(cs) and " " not in cs and "WindowsApps" not in cs:
+                return cs.replace("\\", "/")
+        except OSError:
+            continue
+    return str(Path(sys.executable)).replace("\\", "/")
+
+
+def _write_codex_test_hooks(ch: Path, script_path: Path, timeout_sec: int = 15) -> Path:
+    sp_fwd = str(script_path.resolve()).replace("\\", "/")
+    py_fwd = _space_free_python_fwd()
+    cmd = f"{py_fwd} -B -X utf8 {sp_fwd} --hook --erp-hygiene-hook --host codex"
+    doc = {
+        "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout_sec}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout_sec}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout_sec}]}],
+            "SessionEnd": [{"hooks": [{"type": "command", "command": cmd, "timeout": 3}]}],
+        }
+    }
+    hj = ch / "hooks.json"
+    hj.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return hj
+
+
 @case("HYG-13-NEG")
 def hyg13_neg():
     with isolated_env() as (b, env_add, _):
@@ -1112,14 +1200,12 @@ def hyg13_neg():
         (home / ".workbuddy").mkdir(parents=True)
         (home / ".qwen").mkdir(parents=True)
         (home / ".codex").mkdir(parents=True)
-        # Install hooks into fake home using temp scripts dir
         fscripts = b / "fscripts"
-        shutil.copytree(HERE, fscripts, ignore=shutil.ignore_patterns("*.pyc", "__pycache__")) if False else fscripts.mkdir()
+        fscripts.mkdir()
         shutil.copyfile(HERE / "session_hygiene.py", fscripts / "session_hygiene.py")
         specs = hh.target_specs(home=home)
         hh.apply_changes(uninstall=False, scripts_dir=fscripts, targets_override=[s for s in specs if s["host"] in ("workbuddy", "qwen", "codex")],
                          only_existing_dirs=False)
-        # Qwen disableAllHooks=true
         qspec = next(s for s in specs if s["host"] == "qwen")
         qj = json.loads(Path(qspec["path"]).read_text("utf-8"))
         qj["disableAllHooks"] = True
@@ -1128,8 +1214,43 @@ def hyg13_neg():
         rows = {r["host"]: r for r in st["targets"]}
         assert rows["workbuddy"]["configured"] is True and rows["workbuddy"]["verified"] is False and rows["workbuddy"]["overall"] != "PASS"
         assert rows["qwen"]["enabled"] is False and rows["qwen"]["overall"] != "PASS"
-        assert rows["codex"]["approved_or_trusted"] == "UNKNOWN" and rows["codex"]["overall"] == "UNVERIFIABLE" and rows["codex"]["verified"] is False
-        return f"configured-only WB verified={rows['workbuddy']['verified']}, Qwen disableAllHooks enabled=False, Codex trust UNKNOWN overall={rows['codex']['overall']}"
+        assert rows["codex"]["approved_or_trusted"] is not True and rows["codex"]["overall"] != "PASS" and rows["codex"]["verified"] is False
+
+        # Negative A (EXACT Codex r5 catch): test trust sidecars with correct hashes must NEVER grant approved_or_trusted!
+        cx_spec = next(s for s in specs if s["host"] == "codex")
+        cx_dir = Path(cx_spec["path"]).parent
+        side_hits = {}
+        for sc_name in ("hook-trust.json", "hooks-trust.json", "trusted-hooks.json"):
+            (cx_dir / sc_name).write_text(json.dumps({"trusted": True, "trusted_hashes": ["fake"]}), encoding="utf-8")
+            r_sc = hh.status_report(targets_override=[cx_spec])["targets"][0]
+            side_hits[sc_name] = (r_sc["approved_or_trusted"] is not True and r_sc["verified"] is False and r_sc["overall"] != "PASS")
+            (cx_dir / sc_name).unlink()
+        assert all(side_hits.values()), side_hits
+
+        # Negative B: adapter-only invocations EVEN WITH valid native trust must NOT verify loaded/verified
+        state_d = b / "st-neg-ad"
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(state_d)
+        ch = b / "codex-home-ad"
+        script_c = b / "native-neg" / "session_hygiene.py"
+        script_c.parent.mkdir(parents=True)
+        shutil.copyfile(HERE / "session_hygiene.py", script_c)
+        wd = b / "wd-ad"
+        env_sub = _secret_free_codex_test_env(ch, state_d, script_c, wd)
+        _write_codex_test_hooks(ch, script_c)
+        tr = hh.trust_codex_hooks_via_official_rpc(ch, cwds=[str(wd)])
+        assert tr["ok"], tr
+        # Direct adapter subprocess call (parent is python.exe, NOT codex.exe) -> adapter_selftest only
+        ad_ev = {"hook_event_name": "Stop", "session_id": "adapter-only-sess", "cwd": str(wd)}
+        p_ad = subprocess.run([sys.executable, "-B", "-X", "utf8", str(script_c), "--hook", "--erp-hygiene-hook", "--host", "codex"],
+                              input=json.dumps(ad_ev), capture_output=True, text=True, encoding="utf-8", env=env_sub, timeout=30)
+        assert p_ad.returncode == 0, (p_ad.returncode, p_ad.stderr)
+        specs_ad = [s for s in hh.target_specs(home=b / "fake-home-ad") if s["host"] == "codex"]
+        spec_ad = dict(specs_ad[0], path=str(ch / "hooks.json"))
+        r_ad_only = hh.status_report(targets_override=[spec_ad])["targets"][0]
+        assert (r_ad_only["approved_or_trusted"] is True and r_ad_only["adapter_selftest"]["observed"] is True
+                and r_ad_only["verified"] is False and r_ad_only["loaded"] == "UNKNOWN" and r_ad_only["overall"] != "PASS"), r_ad_only
+        os.environ["ERP_HYGIENE_STATE_DIR"] = str(b / "st")
+        return f"configured-only WB & Qwen disabled rejected; 3 test sidecars all ignored; native-trusted adapter-only verified=False; side_hits={side_hits}"
 
 
 @case("HYG-13-POS")
@@ -1137,33 +1258,55 @@ def hyg13_pos():
     with isolated_env() as (b, env_add, _):
         state_d = b / "st-pos"
         os.environ["ERP_HYGIENE_STATE_DIR"] = str(state_d)
-        home = b / "home-pos"
-        (home / ".codex").mkdir(parents=True)
-        fscripts = b / "fscripts-pos"
-        fscripts.mkdir()
-        shutil.copyfile(HERE / "session_hygiene.py", fscripts / "session_hygiene.py")
-        specs = [s for s in hh.target_specs(home=home) if s["host"] == "codex"]
-        hh.apply_changes(uninstall=False, scripts_dir=fscripts, targets_override=specs, only_existing_dirs=False)
-        cx_spec = specs[0]
-        cx_path = Path(cx_spec["path"])
-        data = json.loads(cx_path.read_text("utf-8"))
-        hashes = hh._codex_definition_hashes(data)
-        # Exact hash trust record + REAL invocation through CLI subprocess --host codex
-        (cx_path.parent / "hook-trust.json").write_text(json.dumps({"trusted_hashes": sorted(hashes)}), encoding="utf-8")
-        ev = {"hook_event_name": "SessionEnd", "session_id": "cx-real-sess", "cwd": str(b)}
-        env_sub = {**os.environ, **env_add, "ERP_HYGIENE_STATE_DIR": str(state_d)}
-        p = subprocess.run([sys.executable, "-B", "-X", "utf8", str(HERE / "session_hygiene.py"),
-                            "--hook", "--erp-hygiene-hook", "--host", "codex"],
-                           input=json.dumps(ev), capture_output=True, text=True, encoding="utf-8", env=env_sub, timeout=30)
-        assert p.returncode == 0, (p.returncode, p.stderr)
-        # HYG-13 hard rule: script/adapter direct invocation is adapter_selftest ONLY and must NEVER set verified=True.
-        st_ad = hh.status_report(targets_override=specs)
-        row_ad = st_ad["targets"][0]
-        assert (row_ad["configured"] and row_ad["enabled"] is True and row_ad["approved_or_trusted"] is True
-                and row_ad["verified"] is False and row_ad["overall"] != "PASS" and row_ad["loaded"] == "UNKNOWN"), row_ad
-        assert row_ad.get("adapter_selftest", {}).get("observed") is True and row_ad.get("adapter_selftest", {}).get("count", 0) >= 1, row_ad
+        ch = b / "codex-home-pos"
+        script_c = b / "cand-scripts" / "session_hygiene.py"
+        script_c.parent.mkdir(parents=True)
+        shutil.copyfile(HERE / "session_hygiene.py", script_c)
+        # Also copy protocol_lib so hygiene_hooks/findings imports work if invoked inside hook process
+        script_dir_c = script_c.parent
+        wd = b / "real-codex-wd"
+        env_sub = _secret_free_codex_test_env(ch, state_d, script_c, wd)
+        env_sub["ERP_HYGIENE_CONFIG"] = str(b / "hyg-cfg.json")
+        (b / "hyg-cfg.json").write_text(json.dumps({
+            "temp_root": str(b / "troot"), "archive_root": str(b / "aroot"),
+            "sweep_stale_hours": 24, "lease_ttl_seconds": 7200,
+        }), encoding="utf-8")
+        env_sub["ERP_HYGIENE_CONFIG"] = str(b / "hyg-cfg.json")
+        os.environ["ERP_HYGIENE_CONFIG"] = str(b / "hyg-cfg.json")
+        _write_codex_test_hooks(ch, script_c)
 
-        # Chain-hop classification negatives: host binary several layers above via bash/python test runners is NOT host_live
+        # Step 1: untrusted BEFORE official approval -> official /hooks trust flow approves via config/batchWrite
+        spec_c = {"host": "codex", "kind": "codex-json", "path": str(ch / "hooks.json"), "dir_marker": str(ch)}
+        r_pre = hh.status_report(targets_override=[spec_c])["targets"][0]
+        assert r_pre["configured"] is True and r_pre["approved_or_trusted"] is not True and r_pre["verified"] is False and r_pre["overall"] != "PASS", r_pre
+
+        tr = hh.trust_codex_hooks_via_official_rpc(ch, cwds=[str(wd)])
+        assert tr["ok"], tr
+        assert not (ch / "hook-trust.json").exists(), "official trust flow must NOT create test hook-trust.json sidecar"
+
+        # Step 2: REAL codex.exe execution WITHOUT --dangerously-bypass-hook-trust after native trust approval
+        codex_exe = hh._find_codex_binary()
+        assert codex_exe and Path(codex_exe).is_file(), "codex binary required for real host test"
+        run_res = hh.run_subprocess_with_job(
+            [codex_exe, "exec", "--skip-git-repo-check", "-C", str(wd), "-c", "model_reasoning_effort=low", "Reply with exactly: PONG"],
+            env=env_sub, cwd=str(wd), timeout=35, log_dir=b / "codex-run-logs", name="cx-exec-native-trusted",
+        )
+        # Assert native hook execution itself succeeded (SessionStart & UserPromptSubmit Completed, NOT Failed),
+        # independent of how long the model provider takes to stream its text reply.
+        stderr_lines = run_res["stderr"].splitlines()
+        assert any("SessionStart" in ln and "Completed" in ln for ln in stderr_lines), run_res["stderr"][-800:]
+        assert not any("SessionStart Failed" in ln for ln in stderr_lines), run_res["stderr"][-800:]
+
+        st = hh.status_report(targets_override=[spec_c])
+        row = st["targets"][0]
+        target_script_sha = hashlib.sha256(script_c.read_bytes()).hexdigest()
+        assert (row["configured"] is True and row["enabled"] is True and row["approved_or_trusted"] is True
+                and row["loaded"] is True and row["invoked"] is True and row["verified"] is True
+                and row["overall"] == "PASS" and isinstance(row["last_event"], dict)
+                and row["last_event"]["trigger_class"] == "host_live"
+                and row["last_event"]["script_sha256"] == target_script_sha), row
+
+        # Step 3: Chain-hop classification assertions
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "bash.exe"}, {"name": "python.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "adapter_selftest"
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "python.exe"}, {"name": "codex.exe"}], "codex")[0] == "adapter_selftest"
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "powershell.exe"}, {"name": "bash.exe"}, {"name": "codex.exe"}], "codex")[0] == "adapter_selftest"
@@ -1171,41 +1314,15 @@ def hyg13_pos():
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "powershell.exe"}, {"name": "codex.exe"}], "codex")[0] == "host_live"
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "host_live"
 
-        # Persist a verified-class host_live record matching CURRENT config_sha256 & script_sha256 (journal contract fixture),
-        # proving status_report promotes ONLY matching host_live provenance and drops it on config change.
-        cur_cfg_sha, _ = sh._config_fingerprint_for_host("codex", cfg_dir=cx_path.parent)
-        # Command in cx_path points to fscripts/session_hygiene.py (copy of HERE), so compute actual target script sha:
-        import re as _re
-        m_scr = _re.search(r'([A-Za-z]:[\\/][^\s"\']*session_hygiene\.py)', cx_path.read_text("utf-8"))
-        assert m_scr, cx_path.read_text("utf-8")
-        target_script_sha = hashlib.sha256(Path(m_scr.group(1)).read_bytes()).hexdigest()
-        live_ev = {
-            "trigger_class": "host_live", "host": "codex", "event_name": "Stop", "hook_event_name": "Stop",
-            "session_id": "cx-real-live-contract", "cwd": str(b), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "timestamp": time.time(), "script_sha256": target_script_sha, "config_sha256": cur_cfg_sha,
-        }
-        inv_p = sh._state_dir() / "hook-invocations.json"
-        inv_p.parent.mkdir(parents=True, exist_ok=True)
-        inv_doc = json.loads(inv_p.read_text("utf-8")) if inv_p.is_file() else {"hosts": {"codex": {}}}
-        inv_doc.setdefault("hosts", {}).setdefault("codex", {})["host_live"] = {"count": 1, "last_event": live_ev, "last_invoked_at": time.time()}
-        inv_p.write_text(json.dumps(inv_doc), encoding="utf-8")
-        st = hh.status_report(targets_override=specs)
-        row = st["targets"][0]
-        assert (row["configured"] and row["enabled"] is True and row["approved_or_trusted"] is True
-                and row["loaded"] is True and row["invoked"] is True and row["verified"] is True
-                and row["overall"] == "PASS" and isinstance(row["last_event"], dict)
-                and row["last_event"]["trigger_class"] == "host_live"), row
-        # Change hook definition -> hash changes -> exact-hash trust no longer matches -> verified becomes False
-        data["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "python changed.py"}]})
-        # Modify our own handler timeout so hash of our handler changes instead:
-        data = json.loads(cx_path.read_text("utf-8"))
-        data["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 99
-        cx_path.write_text(json.dumps(data), encoding="utf-8")
-        st2 = hh.status_report(targets_override=specs)
-        assert st2["targets"][0]["approved_or_trusted"] is False and st2["targets"][0]["verified"] is False, st2["targets"][0]
-        # Old live event also mismatches new config_sha256 -> loaded must drop to UNKNOWN (not stale True)
-        assert st2["targets"][0]["loaded"] == "UNKNOWN" and st2["targets"][0]["invoked"] is False, st2["targets"][0]
-        return "adapter direct call -> verified=False; matching host_live+config/script digest -> PASS; config/trust change -> verified=False & loaded=UNKNOWN"
+        # Step 4: Modify hooks.json handler timeout -> currentHash changes -> native trustStatus becomes 'modified'
+        data = json.loads((ch / "hooks.json").read_text("utf-8"))
+        data["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 99
+        (ch / "hooks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        st2 = hh.status_report(targets_override=[spec_c])
+        row2 = st2["targets"][0]
+        assert row2["approved_or_trusted"] is False and row2["verified"] is False, row2
+        assert row2["loaded"] == "UNKNOWN" and row2["invoked"] is False and row2["overall"] != "PASS", row2
+        return f"official config/batchWrite native trust + real codex.exe NO-bypass trigger -> PASS (session={row['last_event']['session_id'][:8]}…); modified config -> trusted=False, verified=False, loaded=UNKNOWN"
 
 
 # ---------------------------------------------------------------------------
@@ -1488,6 +1605,100 @@ def _assert_host_blocked(p, host):
     return p.returncode == 2 and bool(p.stderr.strip())
 
 
+def _hyg18_lease_expiration_matrix(b, env_add):
+    """HYG-18 exact lease-expiry boundary: synthetic clock at expires-1 / expires / expires+1 + 5 host adapters + renewal positive."""
+    from unittest.mock import patch
+    troot = Path(str(json.loads((b / "hyg-lease-cfg.json").read_text("utf-8"))["temp_root"])) if (b / "hyg-lease-cfg.json").is_file() else (b / "troot-lease")
+    arc = b / "arch-lease"
+    sh.save_config(str(arc), str(troot), quota_gib=2.0)
+    cfg = sh.load_config()
+    work = b / "lease-exp-work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "TASK_FLOW.json").write_text(json.dumps({"task_id": "lease-exp-task"}), encoding="utf-8")
+    sid = "lease-exp-sid-r6"
+    init = sh.init_session("lease-exp-task", sid, work=work)
+    ns = Path(init["temp_dir"])
+    target = ns / "would-be-target.txt"
+    ev = {"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": sid, "cwd": str(work),
+          "tool_input": {"file_path": str(target), "content": "forbidden when lease expired"}}
+
+    conn = sh._connect_db()
+    expires = float(conn.execute("SELECT lease_expires_at FROM sessions WHERE session_id=? AND task_id=?", (sid, "lease-exp-task")).fetchone()["lease_expires_at"])
+    conn.close()
+
+    # 1. Synthetic clock at expires-1 / expires / expires+1 on decision function
+    clock_results = []
+    for name, now_v, exp_d in (("expires-1", expires - 1, "allow"), ("exact", expires, "block"), ("expires+1", expires + 1, "block")):
+        cb0 = sh._connect_db()
+        cb0.execute("UPDATE sessions SET state='active', lease_expires_at=? WHERE session_id=? AND task_id=?", (expires, sid, "lease-exp-task"))
+        cb0.commit()
+        cb0.close()
+        with patch.object(sh, "_now", return_value=now_v):
+            dec, reason = sh.evaluate_pretooluse_namespace(ev, cfg, work, sid)
+        # Adapter entry checked OUTSIDE the clock patch against the same explicit lease row:
+        # restore explicit lease row before each adapter call so heartbeat side effects never cross cases.
+        h_dec = sh.process_hook_event(ev, host="codex")
+        clock_results.append((name, dec == exp_d, not target.exists()))
+        assert dec == exp_d and not target.exists(), (name, dec, reason, h_dec[0], h_dec[1])
+
+    # 2. Real SQLite expiry values through ALL 5 host CLI adapters (real process exit codes / JSON protocol)
+    adapter_block_ok = {}
+    for tag, exp_val, exp_dec in (("fresh-lease", time.time() + 600, "allow"), ("exact-expired-db", time.time(), "block"), ("expired-1s", time.time() - 1, "block")):
+        c2 = sh._connect_db()
+        c2.execute("UPDATE sessions SET state='active', lease_expires_at=? WHERE session_id=? AND task_id=?", (exp_val, sid, "lease-exp-task"))
+        c2.commit()
+        c2.close()
+        per_host = {}
+        for host in ("workbuddy", "codebuddy", "codex", "qwen", "kimi"):
+            p = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", host], env_add, stdin_text=json.dumps(ev))
+            if exp_dec == "block":
+                per_host[host] = _assert_host_blocked(p, host) and not target.exists()
+            else:
+                # allow: must NOT emit host-specific block schema
+                if host in ("workbuddy", "codebuddy"):
+                    j = json.loads(p.stdout) if p.stdout.strip() else {}
+                    ok_al = p.returncode == 0 and j.get("continue") is not False and (j.get("hookSpecificOutput") or {}).get("permissionDecision") != "deny"
+                elif host == "codex":
+                    j = json.loads(p.stdout) if p.stdout.strip() else {}
+                    ok_al = p.returncode == 0 and (j.get("hookSpecificOutput") or {}).get("permissionDecision") != "deny"
+                else:
+                    ok_al = p.returncode == 0
+                per_host[host] = ok_al
+        adapter_block_ok[tag] = all(per_host.values())
+        assert adapter_block_ok[tag], (tag, per_host)
+
+    # 3. ended state and missing lease row both block
+    c3 = sh._connect_db()
+    c3.execute("UPDATE sessions SET state='ended', ended_at=?, lease_expires_at=? WHERE session_id=? AND task_id=?", (time.time(), time.time() + 600, sid, "lease-exp-task"))
+    c3.commit()
+    c3.close()
+    dec_ended, _ = sh.evaluate_pretooluse_namespace(ev, cfg, work, sid)
+    assert dec_ended == "block"
+    c4 = sh._connect_db()
+    c4.execute("DELETE FROM sessions WHERE session_id=? AND task_id=?", (sid, "lease-exp-task"))
+    c4.commit()
+    c4.close()
+    dec_null, _ = sh.evaluate_pretooluse_namespace(ev, cfg, work, sid)
+    assert dec_null == "block" and not target.exists()
+
+    # 4. Positive renewal via REAL event (unpatched clock): UserPromptSubmit heartbeat renews lease -> PreToolUse allows again
+    sh.init_session("lease-exp-task", sid, work=work)
+    c5 = sh._connect_db()
+    c5.execute("UPDATE sessions SET state='active', lease_expires_at=? WHERE session_id=? AND task_id=?", (time.time() - 30, sid, "lease-exp-task"))
+    c5.commit()
+    c5.close()
+    dec_before_renew, _ = sh.evaluate_pretooluse_namespace(ev, cfg, work, sid)
+    assert dec_before_renew == "block"
+    sh.process_hook_event({"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": str(work), "prompt": "continue"}, host="codex")
+    dec_after_renew, _ = sh.evaluate_pretooluse_namespace(ev, cfg, work, sid)
+    assert dec_after_renew == "allow" and not target.exists(), (dec_after_renew,)
+
+    # Restore fresh lease so later cleanup unaffected
+    sh.init_session("lease-exp-task", sid, work=work)
+    assert all(x[1] and x[2] for x in clock_results)
+    return f"clock[(exp-1)={clock_results[0][1]},exp={clock_results[1][1]},exp+1={clock_results[2][1]}]; 5-CLI adapters {adapter_block_ok}; ended/NULL blocked; real UserPromptSubmit renewal -> allow"
+
+
 @case("HYG-18-NEG")
 def hyg18_neg():
     import sqlite3
@@ -1524,7 +1735,8 @@ def hyg18_neg():
         p_s = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "workbuddy"], env_add, stdin_text=json.dumps(ev_s))
         assert _assert_host_blocked(p_s, "workbuddy"), (p_s.returncode, p_s.stdout)
 
-        conn = sqlite3.connect(str(sh._db_path()))
+        os.environ["ERP_HYGIENE_STATE_DIR"] = env_add["ERP_HYGIENE_STATE_DIR"]
+        conn = sh._connect_db()
         ns_unreg = conn.execute("SELECT COUNT(*) FROM namespaces WHERE session_id LIKE 'unregistered-sess-%'").fetchone()[0]
         conn.close()
         assert ns_unreg == 0, f"PreToolUse auto-registered {ns_unreg} unregistered namespaces!"
@@ -1543,7 +1755,8 @@ def hyg18_neg():
         p_f = run_cli(HERE / "session_hygiene.py", ["--hook", "--erp-hygiene-hook", "--host", "codex"], env_add, stdin_text=json.dumps(ev_f))
         assert _assert_host_blocked(p_f, "codex"), f"forged binding without HMAC owner was allowed: {p_f.stdout}"
         _hyg18_task_switch_body()
-        return "PreToolUse blocked on all 5 hosts for conflict/unregistered/forged AND TASK_FLOW task switch; explicit rebind restores only new task namespace"
+        lease_mat = _hyg18_lease_expiration_matrix(b, env_add)
+        return "PreToolUse blocked on all 5 hosts for conflict/unregistered/forged/task-switch; lease expiry: " + lease_mat
 
 
 @case("HYG-18-POS")

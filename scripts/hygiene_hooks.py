@@ -698,29 +698,515 @@ def _codex_definition_hashes(data: dict) -> set[str]:
     return hashes
 
 
-def _codex_trust_status(spec: dict, data: dict) -> tuple[object, str]:
-    """Check exact-definition hash trust records if a verifiable trust store exists, else UNKNOWN."""
+_CODEX_BIN_CACHE: list[str | None] = []
+
+
+def wintypes_handle(pid: int, k32):
+    import ctypes as _ct
+    k32.OpenProcess.restype = _ct.c_void_p
+    k32.OpenProcess.argtypes = [_ct.c_uint32, _ct.c_bool, _ct.c_uint32]
+    return k32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+
+
+def _create_kill_job_for_pid(pid: int):
+    """Create a Windows Job Object (KILL_ON_JOB_CLOSE) bound to pid, or None on non-Windows/failure."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes as _ct
+        from ctypes import wintypes as _wt
+
+        class _BJI(_ct.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", _ct.c_int64), ("PerJobUserTimeLimit", _ct.c_int64),
+                        ("LimitFlags", _wt.DWORD)]
+
+        k32 = _ct.windll.kernel32
+        k32.CreateJobObjectW.restype = _wt.HANDLE
+        k32.CreateJobObjectW.argtypes = [_ct.c_void_p, _wt.LPCWSTR]
+        jh = k32.CreateJobObjectW(None, None)
+        if not jh:
+            return None
+        size = 144 if _ct.sizeof(_ct.c_void_p) == 8 else 96
+        buf = (_ct.c_ubyte * size)()
+        # JOBOBJECT_BASIC_LIMIT_INFORMATION starts at offset 0; LimitFlags field offset is 16 on both x86/x64.
+        _ct.memmove(_ct.addressof(buf) + 16, _ct.byref(_wt.DWORD(0x2000)), 4)
+        k32.SetInformationJobObject.argtypes = [_wt.HANDLE, _ct.c_int, _ct.c_void_p, _wt.DWORD]
+        ph = wintypes_handle(pid, k32)
+        if k32.SetInformationJobObject(jh, 9, buf, size) and ph and k32.AssignProcessToJobObject(jh, ph):
+            return jh
+        k32.CloseHandle(jh)
+        return None
+    except Exception:
+        return None
+
+
+def _close_kill_job(jh) -> None:
+    if jh is not None and os.name == "nt":
+        try:
+            import ctypes as _ct
+            _ct.windll.kernel32.CloseHandle(jh)
+        except Exception:
+            pass
+
+
+def run_subprocess_with_job(argv: list[str], env: dict | None = None, cwd: str | None = None,
+                            timeout: float = 120.0, log_dir: Path | None = None, name: str = "proc") -> dict:
+    """Run a subprocess tree without pipe-EOF deadlocks: stdout/stderr go to files, proc.wait(timeout),
+    and on timeout or completion the Kill-On-Close Job Object guarantees descendant cleanup."""
+    if log_dir is not None:
+        ld = Path(log_dir)
+        ld.mkdir(parents=True, exist_ok=True)
+        out_p, err_p = ld / f"{name}.stdout.log", ld / f"{name}.stderr.log"
+    else:
+        tmpd = Path(tempfile.mkdtemp(prefix="erp-jproc-"))
+        out_p, err_p = tmpd / f"{name}.stdout.log", tmpd / f"{name}.stderr.log"
+        ld = tmpd
+    start_wall = time.time()
+    out_f = open(out_p, "wb")
+    err_f = open(err_p, "wb")
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, env=env, cwd=cwd)
+    jh = _create_kill_job_for_pid(proc.pid)
+    timed_out = False
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _close_kill_job(jh)
+        jh = None
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            rc = proc.wait(timeout=8)
+        except Exception:
+            rc = -9
+    _close_kill_job(jh)
+    try:
+        out_f.close()
+        err_f.close()
+    except Exception:
+        pass
+    end_wall = time.time()
+    out_b = out_p.read_bytes() if out_p.is_file() else b""
+    err_b = err_p.read_bytes() if err_p.is_file() else b""
+    return {
+        "exit_code": int(rc), "timed_out": timed_out,
+        "start": start_wall, "end": end_wall, "duration_ms": round((end_wall - start_wall) * 1000, 2),
+        "stdout": out_b.decode("utf-8", "replace"), "stderr": err_b.decode("utf-8", "replace"),
+        "stdout_log": str(out_p), "stderr_log": str(err_p),
+        "stdout_sha256": hashlib.sha256(out_b).hexdigest(), "stderr_sha256": hashlib.sha256(err_b).hexdigest(),
+    }
+
+
+def _find_codex_binary() -> str | None:
+    """Locate a real Codex CLI executable (never a mock), or None if not installed."""
+    if _CODEX_BIN_CACHE:
+        return _CODEX_BIN_CACHE[0]
+    cands: list[Path] = []
+    env_bin = os.environ.get("CODEX_BINARY")
+    if env_bin and env_bin.strip():
+        cands.append(Path(env_bin.strip()))
+    import shutil as _shutil
+    for name in ("codex.exe", "codex"):
+        w = _shutil.which(name)
+        if w and w.lower().endswith(".exe"):
+            cands.append(Path(w))
+    local_dirs = []
+    if os.environ.get("LOCALAPPDATA"):
+        local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+    # Real OS LocalAppData via SHGetFolderPathW (independent of fake-home env overrides in isolated test runners)
+    if os.name == "nt":
+        try:
+            import ctypes as _ct
+            from ctypes import wintypes as _wt
+            buf = _ct.create_unicode_buffer(260)
+            if _ct.windll.shell32.SHGetFolderPathW(None, 0x001C, None, 0, buf) == 0 and buf.value:
+                local_dirs.append(Path(buf.value))
+        except Exception:
+            pass
+    local_dirs.append(Path.home() / "AppData" / "Local")
+    for ld in local_dirs:
+        bdir = ld / "OpenAI" / "Codex" / "bin"
+        if bdir.is_dir():
+            try:
+                sub_exes = sorted(bdir.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+                cands.extend(sub_exes)
+            except OSError:
+                pass
+        cands.append(bdir / "codex.exe")
+    found = None
+    for c in cands:
+        try:
+            if c.is_file():
+                found = str(c.resolve())
+                break
+        except OSError:
+            continue
+    _CODEX_BIN_CACHE.append(found)
+    return found
+
+
+def query_codex_hooks_list_rpc(codex_home: Path, cwds: list[str] | None = None, timeout: float = 20.0) -> dict:
+    """Query Codex's OWN native engine via official `codex app-server` JSON-RPC `hooks/list` (read-only).
+
+    This is the exact inventory source behind TUI `/hooks`: it returns each hook's authoritative
+    `key`, `currentHash`, `enabled` and `trustStatus` (untrusted / trusted / modified / managed).
+    """
+    exe = _find_codex_binary()
+    if not exe:
+        return {"ok": False, "error": "codex executable not found on this machine"}
+    ch = Path(codex_home).resolve()
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "CODEX_HOME")}
+    env["CODEX_HOME"] = str(ch)
+    env["PYTHONUTF8"] = "1"
+    env["RUST_LOG"] = "error"
+    argv = [exe, "app-server", "--listen", "stdio://"]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    except Exception as exc:
+        return {"ok": False, "error": f"spawn app-server failed: {type(exc).__name__}: {exc}"}
+
+    job_handle = _create_kill_job_for_pid(proc.pid)
+
+    import threading as _thr
+    inbox: list[dict] = []
+    lock = _thr.Lock()
+
+    def _reader():
+        try:
+            for raw_ln in proc.stdout:
+                s = raw_ln.decode("utf-8", "replace").strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        with lock:
+                            inbox.append(obj)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    t = _thr.Thread(target=_reader, daemon=True)
+    t.start()
+    err_tail: list[str] = []
+
+    def _err_reader():
+        try:
+            for raw_ln in proc.stderr:
+                s = raw_ln.decode("utf-8", "replace").strip()
+                if s:
+                    err_tail.append(s[:240])
+                    if len(err_tail) > 30:
+                        del err_tail[0]
+        except Exception:
+            pass
+
+    t2 = _thr.Thread(target=_err_reader, daemon=True)
+    t2.start()
+
+    def _send(obj: dict) -> None:
+        data_b = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        proc.stdin.write(data_b)
+        proc.stdin.flush()
+
+    def _wait_id(rid: int, tmo: float) -> dict | None:
+        deadline = time.time() + tmo
+        while time.time() < deadline:
+            with lock:
+                for m in inbox:
+                    if m.get("id") == rid and ("result" in m or "error" in m):
+                        return m
+            if proc.poll() is not None:
+                return None
+            time.sleep(0.03)
+        return None
+
+    result_payload = None
+    err_msg = None
+    try:
+        _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"clientInfo": {"name": "erp-hygiene-native-status", "version": "1.0.0"}}})
+        r1 = _wait_id(1, min(12.0, timeout))
+        if r1 is None or "error" in r1:
+            err_msg = f"initialize failed: {json.dumps(r1, ensure_ascii=False)[:200] if r1 else 'timeout'}"
+        else:
+            _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            params = {"cwds": [str(c) for c in cwds]} if cwds else {"cwds": [str(ch.parent)]}
+            _send({"jsonrpc": "2.0", "id": 2, "method": "hooks/list", "params": params})
+            r2 = _wait_id(2, timeout)
+            if r2 is None:
+                err_msg = "hooks/list timeout: " + " | ".join(err_tail[-4:])
+            elif "error" in r2:
+                err_msg = f"hooks/list rpc error: {json.dumps(r2['error'], ensure_ascii=False)[:200]}"
+            else:
+                result_payload = r2.get("result") or {}
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        # Close Job Object first -> OS kills entire process tree atomically (KILL_ON_JOB_CLOSE)
+        if job_handle is not None:
+            try:
+                import ctypes as _ct
+                _ct.windll.kernel32.CloseHandle(job_handle)
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        # Give OS a brief moment to release file handles held by reaped children
+        time.sleep(0.15)
+    if result_payload is None:
+        return {"ok": False, "error": err_msg or "no result"}
+    flat_hooks = []
+    for entry in (result_payload.get("data") or []):
+        for h in (entry.get("hooks") or []):
+            if isinstance(h, dict):
+                flat_hooks.append(h)
+    return {"ok": True, "hooks": flat_hooks, "data": result_payload.get("data") or [], "argv": argv}
+
+
+_CODEX_EVENT_SNAKE = {
+    "SessionStart": "session_start", "SessionEnd": "session_end", "UserPromptSubmit": "user_prompt_submit",
+    "PreToolUse": "pre_tool_use", "Stop": "stop", "PostToolUse": "post_tool_use",
+}
+
+
+def verify_codex_native_trust(spec: dict, data: dict, run_rpc: bool = True) -> tuple[object, str, dict]:
+    """Two-way authoritative Codex trust verification (GATE-03 / HYG-13).
+
+    Rules:
+      - Test sidecars (hook-trust.json / hooks-trust.json / trusted-hooks.json) NEVER grant trust (explicitly ignored).
+      - Official `hooks/list` RPC trustStatus must be 'trusted' (or policy 'managed') and enabled is True.
+      - Native `config.toml` `[hooks.state."<key>"]` must have `trusted_hash == currentHash` and `enabled` not False.
+      - RPC unreachable => 'UNKNOWN' (never PASS); positively observed untrusted/modified/mismatch => False.
+    """
     cd = Path(spec["path"]).parent
-    hashes = _codex_definition_hashes(data)
-    # Known optional trust file locations (tests / explicit stores). Real Codex internal store format is
-    # not documented as a public JSON contract, so when absent we honestly report UNKNOWN (never PASS).
-    for cand in (cd / "hook-trust.json", cd / "hooks-trust.json", cd / "trusted-hooks.json"):
-        if cand.is_file():
-            doc = _read_sidecar(cand)
-            trusted = set()
-            for k in ("trusted_hashes", "trusted", "sha256"):
-                v = doc.get(k)
-                if isinstance(v, list):
-                    trusted.update(str(x) for x in v)
-                elif isinstance(v, dict):
-                    trusted.update(str(kk) for kk, vv in v.items() if vv is True)
-                    trusted.update(str(vv) for vv in v.values() if isinstance(vv, str))
-            if doc.get("trusted") is True and isinstance(doc.get("hashes"), list):
-                trusted.update(str(x) for x in doc["hashes"])
-            if hashes and hashes.issubset(trusted):
-                return True, f"exact hash trust found in {cand.name}"
-            return False, f"exact hook definition hash not in {cand.name} trust list (hash changed or untrusted)"
-    return "UNKNOWN", "Codex 非托管钩子需在 /hooks 按精确 hash 信任；磁盘信任库格式未公开核验 -> UNKNOWN（不报 PASS）"
+    hooks_json_path = Path(spec["path"])
+    native_cfg = cd / "config.toml"
+    details: dict = {
+        "config_toml_path": str(native_cfg.resolve() if native_cfg.is_file() else native_cfg),
+        "hooks_json_path": str(hooks_json_path.resolve() if hooks_json_path.is_file() else hooks_json_path),
+        "trust_source_kind": "codex-native-config.toml-hooks.state+official-hooks.list-RPC",
+        "test_sidecars_ignored": [n for n in ("hook-trust.json", "hooks-trust.json", "trusted-hooks.json") if (cd / n).is_file()],
+    }
+
+    toml_doc = {}
+    toml_err = None
+    if native_cfg.is_file():
+        try:
+            import tomllib as _toml
+            toml_doc = _toml.loads(native_cfg.read_text("utf-8", errors="strict"))
+        except Exception as exc:
+            toml_err = f"{type(exc).__name__}: {exc}"
+    hooks_state = ((toml_doc.get("hooks") or {}).get("state") or {}) if isinstance(toml_doc, dict) else {}
+    if not isinstance(hooks_state, dict):
+        hooks_state = {}
+    details["config_toml_parse_error"] = toml_err
+    details["hooks_state_entry_count"] = len(hooks_state)
+
+    our_handlers = []
+    hooks_obj = (data or {}).get("hooks") or {}
+    if isinstance(hooks_obj, dict):
+        for ev_name, groups in hooks_obj.items():
+            if not isinstance(groups, list):
+                continue
+            for gi, grp in enumerate(groups):
+                if not isinstance(grp, dict):
+                    continue
+                for hi, h in enumerate(grp.get("hooks") or []):
+                    if isinstance(h, dict) and "session_hygiene.py" in str(h.get("command") or ""):
+                        snake_ev = _CODEX_EVENT_SNAKE.get(str(ev_name), str(ev_name).lower())
+                        abs_hj = str(hooks_json_path.resolve() if hooks_json_path.is_file() else os.path.abspath(str(hooks_json_path)))
+                        key = f"{abs_hj}:{snake_ev}:{gi}:{hi}"
+                        our_handlers.append({"key": key, "command": str(h.get("command") or ""), "event": str(ev_name)})
+
+    if not our_handlers:
+        details["checked_hooks"] = []
+        return False, "无已配置 session_hygiene.py 钩子定义", details
+
+    if not run_rpc:
+        # Even without RPC we NEVER trust sidecars; local-only config.toml presence is reported honestly as UNKNOWN.
+        present = sum(1 for h in our_handlers if isinstance(hooks_state.get(h["key"]), dict) and hooks_state[h["key"]].get("trusted_hash"))
+        details["local_hooks_state_present"] = present
+        return "UNKNOWN", f"本地 [hooks.state] 存在 {present}/{len(our_handlers)} 条 trusted_hash，但未运行官方 hooks/list RPC 引擎核验 -> UNKNOWN", details
+
+    rpc_res = query_codex_hooks_list_rpc(cd, cwds=[str(Path.cwd())], timeout=20.0)
+    details["rpc_ok"] = bool(rpc_res.get("ok"))
+    if not rpc_res.get("ok"):
+        details["rpc_error"] = rpc_res.get("error")
+        return "UNKNOWN", f"官方 hooks/list RPC 不可达（{str(rpc_res.get('error'))[:120]}），原生批准不可核验 -> UNKNOWN（绝不报 PASS）", details
+
+    rpc_hooks = rpc_res.get("hooks") or []
+    by_key = {str(h.get("key")): h for h in rpc_hooks if isinstance(h, dict) and h.get("key")}
+    details["rpc_hooks_total"] = len(rpc_hooks)
+
+    checked = []
+    all_ok = True
+    for ours in our_handlers:
+        rh = by_key.get(ours["key"])
+        if rh is None:
+            # Fallback match by command + sourcePath (in case of 8.3 short path normalization in key)
+            cand_list = [h for h in rpc_hooks if os.path.normcase(str(h.get("sourcePath") or "")) == os.path.normcase(str(hooks_json_path))
+                         and str(h.get("command") or "") == ours["command"]]
+            rh = cand_list[0] if cand_list else None
+        if rh is None:
+            checked.append({"expected_key": ours["key"], "found_in_rpc": False, "ok": False})
+            all_ok = False
+            continue
+        k = str(rh.get("key"))
+        st_entry = hooks_state.get(k)
+        trusted_hash = st_entry.get("trusted_hash") if isinstance(st_entry, dict) else None
+        cfg_enabled = st_entry.get("enabled") is not False if isinstance(st_entry, dict) else False
+        st_match = isinstance(trusted_hash, str) and bool(trusted_hash) and trusted_hash == rh.get("currentHash")
+        ts = rh.get("trustStatus")
+        en = rh.get("enabled") is True
+        ok_one = bool((ts in ("trusted", "managed")) and en and st_match and cfg_enabled)
+        checked.append({
+            "key": k, "found_in_rpc": True, "trustStatus": ts, "enabled_rpc": en,
+            "currentHash": rh.get("currentHash"), "config_toml_trusted_hash": trusted_hash,
+            "config_toml_enabled": cfg_enabled, "trusted_hash_matches_currentHash": st_match, "ok": ok_one,
+        })
+        if not ok_one:
+            all_ok = False
+    details["checked_hooks"] = checked
+    details["hooks_list_rpc_raw_data"] = rpc_res.get("data")
+
+    if all_ok:
+        return True, f"原生 config.toml [hooks.state] 与官方 hooks/list RPC 双重核验一致（{len(checked)} 个钩子 trustStatus=trusted 且 trusted_hash==currentHash）", details
+    return False, ("原生 Codex 信任未通过（存在 untrusted / modified / 禁用 / 缺 config.toml trusted_hash 项），"
+                   "测试侧车一律不计；详见 native_trust_details.checked_hooks"), details
+
+
+def trust_codex_hooks_via_official_rpc(codex_home: Path, cwds: list[str] | None = None, timeout: float = 25.0) -> dict:
+    """Perform Codex's OFFICIAL native hook trust flow (identical to TUI `/hooks` approve action).
+
+    Uses `codex app-server` JSON-RPC `hooks/list` -> `config/batchWrite` writing
+    `hooks.state."<key>".trusted_hash = currentHash` and `enabled = true` into `config.toml`.
+    Never uses `--dangerously-bypass-hook-trust` and never writes test sidecar files.
+    """
+    exe = _find_codex_binary()
+    if not exe:
+        return {"ok": False, "error": "codex executable not found"}
+    ch = Path(codex_home).resolve()
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "CODEX_HOME")}
+    env["CODEX_HOME"] = str(ch)
+    env["PYTHONUTF8"] = "1"
+    env["RUST_LOG"] = "error"
+    argv = [exe, "app-server", "--listen", "stdio://"]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    import threading as _thr
+    inbox: list[dict] = []
+    lock = _thr.Lock()
+
+    def _reader():
+        try:
+            for raw_ln in proc.stdout:
+                s = raw_ln.decode("utf-8", "replace").strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        with lock:
+                            inbox.append(obj)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    _thr.Thread(target=_reader, daemon=True).start()
+
+    def _send(obj: dict) -> None:
+        proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _call(rid: int, method: str, params: dict, tmo: float = timeout) -> dict | None:
+        _send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        deadline = time.time() + tmo
+        while time.time() < deadline:
+            with lock:
+                for m in inbox:
+                    if m.get("id") == rid and ("result" in m or "error" in m):
+                        return m
+            if proc.poll() is not None:
+                return None
+            time.sleep(0.03)
+        return None
+
+    job_handle = _create_kill_job_for_pid(proc.pid)
+
+    out = {"ok": False, "before": [], "after": [], "batchWrite": None}
+    try:
+        _call(1, "initialize", {"clientInfo": {"name": "erp-hygiene-official-trust", "version": "1.0.0"}})
+        _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        r_hl1 = _call(2, "hooks/list", {"cwds": [str(c) for c in (cwds or [ch.parent])]})
+        if not r_hl1 or "result" not in r_hl1:
+            out["error"] = "hooks/list before failed"
+            return out
+        h1 = [h for e in (r_hl1["result"].get("data") or []) for h in (e.get("hooks") or [])]
+        out["before"] = [{k: h.get(k) for k in ("key", "eventName", "trustStatus", "enabled", "currentHash", "sourcePath")} for h in h1]
+        edits = []
+        for h in h1:
+            esc = str(h["key"]).replace("\\", "\\\\").replace('"', '\\"')
+            edits.append({"keyPath": f'hooks.state."{esc}".trusted_hash', "value": h["currentHash"], "mergeStrategy": "upsert"})
+            edits.append({"keyPath": f'hooks.state."{esc}".enabled', "value": True, "mergeStrategy": "upsert"})
+        r_bw = _call(3, "config/batchWrite", {"edits": edits, "reloadUserConfig": True})
+        out["batchWrite"] = (r_bw or {}).get("result") or (r_bw or {}).get("error")
+        r_hl2 = _call(4, "hooks/list", {"cwds": [str(c) for c in (cwds or [ch.parent])]})
+        h2 = [h for e in ((r_hl2 or {}).get("result", {}).get("data") or []) for h in (e.get("hooks") or [])]
+        out["after"] = [{k: h.get(k) for k in ("key", "eventName", "trustStatus", "enabled", "currentHash", "sourcePath")} for h in h2]
+        out["ok"] = bool(out["after"]) and all(h.get("trustStatus") == "trusted" for h in out["after"] if h.get("enabled") is not False)
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        return out
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        if job_handle is not None:
+            try:
+                import ctypes as _ct
+                _ct.windll.kernel32.CloseHandle(job_handle)
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        time.sleep(0.15)
+
+
+def _codex_trust_status(spec: dict, data: dict) -> tuple[object, str]:
+    status, note, _details = verify_codex_native_trust(spec, data, run_rpc=True)
+    return status, note
 
 
 def _read_invocation_journals_merged() -> dict:
@@ -803,6 +1289,7 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
         notes = []
         definition_digest = None
         qwen_errors = []
+        native_trust_details = None
 
         if kind in ("json", "codex-json", "qwen-json"):
             data = {}
@@ -856,8 +1343,10 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
                 if not configured:
                     approved_or_trusted = False
                 else:
-                    approved_or_trusted, tnote = _codex_trust_status(spec, data)
+                    approved_or_trusted, tnote, native_trust_details = verify_codex_native_trust(spec, data, run_rpc=True)
                     notes.append(tnote)
+                    if native_trust_details.get("test_sidecars_ignored"):
+                        notes.append(f"已显式忽略非官方测试信任侧车：{native_trust_details['test_sidecars_ignored']}（不作为批准依据）")
                     definition_digest = sorted(_codex_definition_hashes(data))[0] if _codex_definition_hashes(data) else None
             elif host == "qwen":
                 # Distinguish user-level (~/.qwen/settings.json) vs workspace project settings
@@ -992,6 +1481,7 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
                              "script_sha256": expected_script_sha,
                              "adapter_selftest": ad_summary,
                              "qwen_config_errors": qwen_errors if host == "qwen" else None,
+                             "native_trust_details": native_trust_details,
                          }))
 
     summary = {
