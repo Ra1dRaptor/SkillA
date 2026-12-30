@@ -1279,7 +1279,68 @@ def _extract_target_script_sha256(commands: list[str]) -> str | None:
     return None
 
 
-def status_report(only_existing_dirs: bool = False, home: Path | None = None, targets_override: list[dict] | None = None) -> dict:
+def _session_live_map_for_host(host: str, cfg_sha_now: str | None, expected_script_sha: str | None) -> dict[str, dict]:
+    """Return {session_id: latest_matching_host_live_event} for CURRENT config + script only.
+
+    Reads original on-disk journals (by_session.last_event, by_config last_event, recent_events).
+    Never mixes events from another session or from an old config/script digest.
+    """
+    sdir_base = _state_base()
+    cands = [sdir_base / "hook-invocations.json", sdir_base / "hygiene" / "hook-invocations.json"]
+    env_sd = os.environ.get("ERP_HYGIENE_STATE_DIR")
+    if env_sd and env_sd.strip():
+        cands.insert(0, Path(env_sd).expanduser() / "hook-invocations.json")
+    seen_files = set()
+    best: dict[str, dict] = {}
+    for p in cands:
+        pk = os.path.normcase(os.path.abspath(str(p)))
+        if pk in seen_files or not p.is_file():
+            continue
+        seen_files.add(pk)
+        doc = _read_sidecar(p) or {}
+        hdata = (doc.get("hosts") or {}).get(host) if isinstance(doc, dict) else None
+        hl = (hdata or {}).get("host_live") if isinstance(hdata, dict) else None
+        if not isinstance(hl, dict):
+            continue
+        pool = []
+        by_sess = hl.get("by_session") if isinstance(hl.get("by_session"), dict) else {}
+        for _k, bv in by_sess.items():
+            if isinstance(bv, dict) and isinstance(bv.get("last_event"), dict):
+                pool.append(bv["last_event"])
+        by_cfg = hl.get("by_config") if isinstance(hl.get("by_config"), dict) else {}
+        for _ck, cv in by_cfg.items():
+            if isinstance(cv, dict) and isinstance(cv.get("last_event"), dict):
+                pool.append(cv["last_event"])
+        if isinstance(hl.get("recent_events"), list):
+            pool.extend(r for r in hl["recent_events"] if isinstance(r, dict))
+        if isinstance(hl.get("last_event"), dict):
+            pool.append(hl["last_event"])
+        for ev in pool:
+            if ev.get("trigger_class") != "host_live":
+                continue
+            if cfg_sha_now and ev.get("config_sha256") != cfg_sha_now:
+                continue
+            if expected_script_sha and ev.get("script_sha256") != expected_script_sha:
+                continue
+            sid = ev.get("session_id")
+            if not isinstance(sid, str) or not sid.strip() or sid == "UNKNOWN":
+                continue
+            prev = best.get(sid)
+            try:
+                ts = float(ev.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            prev_ts = float(prev.get("timestamp") or 0) if prev else -1.0
+            if prev is None or ts >= prev_ts:
+                best[sid] = ev
+    return best
+
+
+def status_report(only_existing_dirs: bool = False, home: Path | None = None, targets_override: list[dict] | None = None,
+                  session_id: str | None = None, expected_session_id: str | None = None) -> dict:
+    if session_id and expected_session_id and str(session_id) != str(expected_session_id):
+        raise ValueError("session_id 与 expected_session_id 不一致，拒绝歧义会话选择")
+    sel_sid = str(session_id or expected_session_id) if (session_id or expected_session_id) else None
     specs = targets_override if targets_override is not None else target_specs(home=home)
     inv_hosts = _read_invocation_journals_merged()
     rows = []
@@ -1313,8 +1374,11 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
                 except (UnicodeDecodeError, ValueError):
                     parse_ok = False
             if not parse_ok:
-                rows.append(_row(host, p, False, False, False, "UNKNOWN", False, None, "FAIL", False,
-                                 host_dir_present, "配置文件 JSON 解析失败，状态不可信", {}))
+                rows.append(_row(host, p, False, False, False, "UNKNOWN", False, None, "UNVERIFIABLE", False,
+                                 host_dir_present, "配置文件 JSON 解析失败，状态不可信", {
+                                     "trial_session_id": sel_sid,
+                                     "unverified_reasons": ["config_json_parse_failed"],
+                                 }))
                 continue
             our_defs = _managed_defs_in_json(data, host)
             configured = bool(our_defs) and bool(hook_flag_check(raw, kind))
@@ -1436,59 +1500,82 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
             "scope": "adapter_selftest / 脚本直调自测记录：仅证明协议适配，不证明真实宿主已加载或触发，不计入 verified",
         }
 
-        live_match = False
-        chosen_live_ev = None
-        if isinstance(hl_block, dict):
-            by_cfg = hl_block.get("by_config") if isinstance(hl_block.get("by_config"), dict) else {}
-            exact_key = f"{cfg_sha_now}:{expected_script_sha}" if (cfg_sha_now and expected_script_sha) else None
-            if exact_key and isinstance(by_cfg.get(exact_key), dict) and isinstance(by_cfg[exact_key].get("last_event"), dict):
-                cand_ev = by_cfg[exact_key]["last_event"]
-                if cand_ev.get("trigger_class") == "host_live":
-                    chosen_live_ev = cand_ev
-                    live_match = True
-            if not live_match and isinstance(hl_block.get("last_event"), dict):
-                hl_ev = hl_block["last_event"]
-                script_ok = bool(expected_script_sha and hl_ev.get("script_sha256") == expected_script_sha)
-                cfg_ok = bool(cfg_sha_now and hl_ev.get("config_sha256") == cfg_sha_now)
-                if hl_ev.get("trigger_class") == "host_live" and script_ok and cfg_ok:
-                    chosen_live_ev = hl_ev
-                    live_match = True
-                elif hl_ev.get("trigger_class") == "host_live" and not by_cfg:
-                    notes.append(f"存在历史 host_live 触发但与当前配置/脚本摘要不匹配（script_match={script_ok}, config_match={cfg_ok}），属旧配置/旧脚本事件，不计当前 verified")
-
-        if live_match and chosen_live_ev is not None:
-            hl_block = {"last_event": chosen_live_ev}
+        # HYG-13 / GATE-03 current-trial binding: current trial triggering is evaluated ONLY for an
+        # explicitly selected trial session (session_id / --session-id). Same-config history from
+        # other sessions is reported in historical_observations and NEVER promotes current PASS.
+        sess_map = _session_live_map_for_host(host, cfg_sha_now, expected_script_sha)
+        other_sids = sorted(
+            (s for s in sess_map.keys() if s != sel_sid),
+            key=lambda s: float(sess_map[s].get("timestamp") or 0), reverse=True,
+        )
+        historical_observations = {
+            "observed_same_config_session_ids": other_sids[:16],
+            "same_config_session_count_excluding_selected": len(other_sids),
+            "proves_selected_trial_session": False,
+            "note": "同配置其它/历史会话触发仅作观察记录，不证明选定的当前试验会话已触发或已通过",
+        }
+        chosen_live_ev = sess_map.get(sel_sid) if sel_sid else None
+        live_match = chosen_live_ev is not None
+        if sel_sid:
+            session_scope = "selected_trial_session"
+            trial_session_id = sel_sid
+            if not live_match and other_sids:
+                notes.append(f"存在同配置其它会话历史触发（{len(other_sids)} 个会话），但选定当前试验会话尚未产生当前配置/脚本的原生触发，不计当次通过")
+        else:
+            session_scope = "unscoped_history_observation"
+            trial_session_id = None
+            notes.append("未指定当前试验会话（--session-id）：同配置历史触发仅作观察，不能据此判定当前试验 verified/PASS")
 
         if live_match:
             invoked = True
-            last_event = hl_block["last_event"]
+            last_event = chosen_live_ev
             loaded = True
         else:
             invoked = False
             last_event = None
-            loaded = "UNKNOWN"  # only host_live of current config/script proves loaded; adapter calls never prove it
-            if ad_summary["observed"] and not live_match:
-                notes.append("仅有脚本直调/适配器自测记录（adapter_selftest），不据此判定宿主 loaded/invoked/verified")
+            loaded = "UNKNOWN"  # only selected-session host_live of current config/script proves loaded
+            if ad_summary["observed"]:
+                notes.append("存在脚本直调/适配器自测记录（adapter_selftest），不据此判定宿主 loaded/invoked/verified")
 
         verified = bool(configured and enabled is True and approved_or_trusted is True
                         and loaded is True and invoked is True and isinstance(last_event, dict)
-                        and last_event.get("trigger_class") == "host_live")
+                        and last_event.get("trigger_class") == "host_live"
+                        and trial_session_id is not None
+                        and str(last_event.get("session_id")) == str(trial_session_id))
         if not configured:
             overall = "NOT_CONFIGURED"
-        elif any(v is False for v in (enabled, approved_or_trusted)) and not verified:
-            overall = "FAIL"
         elif verified:
             overall = "PASS"
         else:
-            overall = "UNVERIFIABLE"  # any UNKNOWN / unobserved dimension => never PASS
+            # Frozen three-state rule: untrusted / disabled / UNKNOWN loaded / unproven current trial => UNVERIFIABLE.
+            # Denial details are kept separately in unverified_reasons, never as overall=FAIL.
+            overall = "UNVERIFIABLE"
+
+        unverified_reasons = []
+        if not verified:
+            if not configured:
+                unverified_reasons.append("not_configured")
+            else:
+                if enabled is not True:
+                    unverified_reasons.append("not_enabled")
+                if approved_or_trusted is not True:
+                    unverified_reasons.append("not_trusted_or_trust_unknown")
+                if trial_session_id is None:
+                    unverified_reasons.append("trial_session_not_selected")
+                if loaded != True or not live_match:
+                    unverified_reasons.append("selected_trial_session_not_observed_live")
 
         rows.append(_row(host, p, configured, enabled, approved_or_trusted, loaded, invoked,
                          last_event, overall, verified, host_dir_present, "；".join(notes), {
                              "hygiene_hook_configured": configured,
-                             "active": verified,  # legacy 'active' now strictly equals verified (never true from config string)
+                             "active": verified,  # legacy 'active' now strictly equals verified
                              "definition_sha256": definition_digest,
                              "config_sha256": cfg_sha_now,
                              "script_sha256": expected_script_sha,
+                             "trial_session_id": trial_session_id,
+                             "session_scope": session_scope,
+                             "unverified_reasons": unverified_reasons,
+                             "historical_observations": historical_observations,
                              "adapter_selftest": ad_summary,
                              "qwen_config_errors": qwen_errors if host == "qwen" else None,
                              "native_trust_details": native_trust_details,
@@ -1506,7 +1593,9 @@ def status_report(only_existing_dirs: bool = False, home: Path | None = None, ta
         "targets": rows,
         "summary": summary,
         "overall_verified_pass": summary["pass"] == len(rows) and len(rows) > 0,
-        "gate03_rule": "UNKNOWN / 未实测字段一律不得计为 PASS；configured 字符串存在不等于 enabled/trusted/loaded/invoked/verified。",
+        "trial_session_id": sel_sid,
+        "session_scope": "selected_trial_session" if sel_sid else "unscoped_history_observation",
+        "gate03_rule": "UNKNOWN / 未实测字段一律不得计为 PASS；verified=True 必须绑定显式选定的当前试验会话 trial_session_id 且其自身有当前配置原生触发；未信任/UNKNOWN 整体输出 UNVERIFIABLE。",
     }
 
 
@@ -1631,6 +1720,8 @@ def main(argv=None) -> int:
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--session-id", "--session", "--trial-session-id", dest="session_id", default=None,
+                    help="显式指定当前宿主试验会话 ID（--status 时只统计该会话当前配置/脚本的原生触发；不指定则仅输出历史观察且不判 PASS）")
     ap.add_argument("--hosts", help="Comma-separated subset: workbuddy,codebuddy,codex,qwen,kimi")
     ap.add_argument("--scripts-dir", help="Directory containing session_hygiene.py (defaults to installer dir)")
     ap.add_argument("--include-missing-hosts", action="store_true", help="Create config even for hosts not present on machine")
@@ -1639,7 +1730,7 @@ def main(argv=None) -> int:
     if args.self_test:
         return _self_test()
     if args.status:
-        st = status_report(only_existing_dirs=not args.include_missing_hosts)
+        st = status_report(only_existing_dirs=not args.include_missing_hosts, session_id=args.session_id)
         print(json.dumps(st, ensure_ascii=False, indent=2))
         # status CLI exits 0 for report generation; JSON fields carry PASS/UNVERIFIABLE/FAIL truthfully
         return 0

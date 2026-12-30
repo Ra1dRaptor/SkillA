@@ -687,7 +687,103 @@ def hyg06_neg():
         sh.end_session("session-B-long-idle", "other-active-window-task")
         sw_end = sh.sweep_stale(now=time.time() + 100 * 3600)
         assert not db.exists() and sw_end["swept_count"] >= 1
-        return "active session B (>24h idle, no SessionEnd) survives sweeps & heartbeat race; swept after ended+grace"
+
+        # ---- HYG-06-sweep-lifecycle-consistency: 24h config kept, controlled clock boundaries,
+        # explicit revival rotates generation, concurrent renewal vs sweep linearizability ----
+        from unittest import mock as _mock
+        assert float(cfg.get("sweep_stale_hours") or 0) == 24.0, f"24h grace config must be retained unchanged: {cfg}"
+        t0 = 1800000000.0
+        with _mock.patch.object(sh, "_now", return_value=t0):
+            rb0 = sh.init_session("task-lc-boundary", "sess-lc-boundary", cfg=cfg)
+            d_b0 = Path(rb0["temp_dir"])
+            (d_b0 / "lc-sentinel.bin").write_bytes(b"lc-boundary-payload" * 16)
+            sh.end_session("sess-lc-boundary", "task-lc-boundary")
+        with _mock.patch.object(sh, "_now", return_value=t0 + 86399):
+            sw_b1 = sh.sweep_stale(now=None)
+        assert d_b0.is_dir() and (d_b0 / "lc-sentinel.bin").is_file(), f"86399s after end must NOT be swept: {sw_b1}"
+        with _mock.patch.object(sh, "_now", return_value=t0 + 86400):
+            sw_b2 = sh.sweep_stale(now=None)
+        assert not d_b0.exists(), f"86400s after end (24h config unchanged) must be swept: {sw_b2}"
+        b0_ev = [x for x in sw_b2["swept"] if x.get("lifecycle_evidence", {}).get("session_id") == "sess-lc-boundary"]
+        assert b0_ev and b0_ev[0]["lifecycle_evidence"]["grace_seconds_configured"] == 86400.0
+        assert b0_ev[0]["lifecycle_evidence"]["state_verified_in_commit_tx"] == "ended"
+        assert b0_ev[0]["lifecycle_evidence"]["ended_age_seconds_at_sweep"] == 86400.0
+        assert sw_b2["lifecycle_receipts_persisted"] is True and Path(sw_b2["lifecycle_receipt_file"]).is_file()
+
+        # Explicit revival after ended: generation MUST rotate (not reuse same generation), bytes preserved.
+        with _mock.patch.object(sh, "_now", return_value=t0):
+            rr0 = sh.init_session("task-lc-revive", "sess-lc-revive", cfg=cfg)
+            dr = Path(rr0["temp_dir"])
+            (dr / "rev-sentinel.bin").write_bytes(b"revive-precious-original-bytes" * 8)
+            sh.end_session("sess-lc-revive", "task-lc-revive")
+        gen_old = rr0["generation"]
+        with _mock.patch.object(sh, "_now", return_value=t0 + 48 * 3600):
+            rr1 = sh.init_session("task-lc-revive", "sess-lc-revive", cfg=cfg)
+        assert rr1["revived_from_ended"] is True and rr1["previous_generation"] == gen_old
+        assert rr1["generation"] != gen_old, f"ended->active revival must rotate generation, got same {gen_old}"
+        assert rr1["is_new"] is False and sh._valid_owner(dr, "sess-lc-revive") is not None
+        with _mock.patch.object(sh, "_now", return_value=t0 + 48 * 3600 + 100):
+            sw_r = sh.sweep_stale(now=None)
+        assert (dr / "rev-sentinel.bin").read_bytes() == b"revive-precious-original-bytes" * 8, "revived session bytes lost"
+        assert "sess-lc-revive" not in [x["lifecycle_evidence"]["session_id"] for x in sw_r["swept"]]
+
+        # Concurrent renewal (init_session on ended dir) vs sweep_stale linearizability: 12 races.
+        conc_races_ok = 0
+        for idx in range(12):
+            t_end = t0 + 100000 + idx * 100000
+            sid_r = f"sess-lc-race-{idx}"
+            tid_r = "task-lc-race"
+            with _mock.patch.object(sh, "_now", return_value=t_end):
+                ri = sh.init_session(tid_r, sid_r, cfg=cfg)
+                di = Path(ri["temp_dir"])
+                sentinel_bytes = f"race-sentinel-payload-{idx}".encode("utf-8") * 10
+                (di / "race-sentinel.bin").write_bytes(sentinel_bytes)
+                gen1 = ri["generation"]
+                sh.end_session(sid_r, tid_r)
+            barrier = threading.Barrier(2)
+            out_box, err_box = {}, []
+
+            def _do_revive():
+                try:
+                    with _mock.patch.object(sh, "_now", return_value=t_end + 48 * 3600):
+                        barrier.wait(timeout=15)
+                        out_box["init"] = sh.init_session(tid_r, sid_r, cfg=cfg)
+                except Exception as e:
+                    err_box.append(("init", repr(e)))
+
+            def _do_sweep():
+                try:
+                    barrier.wait(timeout=15)
+                    out_box["sweep"] = sh.sweep_stale(cfg=cfg, now=t_end + 48 * 3600)
+                except Exception as e:
+                    err_box.append(("sweep", repr(e)))
+
+            t1, t2 = threading.Thread(target=_do_revive), threading.Thread(target=_do_sweep)
+            t1.start(); t2.start(); t1.join(timeout=40); t2.join(timeout=40)
+            assert not err_box, f"concurrent renewal/sweep raised errors: {err_box}"
+            r_init = out_box["init"]
+            r_sw = out_box["sweep"]
+            swept_sids = [x["lifecycle_evidence"]["session_id"] for x in r_sw["swept"]]
+            if r_init["revived_from_ended"] is True:
+                # Renewal linearized BEFORE sweep commit: old bytes MUST survive and sweep must NOT report removing it
+                assert r_init["generation"] != gen1 and r_init["is_new"] is False
+                assert di.is_dir() and (di / "race-sentinel.bin").read_bytes() == sentinel_bytes, (
+                    f"raced revived session sentinel lost/corrupted at round {idx}"
+                )
+                assert sid_r not in swept_sids, f"revived active session was swept at round {idx}"
+                assert sh._valid_owner(di, sid_r)["generation"] == r_init["generation"]
+                conc_races_ok += 1
+            else:
+                # Sweep linearized first (legitimately removing stale gen1 ended dir); init then created a fresh namespace.
+                assert r_init["is_new"] is True and sid_r in swept_sids
+                assert r_init["generation"] != gen1 and di.is_dir() and sh._valid_owner(di, sid_r) is not None
+                (di / "post-renew-new.bin").write_bytes(b"new-incarnation-bytes")
+                sh.sweep_stale(cfg=cfg, now=t_end + 48 * 3600 + 3600)
+                assert (di / "post-renew-new.bin").is_file(), "post-sweep renewed namespace wrongly deleted by follow-up sweep"
+                conc_races_ok += 1
+        assert conc_races_ok == 12
+        return ("active session B (>24h idle, no SessionEnd) survives sweeps & heartbeat race; swept after ended+grace; "
+                "plus 24h config 86399/86400 boundary + revival generation rotation + 12/12 concurrent renewal-sweep linearizable races")
 
 
 @case("HYG-06-POS")
@@ -1298,7 +1394,7 @@ def hyg13_pos():
         # Step 1: untrusted BEFORE official approval -> official /hooks trust flow approves via config/batchWrite
         spec_c = {"host": "codex", "kind": "codex-json", "path": str(ch / "hooks.json"), "dir_marker": str(ch)}
         r_pre = hh.status_report(targets_override=[spec_c])["targets"][0]
-        assert r_pre["configured"] is True and r_pre["approved_or_trusted"] is not True and r_pre["verified"] is False and r_pre["overall"] != "PASS", r_pre
+        assert r_pre["configured"] is True and r_pre["approved_or_trusted"] is not True and r_pre["verified"] is False and r_pre["overall"] == "UNVERIFIABLE", r_pre
 
         tr = hh.trust_codex_hooks_via_official_rpc(ch, cwds=[str(wd)])
         assert tr["ok"], tr
@@ -1317,14 +1413,45 @@ def hyg13_pos():
         assert any("SessionStart" in ln and "Completed" in ln for ln in stderr_lines), run_res["stderr"][-800:]
         assert not any("SessionStart Failed" in ln for ln in stderr_lines), run_res["stderr"][-800:]
 
-        st = hh.status_report(targets_override=[spec_c])
+        # Current-trial session binding: unscoped (history-only) query must NOT report current PASS;
+        # an explicitly selected but not-yet-triggered trial session must be UNVERIFIABLE.
+        j_doc_a = json.loads((state_d / "hook-invocations.json").read_text("utf-8"))
+        sid_a = j_doc_a["hosts"]["codex"]["host_live"]["last_event"]["session_id"]
+        row_unscoped = hh.status_report(targets_override=[spec_c])["targets"][0]
+        assert row_unscoped["verified"] is False and row_unscoped["overall"] == "UNVERIFIABLE" and row_unscoped["trial_session_id"] is None, row_unscoped
+        assert row_unscoped["historical_observations"]["same_config_session_count_excluding_selected"] >= 1, row_unscoped
+        row_notrun = hh.status_report(targets_override=[spec_c], session_id="sess-trial-B-not-started-yet")["targets"][0]
+        assert row_notrun["verified"] is False and row_notrun["overall"] == "UNVERIFIABLE" and row_notrun["trial_session_id"] == "sess-trial-B-not-started-yet", row_notrun
+
+        st = hh.status_report(targets_override=[spec_c], session_id=sid_a)
         row = st["targets"][0]
         target_script_sha = hashlib.sha256(script_c.read_bytes()).hexdigest()
         assert (row["configured"] is True and row["enabled"] is True and row["approved_or_trusted"] is True
                 and row["loaded"] is True and row["invoked"] is True and row["verified"] is True
                 and row["overall"] == "PASS" and isinstance(row["last_event"], dict)
+                and row["trial_session_id"] == sid_a and row["last_event"]["session_id"] == sid_a
                 and row["last_event"]["trigger_class"] == "host_live"
                 and row["last_event"]["script_sha256"] == target_script_sha), row
+
+        # Second real native Codex session B on the SAME config & script: per-session status isolation.
+        run_b = hh.run_subprocess_with_job(
+            [codex_exe, "exec", "--skip-git-repo-check", "-C", str(wd), "-c", "model_reasoning_effort=low", "Reply with exactly: PONG-B"],
+            env=env_sub, cwd=str(wd), timeout=35, log_dir=b / "codex-run-logs", name="cx-exec-native-trusted-B",
+        )
+        assert any("SessionStart" in ln and "Completed" in ln for ln in run_b["stderr"].splitlines()), run_b["stderr"][-800:]
+        j_doc_b = json.loads((state_d / "hook-invocations.json").read_text("utf-8"))
+        by_sess_b = j_doc_b["hosts"]["codex"]["host_live"].get("by_session") or {}
+        sids_b_set = set(by_sess_b.keys()) - {sid_a, "_no_session"}
+        assert len(sids_b_set) >= 1, f"second native session id not found in journal by_session: {list(by_sess_b.keys())}"
+        sid_b = sorted(sids_b_set, key=lambda s: float((by_sess_b[s].get("last_event") or {}).get("timestamp") or 0))[-1]
+        assert sid_b != sid_a
+        row_b_sel = hh.status_report(targets_override=[spec_c], session_id=sid_b)["targets"][0]
+        assert row_b_sel["verified"] is True and row_b_sel["overall"] == "PASS" and row_b_sel["trial_session_id"] == sid_b
+        assert row_b_sel["last_event"]["session_id"] == sid_b
+        assert sid_b not in row_b_sel["historical_observations"]["observed_same_config_session_ids"]
+        assert sid_a in row_b_sel["historical_observations"]["observed_same_config_session_ids"], row_b_sel["historical_observations"]
+        row_a_recheck = hh.status_report(targets_override=[spec_c], session_id=sid_a)["targets"][0]
+        assert row_a_recheck["last_event"]["session_id"] == sid_a, "session A status must remain bound to A, not B"
 
         # Step 3: Chain-hop classification assertions
         assert sh._classify_trigger_from_chain([{"name": "python.exe"}, {"name": "bash.exe"}, {"name": "python.exe"}, {"name": "WorkBuddy-app.exe"}], "workbuddy")[0] == "adapter_selftest"
@@ -1338,11 +1465,11 @@ def hyg13_pos():
         data = json.loads((ch / "hooks.json").read_text("utf-8"))
         data["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 99
         (ch / "hooks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-        st2 = hh.status_report(targets_override=[spec_c])
+        st2 = hh.status_report(targets_override=[spec_c], session_id=sid_a)
         row2 = st2["targets"][0]
         assert row2["approved_or_trusted"] is False and row2["verified"] is False, row2
-        assert row2["loaded"] == "UNKNOWN" and row2["invoked"] is False and row2["overall"] != "PASS", row2
-        return f"official config/batchWrite native trust + real codex.exe NO-bypass trigger -> PASS (session={row['last_event']['session_id'][:8]}…); modified config -> trusted=False, verified=False, loaded=UNKNOWN"
+        assert row2["loaded"] == "UNKNOWN" and row2["invoked"] is False and row2["overall"] == "UNVERIFIABLE", row2
+        return f"official config/batchWrite native trust + real codex.exe NO-bypass trigger -> PASS (session={row['last_event']['session_id'][:8]}…); A/B bound separately (B={sid_b[:8]}…), unscoped/unrun=UNVERIFIABLE; modified config -> trusted=False, verified=False, loaded=UNKNOWN, overall=UNVERIFIABLE"
 
 
 # ---------------------------------------------------------------------------

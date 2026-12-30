@@ -666,10 +666,10 @@ def test_host_gate_fake100_crash_and_tamper():
     cfg_file = w_tmp / "settings.json"
     cfg_file.write_text("{}", encoding="utf-8")
     es_real = {"journal_path": str(j_p), "script_path": str(s_dst), "candidate_zip_path": str(zip_p),
-               "candidate_sha256": zip_sha, "config_toml_path": str(cfg_file)}
+               "candidate_sha256": zip_sha, "config_toml_path": str(cfg_file), "trial_session_id": le_wb["session_id"]}
     row_real = {"host": "workbuddy", "configured": True, "enabled": True, "approved_or_trusted": True,
                 "loaded": True, "invoked": True, "verified": True, "last_event": le_wb, "overall": "PASS",
-                "evidence_source": es_real}
+                "trial_session_id": le_wb["session_id"], "evidence_source": es_real}
     plan_g3 = {"strict_gates": True, "items": {"GATE-03": "x"}}
     ok_live, live_res = False, None
     roundtrip_ok = False
@@ -705,6 +705,31 @@ def test_host_gate_fake100_crash_and_tamper():
     check("gate03-minimal-delta-and-fake-last-event-rejected-live-accepted",
           all(v[0] for v in sc_results.values()) and ok_live and roundtrip_ok and all(es_neg_checks.values()),
           {"schema_neg": sc_results, "live_ok": ok_live, "roundtrip_ok": roundtrip_ok, "source_neg": es_neg_checks})
+
+    # HYG-13 / GATE-03 current-trial envelope & frozen UNVERIFIABLE tristate (Codex rev7 closure additions)
+    row_no_ts = {k: v for k, v in row_real.items() if k != "trial_session_id"}
+    row_no_ts["evidence_source"] = {k: v for k, v in es_real.items() if k != "trial_session_id"}
+    trial_checks = {
+        "missing_trial_session_id_rejected": _refuses(row_no_ts)[0],
+        "history_only_A_claimed_as_trial_B_rejected": _refuses(dict(row_real, trial_session_id="sess-trial-B-not-run"))[0],
+        "row_vs_report_trial_id_conflict_rejected": _refuses(dict(row_real, trial_session_id=le_wb["session_id"]),
+                                                             {"trial_session_id": "other-trial-top-id"})[0],
+        "forged_event_session_for_trial_B_not_in_journal_rejected": _refuses(
+            dict(row_real, trial_session_id="sess-wb-trial-B-new", last_event=dict(le_wb, session_id="sess-wb-trial-B-new")))[0],
+        "configured_untrusted_overall_FAIL_rejected_by_release_gate": _refuses(
+            {"host": "codex", "configured": True, "enabled": True, "approved_or_trusted": False, "loaded": "UNKNOWN",
+             "invoked": False, "verified": False, "last_event": None, "overall": "FAIL"})[0],
+        "configured_untrusted_UNVERIFIABLE_accepted": (
+            finding_gate.validate_host_gate_report(
+                w_tmp, {"strict_gates": True, "items": {"GATE-03": "x"}},
+                {"host_gate_report": {"hosts": [{"host": "codex", "configured": True, "enabled": True,
+                                                "approved_or_trusted": False, "loaded": "UNKNOWN", "invoked": False,
+                                                "verified": False, "last_event": None, "overall": "UNVERIFIABLE"}]}}
+            )["summary"]["unverifiable"] == 1
+        ),
+    }
+    check("gate03-current-trial-session-binding-and-unverifiable-tristate",
+          all(trial_checks.values()), trial_checks)
     shutil.rmtree(w_tmp, ignore_errors=True)
 
     # 2) Fake 100% + open finding ledger across quality.view, progress_view, task_guard.decision

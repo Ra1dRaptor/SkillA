@@ -187,11 +187,68 @@ def _is_reparse(p: Path) -> bool:
     return bool(attrs & REPARSE_ATTR) or stat.S_ISLNK(st.st_mode)
 
 
+# Module-level dedicated WinDLL instance and single Structure types: NEVER mutate shared
+# ctypes.windll.kernel32 FuncPtr argtypes inside functions (writing shared argtypes per call with
+# per-call local Structure classes causes cross-thread type mismatch under concurrent calls).
+_K32_SAFE = None
+_BY_HANDLE_INFO_T = None
+_PROC_ENTRY32W_T = None
+if os.name == "nt":
+    import ctypes as _ct_w
+    from ctypes import wintypes as _wt_w
+
+    class _WinFiletimeT(_ct_w.Structure):
+        _fields_ = [("dwLowDateTime", _wt_w.DWORD), ("dwHighDateTime", _wt_w.DWORD)]
+
+    class _ByHandleInfoStruct(_ct_w.Structure):
+        _fields_ = [
+            ("dwFileAttributes", _wt_w.DWORD),
+            ("ftCreationTime", _WinFiletimeT), ("ftLastAccessTime", _WinFiletimeT), ("ftLastWriteTime", _WinFiletimeT),
+            ("dwVolumeSerialNumber", _wt_w.DWORD), ("nFileSizeHigh", _wt_w.DWORD), ("nFileSizeLow", _wt_w.DWORD),
+            ("nNumberOfLinks", _wt_w.DWORD), ("nFileIndexHigh", _wt_w.DWORD), ("nFileIndexLow", _wt_w.DWORD),
+        ]
+
+    class _ProcEntry32WStruct(_ct_w.Structure):
+        _fields_ = [
+            ("dwSize", _wt_w.DWORD), ("cntUsage", _wt_w.DWORD),
+            ("th32ProcessID", _wt_w.DWORD), ("th32DefaultHeapID", _ct_w.c_size_t),
+            ("th32ModuleID", _wt_w.DWORD), ("cntThreads", _wt_w.DWORD),
+            ("th32ParentProcessID", _wt_w.DWORD), ("pcPriClassBase", _wt_w.LONG),
+            ("dwFlags", _wt_w.DWORD), ("szExeFile", _wt_w.WCHAR * 260),
+        ]
+
+    _BY_HANDLE_INFO_T = _ByHandleInfoStruct
+    _PROC_ENTRY32W_T = _ProcEntry32WStruct
+    _K32_SAFE = _ct_w.WinDLL("kernel32", use_last_error=True)
+    _K32_SAFE.CreateFileW.restype = _wt_w.HANDLE
+    _K32_SAFE.CreateFileW.argtypes = [_wt_w.LPCWSTR, _wt_w.DWORD, _wt_w.DWORD, _wt_w.LPVOID,
+                                     _wt_w.DWORD, _wt_w.DWORD, _wt_w.HANDLE]
+    _K32_SAFE.GetFileInformationByHandle.argtypes = [_wt_w.HANDLE, _ct_w.POINTER(_ByHandleInfoStruct)]
+    _K32_SAFE.GetFileInformationByHandle.restype = _wt_w.BOOL
+    _K32_SAFE.GetFileInformationByHandleEx.argtypes = [_wt_w.HANDLE, _ct_w.c_int, _wt_w.LPVOID, _wt_w.DWORD]
+    _K32_SAFE.GetFileInformationByHandleEx.restype = _wt_w.BOOL
+    _K32_SAFE.GetFinalPathNameByHandleW.argtypes = [_wt_w.HANDLE, _wt_w.LPWSTR, _wt_w.DWORD, _wt_w.DWORD]
+    _K32_SAFE.GetFinalPathNameByHandleW.restype = _wt_w.DWORD
+    _K32_SAFE.CloseHandle.argtypes = [_wt_w.HANDLE]
+    _K32_SAFE.CloseHandle.restype = _wt_w.BOOL
+    _K32_SAFE.CreateToolhelp32Snapshot.argtypes = [_wt_w.DWORD, _wt_w.DWORD]
+    _K32_SAFE.CreateToolhelp32Snapshot.restype = _wt_w.HANDLE
+    _K32_SAFE.Process32FirstW.argtypes = [_wt_w.HANDLE, _ct_w.POINTER(_ProcEntry32WStruct)]
+    _K32_SAFE.Process32FirstW.restype = _wt_w.BOOL
+    _K32_SAFE.Process32NextW.argtypes = [_wt_w.HANDLE, _ct_w.POINTER(_ProcEntry32WStruct)]
+    _K32_SAFE.Process32NextW.restype = _wt_w.BOOL
+    _K32_SAFE.OpenProcess.argtypes = [_wt_w.DWORD, _wt_w.BOOL, _wt_w.DWORD]
+    _K32_SAFE.OpenProcess.restype = _wt_w.HANDLE
+    _K32_SAFE.QueryFullProcessImageNameW.argtypes = [_wt_w.HANDLE, _wt_w.DWORD, _wt_w.LPWSTR, _ct_w.POINTER(_wt_w.DWORD)]
+    _K32_SAFE.QueryFullProcessImageNameW.restype = _wt_w.BOOL
+
+
 def _win_handle_identity(p: Path):
     """Open path WITHOUT following reparse points; return (volume_serial, file_id, final_path, is_reparse, is_dir)."""
     import ctypes
     from ctypes import wintypes
-    k32 = ctypes.windll.kernel32
+    k32 = _K32_SAFE
+    BY_HANDLE_FILE_INFORMATION = _BY_HANDLE_INFO_T
     FILE_SHARE_READ = 0x1
     FILE_SHARE_WRITE = 0x2
     FILE_SHARE_DELETE = 0x4
@@ -199,25 +256,6 @@ def _win_handle_identity(p: Path):
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     FILE_READ_ATTRIBUTES = 0x80
-
-    class FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-    class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", FILETIME), ("ftLastAccessTime", FILETIME), ("ftLastWriteTime", FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD), ("nFileSizeHigh", wintypes.DWORD), ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD), ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD),
-        ]
-
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(BY_HANDLE_FILE_INFORMATION)]
-    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
     flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
     h = k32.CreateFileW(native_path(p), FILE_READ_ATTRIBUTES,
@@ -497,6 +535,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # HYG-06 lifecycle generation binding: sessions row records the exact namespace generation
+    # of the active lifecycle incarnation so sweep_stale can CAS-check it before removal.
+    _scols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "namespace_generation" not in _scols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN namespace_generation TEXT")
 
 
 def _atomic_json(path: Path, data) -> None:
@@ -821,24 +864,25 @@ def heartbeat(session_id: str, task_id: str | None = None, host: str = "unknown"
 
 def end_session(session_id: str, task_id: str | None = None) -> dict:
     now = _now()
-    conn = _connect_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if task_id:
-            cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND task_id=?",
-                               (now, str(session_id), str(task_id)))
-            n = cur.rowcount
-        else:
-            cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND state!='ended'",
-                               (now, str(session_id)))
-            n = cur.rowcount
-        conn.commit()
-        return {"session_id": session_id, "task_id": task_id, "ended_count": n, "ended_at": now}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _lifecycle_lock():
+        conn = _connect_db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if task_id:
+                cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND task_id=?",
+                                   (now, str(session_id), str(task_id)))
+                n = cur.rowcount
+            else:
+                cur = conn.execute("UPDATE sessions SET state='ended', ended_at=? WHERE session_id=? AND state!='ended'",
+                                   (now, str(session_id)))
+                n = cur.rowcount
+            conn.commit()
+            return {"session_id": session_id, "task_id": task_id, "ended_count": n, "ended_at": now}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: dict | None = None, host: str = "unknown") -> dict:
@@ -859,61 +903,95 @@ def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: d
     now = _now()
     norm_root = os.path.normcase(os.path.abspath(str(d)))
 
-    conn = _connect_db()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if os.path.lexists(native_path(d)):
-            if _is_reparse(d):
-                raise ValueError(f"命名空间目录为 reparse，拒绝重用：{d}")
-            existing = _valid_owner(d, session_id)
-            if not existing or existing.get("task_id") != task_id or existing.get("session_id") != session_id:
-                raise ValueError(f"命名空间碰撞或目录非本任务持有，拒绝重用：{d} (expected task={task_id}, session={session_id})")
-            token = existing["owner_token"]
-            generation = existing["generation"]
-            is_new = False
-        else:
-            os.mkdir(native_path(d))
-            ident = _handle_identity(d)
-            if ident["is_reparse"]:
-                raise ValueError("新建命名空间目录为 reparse")
-            token = uuid.uuid4().hex
-            generation = uuid.uuid4().hex[:16]
-            created_at = now
-            unsigned = {
-                "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "session-temp",
-                "owner_token": token, "task_id": str(task_id), "session_id": str(session_id),
-                "generation": generation, "created_at": created_at,
-                "root": norm_root, "root_final_path": ident["final_path"],
-                "root_volume": str(ident["volume"]), "root_file_id": str(ident["file_id"]),
-                "quota_bytes": quota_bytes,
-            }
-            owner_doc = {**unsigned, "mac": _sign_payload(unsigned)}
-            _atomic_json(_owner_path(d), owner_doc)
-            if _read_json(_owner_path(d)) != owner_doc:
-                raise RuntimeError("owner marker 写后读回不一致")
-            conn.execute(
-                "INSERT INTO namespaces(owner_token, mac, task_id, session_id, norm_root, volume, file_id, final_path, generation, created_at, quota_bytes, kind) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (token, owner_doc["mac"], str(task_id), str(session_id), norm_root, str(ident["volume"]),
-                 str(ident["file_id"]), ident["final_path"], generation, created_at, quota_bytes, "session-temp"),
-            )
-            is_new = True
-        # Explicit init/rebind revives a previously ended lease into a fresh active lifecycle for THIS (session, task).
-        conn.execute(
-            "UPDATE sessions SET state='active', ended_at=NULL, last_heartbeat=?, lease_expires_at=?, lease_ttl=? "
-            "WHERE session_id=? AND task_id=? AND state='ended'",
-            (now, now + lease_ttl, lease_ttl, str(session_id), str(task_id)),
-        )
-        _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
-        conn.commit()
-    except Exception:
+    revived_from_ended = False
+    prev_generation = None
+    with _lifecycle_lock():
+        conn = _connect_db()
         try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        conn.close()
+            conn.execute("BEGIN IMMEDIATE")
+            if os.path.lexists(native_path(d)):
+                if _is_reparse(d):
+                    raise ValueError(f"命名空间目录为 reparse，拒绝重用：{d}")
+                existing = _valid_owner(d, session_id)
+                if not existing or existing.get("task_id") != task_id or existing.get("session_id") != session_id:
+                    raise ValueError(f"命名空间碰撞或目录非本任务持有，拒绝重用：{d} (expected task={task_id}, session={session_id})")
+                token = existing["owner_token"]
+                generation = existing["generation"]
+                is_new = False
+            else:
+                os.mkdir(native_path(d))
+                ident = _handle_identity(d)
+                if ident["is_reparse"]:
+                    raise ValueError("新建命名空间目录为 reparse")
+                token = uuid.uuid4().hex
+                generation = uuid.uuid4().hex[:16]
+                created_at = now
+                unsigned = {
+                    "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "session-temp",
+                    "owner_token": token, "task_id": str(task_id), "session_id": str(session_id),
+                    "generation": generation, "created_at": created_at,
+                    "root": norm_root, "root_final_path": ident["final_path"],
+                    "root_volume": str(ident["volume"]), "root_file_id": str(ident["file_id"]),
+                    "quota_bytes": quota_bytes,
+                }
+                owner_doc = {**unsigned, "mac": _sign_payload(unsigned)}
+                _atomic_json(_owner_path(d), owner_doc)
+                if _read_json(_owner_path(d)) != owner_doc:
+                    raise RuntimeError("owner marker 写后读回不一致")
+                conn.execute(
+                    "INSERT INTO namespaces(owner_token, mac, task_id, session_id, norm_root, volume, file_id, final_path, generation, created_at, quota_bytes, kind) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (token, owner_doc["mac"], str(task_id), str(session_id), norm_root, str(ident["volume"]),
+                     str(ident["file_id"]), ident["final_path"], generation, created_at, quota_bytes, "session-temp"),
+                )
+                is_new = True
+            # Explicit init/rebind revives a previously ended lease into a NEW active lifecycle incarnation.
+            # Under the shared lifecycle fence: rotate generation (owner_doc + namespaces ledger atomically
+            # in this connection before commit) and bind sessions.namespace_generation to the new generation.
+            srow = conn.execute("SELECT state FROM sessions WHERE session_id=? AND task_id=?",
+                                (str(session_id), str(task_id))).fetchone()
+            if (not is_new) and srow and srow["state"] == "ended":
+                revived_from_ended = True
+                prev_generation = generation
+                generation = uuid.uuid4().hex[:16]
+                id_now = _handle_identity(d)
+                unsigned = {
+                    "schema": OWNER_SCHEMA, "version": OWNER_SCHEMA, "kind": "session-temp",
+                    "owner_token": token, "task_id": str(task_id), "session_id": str(session_id),
+                    "generation": generation, "created_at": existing.get("created_at", now),
+                    "root": norm_root, "root_final_path": id_now["final_path"],
+                    "root_volume": str(id_now["volume"]), "root_file_id": str(id_now["file_id"]),
+                    "quota_bytes": int(existing.get("quota_bytes") or quota_bytes),
+                }
+                owner_doc = {**unsigned, "mac": _sign_payload(unsigned)}
+                _atomic_json(_owner_path(d), owner_doc)
+                if _read_json(_owner_path(d)) != owner_doc:
+                    raise RuntimeError("续接复活 owner marker 写后读回不一致")
+                # Same-connection UPDATE so pre-commit reads on this conn see consistent namespace_generation;
+                # no cross-connection _valid_owner() call is made until after commit.
+                conn.execute(
+                    "UPDATE namespaces SET generation=?, mac=?, final_path=? WHERE owner_token=?",
+                    (generation, owner_doc["mac"], id_now["final_path"], token),
+                )
+            conn.execute(
+                "UPDATE sessions SET state='active', ended_at=NULL, last_heartbeat=?, lease_expires_at=?, lease_ttl=?, namespace_generation=? "
+                "WHERE session_id=? AND task_id=? AND state='ended'",
+                (now, now + lease_ttl, lease_ttl, generation, str(session_id), str(task_id)),
+            )
+            conn.execute(
+                "UPDATE sessions SET namespace_generation=? WHERE session_id=? AND task_id=?",
+                (generation, str(session_id), str(task_id)),
+            )
+            _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     if work is not None:
         w = Path(os.path.abspath(str(work)))
@@ -927,6 +1005,7 @@ def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: d
         "temp_dir": str(d), "owner_token": token, "generation": generation, "is_new": is_new,
         "archive_root": cfg.get("archive_root"), "temp_quota_bytes": quota_bytes,
         "quota_mode": "api-enforced (write_temp_file); unintercepted host writes UNVERIFIABLE",
+        "revived_from_ended": bool(revived_from_ended), "previous_generation": prev_generation,
     }
 
 
@@ -1181,7 +1260,7 @@ def _win_allocated_and_links(p: Path) -> tuple[int, int]:
     """Return (allocation_size_bytes, number_of_links) via GetFileInformationByHandleEx(FileStandardInfo)."""
     import ctypes
     from ctypes import wintypes
-    k32 = ctypes.windll.kernel32
+    k32 = _K32_SAFE
     FILE_SHARE_READ = 0x1
     FILE_SHARE_WRITE = 0x2
     FILE_SHARE_DELETE = 0x4
@@ -1189,11 +1268,6 @@ def _win_allocated_and_links(p: Path) -> tuple[int, int]:
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
     h = k32.CreateFileW(native_path(p), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None)
     invalid = wintypes.HANDLE(-1).value
@@ -2418,6 +2492,7 @@ def closeout(work: Path, task_id: str | None = None, session_id: str | None = No
 
 def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_ids: set[str] | None = None) -> dict:
     cfg = cfg if cfg is not None else (load_config() or {})
+    now_arg_supplied = now is not None
     now = _now() if now is None else float(now)
     max_age = float(cfg.get("sweep_stale_hours") or DEFAULT_STALE_HOURS) * 3600
     keep_sids = {str(s) for s in (keep_session_ids or set())}
@@ -2434,6 +2509,26 @@ def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_
     swept, failed_sweeps = [], []
     unowned_skipped, kept = 0, 0
     kept_details = []
+    lifecycle_receipts = []
+    receipt_log_path = _state_dir() / "sweep-lifecycle-receipts.jsonl"
+    norm_key = lambda p: os.path.normcase(os.path.abspath(str(p)))
+
+    def _classify_retained(row, ch, sid, tid, extra_reason=None, tag_override=None):
+        nonlocal kept
+        kept += 1
+        if extra_reason:
+            reason, tag = extra_reason, (tag_override or "lifecycle-recheck-retained")
+        elif row and row["state"] == "active" and now < float(row["lease_expires_at"]):
+            reason, tag = "session still active / lease valid", "active-lease"
+        elif row and row["state"] == "ended":
+            reason, tag = "session ended but grace period not yet elapsed -> retained", "ended-grace-pending"
+        elif row and row["state"] == "active":
+            reason, tag = "lease expired without trustworthy SessionEnd (lease-expired-unobservable) -> retained", "lease-expired-unobservable"
+        else:
+            reason, tag = "no trustworthy SessionEnd receipt or lease state unobservable -> retained", "no-trustworthy-ended"
+        kept_details.append({"path": str(ch), "session_id": sid, "task_id": tid, "reason": reason,
+                             "lease_status_tag": tag})
+
     for base in roots:
         if not base.is_dir() or _is_reparse(base):
             continue
@@ -2446,54 +2541,115 @@ def sweep_stale(cfg: dict | None = None, now: float | None = None, keep_session_
                 continue
             sid = str(owner.get("session_id"))
             tid = str(owner.get("task_id"))
-            conn = _connect_db()
-            try:
-                row = conn.execute("SELECT state, ended_at, lease_expires_at, last_heartbeat FROM sessions WHERE session_id=? AND task_id=?",
-                                   (sid, tid)).fetchone()
-            finally:
-                conn.close()
             if sid in keep_sids:
                 kept += 1
                 kept_details.append({"path": str(ch), "session_id": sid, "reason": "in explicit keep_session_ids"})
                 continue
-            if row and row["state"] == "ended" and row["ended_at"] is not None and (now - float(row["ended_at"])) >= max_age:
-                space_before = measure_space(ch)
-                rep = remove_tree_report(ch)
-                if rep["ok"] and not rep["exists_after"]:
-                    swept.append({"path": str(ch), "files": rep["files_removed"],
-                                  "logical_bytes": space_before["logical_bytes"],
-                                  "allocated_bytes": space_before["allocated_bytes"] if space_before["allocated_status"] == "OK" else None})
-                    try:
-                        conn = _connect_db()
-                        conn.execute("DELETE FROM namespaces WHERE norm_root=?", (os.path.normcase(os.path.abspath(str(ch))),))
+            conn0 = _connect_db()
+            try:
+                row0 = conn0.execute("SELECT state, ended_at, lease_expires_at FROM sessions WHERE session_id=? AND task_id=?",
+                                     (sid, tid)).fetchone()
+            finally:
+                conn0.close()
+            # Non-eligible candidates are retained immediately without entering the removal critical section.
+            if not (row0 and row0["state"] == "ended" and row0["ended_at"] is not None
+                    and (now - float(row0["ended_at"])) >= max_age):
+                _classify_retained(row0, ch, sid, tid)
+                continue
+
+            # HYG-06 critical section: shared cross-process lifecycle fence shared with init_session/end_session.
+            # State, ended_at CAS, namespace generation, owner HMAC ledger and directory file identity are ALL
+            # re-verified INSIDE the fence right before physical removal, and removal runs under the fence.
+            with _lifecycle_lock():
+                owner2 = _valid_owner(ch, sid)
+                if (owner2 is None or owner2.get("kind") != "session-temp"
+                        or owner2.get("generation") != owner.get("generation")
+                        or owner2.get("owner_token") != owner.get("owner_token")):
+                    _classify_retained(row0, ch, sid, tid,
+                                       extra_reason="namespace owner/generation/identity changed before commit -> retained")
+                    continue
+                conn = _connect_db()
+                in_tx = False
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    in_tx = True
+                    row = conn.execute(
+                        "SELECT state, ended_at, lease_expires_at, namespace_generation FROM sessions WHERE session_id=? AND task_id=?",
+                        (sid, tid)).fetchone()
+                    still_ended_same_incarnation = bool(
+                        row and row["state"] == "ended" and row["ended_at"] is not None
+                        and float(row["ended_at"]) == float(row0["ended_at"])
+                        and (now - float(row["ended_at"])) >= max_age
+                        and (row["namespace_generation"] is None
+                             or str(row["namespace_generation"]) == str(owner2["generation"]))
+                    )
+                    if not still_ended_same_incarnation:
+                        conn.rollback()
+                        in_tx = False
+                        _classify_retained(row, ch, sid, tid,
+                                           extra_reason="ended state/generation invalidated at commit time (concurrent renewal/revival) -> retained")
+                        continue
+                    space_before = measure_space(ch)
+                    rep = remove_tree_report(ch)
+                    if rep["ok"] and not rep["exists_after"]:
+                        conn.execute("DELETE FROM namespaces WHERE norm_root=?", (norm_key(ch),))
                         conn.commit()
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
-                else:
-                    failed_sweeps.append({"path": str(ch), "errors": rep["errors"]})
-            else:
-                kept += 1
-                if row and row["state"] == "active" and now < float(row["lease_expires_at"]):
-                    reason = "session still active / lease valid"
-                    lease_status_tag = "active-lease"
-                elif row and row["state"] == "ended":
-                    reason = "session ended but grace period not yet elapsed -> retained"
-                    lease_status_tag = "ended-grace-pending"
-                elif row and row["state"] == "active":
-                    reason = "lease expired without trustworthy SessionEnd (lease-expired-unobservable) -> retained"
-                    lease_status_tag = "lease-expired-unobservable"
-                else:
-                    reason = "no trustworthy SessionEnd receipt or lease state unobservable -> retained"
-                    lease_status_tag = "no-trustworthy-ended"
-                kept_details.append({"path": str(ch), "session_id": sid, "task_id": tid, "reason": reason,
-                                     "lease_status_tag": lease_status_tag})
+                        in_tx = False
+                        life_ev = {
+                            "session_id": sid, "task_id": tid,
+                            "state_verified_in_commit_tx": "ended",
+                            "initial_scan_ended_at": float(row0["ended_at"]),
+                            "commit_rechecked_ended_at": float(row["ended_at"]),
+                            "generation_verified": str(owner2["generation"]),
+                            "root_volume": str(owner2.get("root_volume")),
+                            "root_file_id": str(owner2.get("root_file_id")),
+                            "grace_seconds_configured": max_age,
+                            "ended_age_seconds_at_sweep": float(now - float(row["ended_at"])),
+                            "sweep_reference_time": now,
+                            "now_arg_supplied": now_arg_supplied,
+                            "clock_basis": "explicit_now_parameter_or_patched_clock" if now_arg_supplied else "system_now_call",
+                            "lock_protocol": "shared-lifecycle-fence(lifecycle.fence.lock)+BEGIN-IMMEDIATE-recheck",
+                        }
+                        swept.append({"path": str(ch), "files": rep["files_removed"],
+                                      "logical_bytes": space_before["logical_bytes"],
+                                      "allocated_bytes": space_before["allocated_bytes"] if space_before["allocated_status"] == "OK" else None,
+                                      "lifecycle_evidence": life_ev})
+                        lifecycle_receipts.append(life_ev)
+                    else:
+                        conn.rollback()
+                        in_tx = False
+                        failed_sweeps.append({"path": str(ch), "errors": rep["errors"]})
+                except Exception as exc:
+                    if in_tx:
+                        try:
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                    failed_sweeps.append({"path": str(ch), "errors": [f"{type(exc).__name__}: {exc}"]})
+                finally:
+                    conn.close()
+
+    receipt_log_written = False
+    if lifecycle_receipts:
+        try:
+            receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(str(receipt_log_path), "a", encoding="utf-8") as fh:
+                for rec in lifecycle_receipts:
+                    fh.write(json.dumps({"recorded_at": _now(), **rec}, ensure_ascii=False) + "\n")
+            receipt_log_written = True
+        except OSError:
+            receipt_log_written = False
+
     out = {
         "state": "OK" if not failed_sweeps else "PARTIAL",
         "swept_count": len(swept), "swept": swept,
         "unowned_skipped": unowned_skipped, "kept_count": kept,
         "retained_details": kept_details, "retained_unobservable_count": sum(
             1 for r in kept_details if r.get("lease_status_tag") in ("lease-expired-unobservable", "no-trustworthy-ended")),
+        "grace_seconds_configured": max_age,
+        "lifecycle_lock_protocol": "shared-lifecycle-fence(lifecycle.fence.lock)+BEGIN-IMMEDIATE-recheck",
+        "lifecycle_receipts_persisted": receipt_log_written,
+        "lifecycle_receipt_file": str(receipt_log_path) if receipt_log_written else None,
     }
     if failed_sweeps:
         out["failed"] = failed_sweeps
@@ -2619,26 +2775,9 @@ def _process_ancestor_chain(max_depth: int = 10) -> list[dict]:
         return []
     import ctypes
     from ctypes import wintypes
-    k32 = ctypes.windll.kernel32
+    k32 = _K32_SAFE
+    PROCESSENTRY32W = _PROC_ENTRY32W_T
     TH32CS_SNAPPROCESS = 0x00000002
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     invalid = wintypes.HANDLE(-1).value
@@ -2795,44 +2934,108 @@ def _capture_invocation_provenance(host: str, event: dict) -> dict:
 import contextlib as _contextlib
 
 
+_FLOCK_REGISTRY_LOCK = _threading.Lock()
+_FLOCK_REGISTRY: dict[str, dict] = {}
+
+
+def _flock_state_for(lock_path: Path) -> dict:
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    with _FLOCK_REGISTRY_LOCK:
+        st = _FLOCK_REGISTRY.get(key)
+        if st is None:
+            st = {"rlock": _threading.RLock(), "depth": 0, "fh": None}
+            _FLOCK_REGISTRY[key] = st
+        return st
+
+
+def _os_lock_acquire(fh, lock_path: Path, timeout_s: float) -> None:
+    if os.name == "nt":
+        import msvcrt
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() < 1:
+            fh.write(b"0")
+            fh.flush()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"获取互斥文件锁超时：{lock_path}")
+                time.sleep(0.03)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+
+def _os_lock_release(fh) -> None:
+    if os.name == "nt":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 @_contextlib.contextmanager
 def _exclusive_file_lock(lock_path: Path, timeout_s: float = 20.0):
-    """Cross-process advisory lock for read-modify-write ledgers (prevents concurrent lost-updates)."""
+    """Two-level mutual exclusion: in-process per-path RLock + cross-process OS file lock.
+
+    Why two levels: Windows LockFile / msvcrt.locking locks are owned by the PROCESS, so two
+    threads in the same process opening separate handles would BOTH succeed on msvcrt.locking.
+    The per-path RLock serializes threads of this process, and the depth/owner tracking makes
+    re-entry by the SAME thread reuse the outer OS lock without double-locking. OS file lock
+    serializes across different processes.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(str(lock_path), "a+b")
+    st = _flock_state_for(lock_path)
+    rlock = st["rlock"]
+    if not rlock.acquire(timeout=timeout_s):
+        raise TimeoutError(f"获取进程内锁超时：{lock_path}")
+    entered_outer = False
     try:
-        if os.name == "nt":
-            import msvcrt
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() < 1:
-                fh.write(b"0")
-                fh.flush()
-            deadline = time.monotonic() + timeout_s
-            while True:
-                try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError(f"获取互斥文件锁超时：{lock_path}")
-                    time.sleep(0.03)
+        if st["depth"] == 0:
+            fh = open(str(lock_path), "a+b")
+            try:
+                _os_lock_acquire(fh, lock_path, timeout_s)
+            except Exception:
+                fh.close()
+                raise
+            st["fh"] = fh
+            st["depth"] = 1
+            entered_outer = True
         else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield fh
-    finally:
+            st["depth"] += 1
         try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        fh.close()
+            yield st["fh"]
+        finally:
+            st["depth"] -= 1
+            if st["depth"] == 0 and st["fh"] is not None:
+                fh0 = st["fh"]
+                st["fh"] = None
+                try:
+                    _os_lock_release(fh0)
+                except OSError:
+                    pass
+                fh0.close()
+    finally:
+        rlock.release()
+
+
+@_contextlib.contextmanager
+def _lifecycle_lock(timeout_s: float = 60.0):
+    """HYG-06 shared lifecycle serialization fence (in-process RLock + cross-process file lock).
+
+    Both explicit renewal/revival (init_session), end transitions (end_session) and stale
+    removal (sweep_stale's recheck + physical removal critical section) MUST hold this exact
+    same fence, so an ended lease observed during pre-scan cannot be revived into an active
+    session and then deleted by an in-flight sweep. Reentrant within the same thread/process.
+    """
+    with _exclusive_file_lock(_state_dir() / "lifecycle.fence.lock", timeout_s=timeout_s) as fh:
+        yield fh
 
 
 def _journal_invocation(host: str, event: dict) -> None:

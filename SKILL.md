@@ -154,8 +154,8 @@ P1 拟定范围、里程碑与接收者。P2 登记风险、依赖、责任人�
 - 工作区卫生（Rule-52，多维 `gates` 含 machine/human/host）见 [workspace-hygiene](references/workspace-hygiene.md)：存量 WH1–WH8（L0–L3 授权），日常 WH9–WH12 自动收尾与写前门。
 - **配置与凭证防伪**：首次选盘先问用户并按各盘可用空间定归档/临时根（逐段 no-follow 根核验）；`init` 发 HMAC+SQLite 台账凭证，会话登记 lease/heartbeat，`create_disposable` 新建绑定身份；伪造凭证/预存目录追认/junction 置换一律拒绝。
 - 收尾运行 `scripts/session_hygiene.py closeout --apply`：严格按当前绑定/显式单一任务选择域清理（省略 `--task` 只清本任务，绑定冲突/缺失拒收 exit 1）；活动引用 release（含 `.protocol-state/relay-outgoing.json` 与 `CURRENT.json`）受保护；一次性文件原生直删，失败返回 PARTIAL/FAILED 不虚报 DONE。`SessionEnd` 仅观测落账不删文件。
-- 空间与配额口径：`write_temp_file` 在写事务内强制配额（宿主裸写标 UNVERIFIABLE）；回执分列逻辑/分配（hardlink 去重）与卷差字节。`sweep_stale` 仅清可信 ended 超期目录，活跃会话无 SessionEnd 永不删除。
-- 跨端卫生守卫由 `scripts/hygiene_hooks.py`（`--install/--uninstall/--status`）独立管理（与质量钩子互不干扰）：安装/卸载 CAS 回滚保留外部并发保存，备份按目标+宿主独立池轮转且保护 sidecar 引用；状态分 configured/enabled/trusted/loaded/invoked/verified/last_event（UNKNOWN≠PASS），按官方协议适配 WB/CB/Codex/Kimi/Qwen。
+- 空间与配额口径：`write_temp_file` 在写事务内强制配额（宿主裸写标 UNVERIFIABLE）；回执分列逻辑/分配（hardlink 去重）与卷差字节。`sweep_stale` 仅清可信 ended 超期目录，活跃会话无 SessionEnd 永不删除；与 `init` 续接共用生命周期锁并在提交事务内复核 `state`/`generation`/目录身份后撤收，续接复活轮换 `generation`。
+- 跨端卫生守卫由 `scripts/hygiene_hooks.py`（`--install/--uninstall/--status`）独立管理（与质量钩子互不干扰）：安装/卸载 CAS 回滚保留外部并发保存，备份按目标+宿主独立池轮转且保护 sidecar 引用；状态分 configured/enabled/trusted/loaded/invoked/verified/last_event（UNKNOWN≠PASS），`--status --session-id` 显式绑定当前试验会话才计当次 verified（历史触发仅观察），已配置未信任/未知整体为 UNVERIFIABLE，按官方协议适配 WB/CB/Codex/Kimi/Qwen。
 - **发布准出硬门（GATE-01/02/03）**：结构化 findings + 报告 hash/静态阻断双路闭环，未关闭计划外阻断或 PENDING/计划/receipt 日志不一致在写 CURRENT 前非 0 拒绝；普通与 closure 预算由 SQLite 持久账本防重置（max_closure_attempts=3）；host 未知不计 PASS。规则台账 55 条多维 `gates` 由 `rule-coverage-manifest.json` 与 `test_rule_coverage.py` 正反实跑核验。
 - 门禁退回原生产端，覆盖全部返工及依赖项。重复问题定位根因并换验证思路。审核通过才提交 `publish --review`，用户终验本次成品。退回复用原任务。
 - 优先使用已获授权的本机接收器。人工接力必须在最终回复附上完整可复制提示词代码块。报告实际执行方式、尚需的用户动作和实证。详见 [交付流程](references/quality-delivery.md)。

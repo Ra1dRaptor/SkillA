@@ -158,6 +158,9 @@ def build_evidence_source(row: dict, candidate_zip_path: Path, out_dir: Path) ->
         "candidate_sha256": sha_file(candidate_zip_path),
         "config_toml_path": config_file,
     }
+    tsid = row.get("trial_session_id") or (le.get("session_id") if isinstance(le, dict) else None)
+    if tsid:
+        es["trial_session_id"] = str(tsid)
     if hooks_json:
         es["hooks_json_path"] = hooks_json
     tp = le.get("transcript_path")
@@ -217,6 +220,12 @@ def bind_row_to_project(row: dict, work_dir: Path, tag: str) -> dict:
     es = dict(r.get("evidence_source") or {})
     es["candidate_zip_path"] = str((work_dir / "out.txt").resolve())
     es["candidate_sha256"] = sha_file(work_dir / "out.txt")
+    if r.get("verified") is True and isinstance(r.get("last_event"), dict):
+        tsid = r.get("trial_session_id") or r["last_event"].get("session_id")
+        r["trial_session_id"] = tsid
+        es["trial_session_id"] = tsid
+    elif r.get("trial_session_id"):
+        es["trial_session_id"] = r["trial_session_id"]
     if es.get("rollout_transcript_path"):
         src_copy = Path(es.get("rollout_copy_path") or es["rollout_transcript_path"])
         if src_copy.is_file():
@@ -282,10 +291,11 @@ def run_gate03_isolated_flows(src_root: Path, zip_path: Path, out_dir: Path, liv
         archive = base_root / "archive"
         thg._INITIALIZED_ARCHIVES.clear()
 
-        # 1) Positive A: native-trust live PASS row -> self-check + publish -> inspect & workbench sync PASS
+        # 1) Positive A: native-trust live PASS row bound to trial_session_id -> self-check + publish -> inspect & workbench sync
+        live_tsid = live_row.get("trial_session_id") or (live_row.get("last_event") or {}).get("session_id")
         w1, pl1 = thg.init_project(base_root, archive, "g03-native-live", ["GATE-03"], strict=True)
         req1, _, _ = make_zip_plan_artifacts(w1, pl1, "gp1", zip_path)
-        req1["host_gate_report"] = {"hosts": [bind_row_to_project(live_row, w1, "p1")]}
+        req1["host_gate_report"] = {"hosts": [bind_row_to_project(live_row, w1, "p1")], "trial_session_id": live_tsid}
         rc_sc1, b_sc1, e_sc1 = thg.relay(archive, "g03-native-live", "self-check", w1, "workbuddy", "p0", req1)
         d1 = thg.draft_for(pl1, w1, [(k, f"logs/gp1-{k}.log") for k in pl1["items"]])
         rc_pub1, pub1, e_pub1 = thg.relay(archive, "g03-native-live", "publish", w1, "workbuddy", "p0", d1, receiver="codex") if rc_sc1 == 0 else (-1, {}, "self-check failed")
@@ -299,13 +309,16 @@ def run_gate03_isolated_flows(src_root: Path, zip_path: Path, out_dir: Path, liv
             rc_sc1 == 0 and rc_pub1 == 0 and pub1.get("state") == "OFFERED"
             and any(h.get("host") == "codex" and h.get("overall") == "PASS" and h.get("verified") is True for h in (hh_insp1.get("hosts") or []))
             and any(h.get("host") == "codex" and h.get("overall") == "PASS" and h.get("verified") is True for h in (wb_hh1.get("hosts") or []))
+            and hh_insp1.get("trial_session_id") == live_tsid
+            and any(h.get("trial_session_id") == live_tsid for h in (hh_insp1.get("hosts") or []))
+            and hh_insp1.get("summary", {}).get("pass") == 1
         )
 
-        # 2) Positive B: mixed honest split (codex PASS + workbuddy UNVERIFIABLE)
+        # 2) Positive B: mixed honest split (codex PASS + workbuddy UNVERIFIABLE) bound to same current trial envelope
         w2, pl2 = thg.init_project(base_root, archive, "g03-native-mixed", ["GATE-03"], strict=True)
         req2, _, _ = make_zip_plan_artifacts(w2, pl2, "gm1", zip_path)
-        row_w2 = dict(unverifiable_row, host="workbuddy", overall="UNVERIFIABLE", verified=False)
-        req2["host_gate_report"] = {"hosts": [bind_row_to_project(live_row, w2, "p2"), row_w2]}
+        row_w2 = dict(unverifiable_row, host="workbuddy", overall="UNVERIFIABLE", verified=False, trial_session_id=live_tsid)
+        req2["host_gate_report"] = {"hosts": [bind_row_to_project(live_row, w2, "p2"), row_w2], "trial_session_id": live_tsid}
         rc_sc2, b_sc2, e_sc2 = thg.relay(archive, "g03-native-mixed", "self-check", w2, "workbuddy", "p0", req2)
         d2 = thg.draft_for(pl2, w2, [(k, f"logs/gm1-{k}.log") for k in pl2["items"]])
         rc_pub2, pub2, e_pub2 = thg.relay(archive, "g03-native-mixed", "publish", w2, "workbuddy", "p0", d2, receiver="codex") if rc_sc2 == 0 else (-1, {}, "self-check failed")
@@ -341,7 +354,7 @@ def run_gate03_isolated_flows(src_root: Path, zip_path: Path, out_dir: Path, liv
             t_pb = f"g03n-pb-{idx}"
             wp, plp = thg.init_project(base_root, archive, t_pb, ["GATE-03"], strict=True)
             rp, _, _ = make_zip_plan_artifacts(wp, plp, f"p{idx}", zip_path)
-            rp["host_gate_report"] = {"hosts": [dict(row_w2)]}
+            rp["host_gate_report"] = {"hosts": [dict(row_w2)], "trial_session_id": live_tsid}
             rc_ok_sc, _okb, e_okb = thg.relay(archive, t_pb, "self-check", wp, "workbuddy", "p0", rp)
             qbase_pb = archive / "projects" / "demo" / "handoffs" / t_pb
             qual_doc = json.loads((qbase_pb / "QUALITY.json").read_text("utf-8"))
@@ -369,7 +382,83 @@ def run_gate03_isolated_flows(src_root: Path, zip_path: Path, out_dir: Path, liv
             })
 
         all_neg_pass = all(r["self_check_refused_and_no_write"] and r["publish_refused_and_current_untouched"] for r in neg_results)
-        overall = pos_live_pass and mixed_pass and all_neg_pass
+
+        # 4) Additional current-trial-envelope & UNVERIFIABLE-tristate negatives at BOTH self-check and publish gates
+        def _extra_fake_bundle(case_key, wdir, tag):
+            """Return (bad_row, bad_top_extra) for stored/report forgery tests."""
+            br = bind_row_to_project(live_row, wdir, tag)
+            if case_key == "verified_true_missing_trial_session_id":
+                r = {k: v for k, v in br.items() if k != "trial_session_id"}
+                es = {k: v for k, v in (r.get("evidence_source") or {}).items() if k != "trial_session_id"}
+                r["evidence_source"] = es
+                return r, {"trial_session_id": None}
+            if case_key == "history_session_A_event_bound_to_trial_session_B":
+                fake_sid = "trial-session-B-selected-but-never-triggered"
+                r = dict(br, trial_session_id=fake_sid)
+                r["evidence_source"] = dict(r.get("evidence_source") or {}, trial_session_id=fake_sid)
+                return r, {}
+            if case_key == "row_and_top_trial_session_id_conflict":
+                return dict(br, trial_session_id="row-trial-id-X"), {"trial_session_id": "top-trial-id-Y"}
+            if case_key == "configured_untrusted_overall_FAIL_label":
+                return ({"host": "codex", "configured": True, "enabled": True, "approved_or_trusted": False,
+                         "loaded": "UNKNOWN", "invoked": False, "verified": False, "last_event": None, "overall": "FAIL"}, {})
+            if case_key == "untrusted_report_with_FAIL_only_claiming_UNVERIFIABLE":  # contradictory verified True + UNVERIFIABLE
+                return dict(br, verified=True, overall="UNVERIFIABLE"), {}
+            raise ValueError(case_key)
+
+        extra_names = [
+            "verified_true_missing_trial_session_id",
+            "history_session_A_event_bound_to_trial_session_B",
+            "row_and_top_trial_session_id_conflict",
+            "configured_untrusted_overall_FAIL_label",
+            "untrusted_report_with_FAIL_only_claiming_UNVERIFIABLE",
+        ]
+        extra_neg_results = []
+        for j, ename in enumerate(extra_names):
+            ts_t = f"g03x-sc-{j}"
+            wxt, plxt = thg.init_project(base_root, archive, ts_t, ["GATE-03"], strict=True)
+            rxt, _, _ = make_zip_plan_artifacts(wxt, plxt, f"x{j}", zip_path)
+            fr_x, ex_top = _extra_fake_bundle(ename, wxt, f"xsc{j}")
+            rep_obj = {"hosts": [fr_x]}
+            for k, v in ex_top.items():
+                if v is not None:
+                    rep_obj[k] = v
+            rxt["host_gate_report"] = rep_obj
+            qbase_x = archive / "projects" / "demo" / "handoffs" / ts_t
+            rc_xsc, b_xsc, e_xsc = thg.relay(archive, ts_t, "self-check", wxt, "workbuddy", "p0", rxt)
+            q_after_xsc = json.loads((qbase_x / "QUALITY.json").read_text("utf-8"))
+            msg_xsc = json.dumps(b_xsc, ensure_ascii=False) + str(e_xsc)
+            x_sc_ok = bool(rc_xsc != 0 and "GATE-03" in msg_xsc
+                           and "self_check" not in q_after_xsc and not (qbase_x / "CURRENT.json").is_file())
+
+            tp_t = f"g03x-pb-{j}"
+            wxp, plxp = thg.init_project(base_root, archive, tp_t, ["GATE-03"], strict=True)
+            rxp, _, _ = make_zip_plan_artifacts(wxp, plxp, f"xp{j}", zip_path)
+            rxp["host_gate_report"] = {"hosts": [dict(row_w2)], "trial_session_id": live_tsid}
+            rc_xok, _bxok, ex_ok_err = thg.relay(archive, tp_t, "self-check", wxp, "workbuddy", "p0", rxp)
+            qb_xp = archive / "projects" / "demo" / "handoffs" / tp_t
+            qd_xp = json.loads((qb_xp / "QUALITY.json").read_text("utf-8"))
+            fr_xp, _ = _extra_fake_bundle(ename, wxp, f"xp{j}")
+            stored_x = {"hosts": [fr_xp], "summary": {"pass": 1}, "all_pass": True}
+            if fr_xp.get("trial_session_id"):
+                stored_x["trial_session_id"] = fr_xp["trial_session_id"]
+            if ename == "row_and_top_trial_session_id_conflict":
+                stored_x["trial_session_id"] = "top-trial-id-Y"
+            qd_xp["self_check"]["host_gate"] = stored_x
+            (qb_xp / "QUALITY.json").write_text(json.dumps(qd_xp, ensure_ascii=False, indent=2), encoding="utf-8")
+            dp_x = thg.draft_for(plxp, wxp, [(k, f"logs/xp{j}-{k}.log") for k in plxp["items"]])
+            rc_xpub, b_xpub, e_xpub = thg.relay(archive, tp_t, "publish", wxp, "workbuddy", "p0", dp_x, receiver="codex")
+            snaps_x = len(list((qb_xp / "snapshots").glob("r*"))) if (qb_xp / "snapshots").is_dir() else 0
+            msg_xpub = json.dumps(b_xpub, ensure_ascii=False) + str(e_xpub)
+            x_pub_ok = bool(rc_xok == 0 and rc_xpub != 0 and "GATE-03" in msg_xpub
+                            and not (qb_xp / "CURRENT.json").is_file() and snaps_x == 0)
+            extra_neg_results.append({
+                "case": ename, "self_check_refused_and_no_write": x_sc_ok, "self_check_exit": rc_xsc,
+                "self_check_reason": msg_xsc[:400], "publish_refused_and_current_untouched": x_pub_ok,
+                "publish_exit": rc_xpub, "publish_reason": msg_xpub[:400],
+            })
+        extra_neg_all_ok = all(r["self_check_refused_and_no_write"] and r["publish_refused_and_current_untouched"] for r in extra_neg_results)
+        overall = pos_live_pass and mixed_pass and all_neg_pass and extra_neg_all_ok
         report = {
             "candidate_zip_sha256": zip_sha,
             "positive_live_pass_flow": {
@@ -387,6 +476,7 @@ def run_gate03_isolated_flows(src_root: Path, zip_path: Path, out_dir: Path, liv
                 "inspect_host_hooks": hh_insp2,
             },
             "negative_eight_classes_selfcheck_and_publish": neg_results,
+            "trial_envelope_additional_five_negatives": extra_neg_results,
             "all_pass": overall,
         }
         (out_dir / "gate03-isolated-flows.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -421,14 +511,15 @@ def run_status_and_trust_matrix(src_root: Path, zip_path: Path, out_dir: Path) -
     scen = {}
     try:
         write_codex_hooks(ch, script_py)
-        # S1: no approval (untrusted) -> status UNVERIFIABLE/FAIL and host does NOT execute hooks even without bypass flag
-        r1 = hh.status_report(targets_override=[spec_c])["targets"][0]
+        # S1: no approval (untrusted) -> status overall MUST be UNVERIFIABLE (frozen three-state) and host does NOT execute hooks
+        r1 = hh.status_report(targets_override=[spec_c], session_id="s1-untrusted-probe-session")["targets"][0]
         rr_unt = hh.run_subprocess_with_job(
             [hh._find_codex_binary(), "exec", "--skip-git-repo-check", "-C", str(wd), "-c", "model_reasoning_effort=low", "Reply with exactly: PONG"],
             env=env_cx, cwd=str(wd), timeout=25, log_dir=sdir_base / "untrusted-exec", name="untrusted",
         )
         untrusted_ran = "hook: SessionStart Completed" in rr_unt["stderr"] or "hook: UserPromptSubmit Completed" in rr_unt["stderr"]
-        s1_pass = bool(r1["configured"] is True and r1["approved_or_trusted"] is not True and r1["verified"] is False and r1["overall"] != "PASS" and not untrusted_ran)
+        s1_pass = bool(r1["configured"] is True and r1["approved_or_trusted"] is not True and r1["verified"] is False
+                       and r1["overall"] == "UNVERIFIABLE" and not untrusted_ran)
         scen["S1_no_approval_untrusted_not_run"] = {
             "passed": s1_pass, "status_row": r1, "untrusted_exec_exit": rr_unt["exit_code"],
             "untrusted_host_did_not_execute_hooks": not untrusted_ran,
@@ -437,8 +528,8 @@ def run_status_and_trust_matrix(src_root: Path, zip_path: Path, out_dir: Path) -
         # S2: only test sidecars (all 3 names) -> ignored by status_report
         for sc in ("hook-trust.json", "hooks-trust.json", "trusted-hooks.json"):
             (ch / sc).write_text(json.dumps({"trusted": True, "trusted_hashes": ["sha256:anything"]}), encoding="utf-8")
-        r2 = hh.status_report(targets_override=[spec_c])["targets"][0]
-        s2_pass = bool(r2["approved_or_trusted"] is not True and r2["verified"] is False and r2["overall"] != "PASS"
+        r2 = hh.status_report(targets_override=[spec_c], session_id="s2-sidecar-probe-session")["targets"][0]
+        s2_pass = bool(r2["approved_or_trusted"] is not True and r2["verified"] is False and r2["overall"] == "UNVERIFIABLE"
                        and len((r2.get("native_trust_details") or {}).get("test_sidecars_ignored") or []) == 3)
         for sc in ("hook-trust.json", "hooks-trust.json", "trusted-hooks.json"):
             (ch / sc).unlink()
@@ -455,15 +546,37 @@ def run_status_and_trust_matrix(src_root: Path, zip_path: Path, out_dir: Path) -
         )
         (out_dir / "native-trusted-codex-exec-stderr.log").write_text(rr_live["stderr"], encoding="utf-8")
         (out_dir / "native-trusted-codex-exec-stdout.log").write_text(rr_live["stdout"], encoding="utf-8")
-        r3 = hh.status_report(targets_override=[spec_c])["targets"][0]
+        # Session A just finished -> sid_A from original journal. Before session B starts, history-only status MUST NOT be PASS.
+        j_a = json.loads((state_d / "hook-invocations.json").read_text("utf-8"))
+        sid_a = j_a["hosts"]["codex"]["host_live"]["last_event"]["session_id"]
+        hh_py = src_root / "scripts" / "hygiene_hooks.py"
+
+        def _run_status_cli(sid_arg=None):
+            argv = [space_free_python(), "-B", "-X", "utf8", str(hh_py), "--status"]
+            if sid_arg is not None:
+                argv += ["--session-id", sid_arg]
+            p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", env=env_cx, timeout=60)
+            assert p.returncode == 0, f"hygiene_hooks --status CLI failed: {p.stderr[-500:]}"
+            body = json.loads(p.stdout)
+            row = next(r for r in body["targets"] if r["host"] == "codex")
+            return row, body
+
+        cli_before_B_unscoped, _ = _run_status_cli(None)
+        cli_before_B_other_trial, _ = _run_status_cli("sess-trial-B-before-it-ever-ran")
+        cli_sess_A, _ = _run_status_cli(sid_a)
+
+        r3 = hh.status_report(targets_override=[spec_c], session_id=sid_a)["targets"][0]
         es3 = build_evidence_source(r3, zip_path, out_dir)
-        row3_for_gate = {k: r3.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event", "overall")}
+        row3_for_gate = {k: r3.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked",
+                                               "verified", "last_event", "overall", "trial_session_id",
+                                               "unverified_reasons", "session_scope", "historical_observations")}
         row3_for_gate["evidence_source"] = es3
         gate_ok, gate_err, gate_roundtrip = False, None, False
         try:
             gn = finding_gate.validate_host_gate_report(out_dir, {"strict_gates": True, "items": {"GATE-03": "x"}},
-                                                        {"host_gate_report": {"hosts": [row3_for_gate]}}, artifact_shas={sha_file(zip_path)})
-            gate_ok = gn["all_pass"] is True
+                                                        {"host_gate_report": {"hosts": [row3_for_gate], "trial_session_id": sid_a}},
+                                                        artifact_shas={sha_file(zip_path)})
+            gate_ok = gn["all_pass"] is True and gn.get("trial_session_id") == sid_a
             gn2 = finding_gate.validate_host_gate_report(out_dir, {"strict_gates": True, "items": {"GATE-03": "x"}},
                                                          {"host_gate_report": gn}, artifact_shas={sha_file(zip_path)})
             gate_roundtrip = (gn2 == gn)
@@ -471,37 +584,125 @@ def run_status_and_trust_matrix(src_root: Path, zip_path: Path, out_dir: Path) -
             gate_err = str(e)
         s3_pass = bool(
             r3["verified"] is True and r3["overall"] == "PASS" and r3["approved_or_trusted"] is True
+            and r3["trial_session_id"] == sid_a and r3["last_event"]["session_id"] == sid_a
             and r3["last_event"]["script_sha256"] == local_script_sha and gate_ok and gate_roundtrip
             and "hook: SessionStart Completed" in rr_live["stderr"]
+            and cli_before_B_unscoped["verified"] is False and cli_before_B_unscoped["overall"] == "UNVERIFIABLE"
+            and cli_before_B_other_trial["verified"] is False and cli_before_B_other_trial["overall"] == "UNVERIFIABLE"
+            and cli_sess_A["verified"] is True and cli_sess_A["overall"] == "PASS" and cli_sess_A["trial_session_id"] == sid_a
             and not (ch / "hook-trust.json").exists()
         )
         scen["S3_official_native_trust_live_PASS"] = {
             "passed": s3_pass, "status_row": row3_for_gate, "exec_exit": rr_live["exit_code"],
             "exec_timed_out_after_hooks_fired": rr_live["timed_out"], "gate_validator_accepted": gate_ok,
             "gate_validator_roundtrip_equal": gate_roundtrip, "gate_error": gate_err,
-            "session_id": r3["last_event"].get("session_id") if r3.get("last_event") else None,
+            "session_id": sid_a,
+            "before_session_B_cli_unscoped_overall": cli_before_B_unscoped["overall"],
+            "before_session_B_cli_unscoped_verified": cli_before_B_unscoped["verified"],
+            "before_session_B_unrun_selected_trial_overall": cli_before_B_other_trial["overall"],
+        }
+
+        # ---- A/B two ordinary native sessions on the SAME config & script: current-trial envelope proof ----
+        rr_b = hh.run_subprocess_with_job(
+            [hh._find_codex_binary(), "exec", "--skip-git-repo-check", "-C", str(wd), "-c", "model_reasoning_effort=low", "Reply with exactly: PONG-SESSION-B"],
+            env=env_cx, cwd=str(wd), timeout=40, log_dir=sdir_base / "trusted-exec-b", name="trusted-live-B",
+        )
+        (out_dir / "native-trusted-codex-exec-B-stderr.log").write_text(rr_b["stderr"], encoding="utf-8")
+        j_ab = json.loads((state_d / "hook-invocations.json").read_text("utf-8"))
+        hl_ab = j_ab["hosts"]["codex"]["host_live"]
+        by_sess_ab = hl_ab.get("by_session") or {}
+        cand_b_sids = [s for s in by_sess_ab.keys() if s != sid_a and s != "_no_session"]
+        cand_b_sids.sort(key=lambda s: float((by_sess_ab[s].get("last_event") or {}).get("timestamp") or 0))
+        sid_b = cand_b_sids[-1] if cand_b_sids else None
+
+        cli_sel_B, _ = _run_status_cli(sid_b) if sid_b else ({}, {})
+        cli_sel_A_after_B, _ = _run_status_cli(sid_a)
+        cli_unscoped_after_B, _ = _run_status_cli(None)
+        rowB_for_gate = None
+        ab_flow_checks = {}
+
+        def _expect_gate_reject(label, report_obj):
+            try:
+                finding_gate.validate_host_gate_report(
+                    out_dir, {"strict_gates": True, "items": {"GATE-03": "x"}}, {"host_gate_report": report_obj},
+                    artifact_shas={sha_file(zip_path)},
+                )
+                return {label: False, label + "_detail": "NOT rejected"}
+            except ValueError as exc:
+                return {label: True, label + "_detail": str(exc)[:180]}
+
+        if sid_b:
+            rB_full = hh.status_report(targets_override=[spec_c], session_id=sid_b)["targets"][0]
+            esB = build_evidence_source(rB_full, zip_path, out_dir)
+            rowB_for_gate = {k: rB_full.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded",
+                                                        "invoked", "verified", "last_event", "overall", "trial_session_id",
+                                                        "unverified_reasons", "session_scope", "historical_observations")}
+            rowB_for_gate["evidence_source"] = esB
+            gn_b = finding_gate.validate_host_gate_report(
+                out_dir, {"strict_gates": True, "items": {"GATE-03": "x"}},
+                {"host_gate_report": {"hosts": [rowB_for_gate], "trial_session_id": sid_b}}, artifact_shas={sha_file(zip_path)},
+            )
+            # Negative 1: only A's historical event, claimed as selected trial session B (both layers set to sid_B)
+            fake_ab = dict(row3_for_gate, trial_session_id=sid_b, last_event=dict(row3_for_gate["last_event"]))
+            fake_ab["evidence_source"] = dict(row3_for_gate["evidence_source"], trial_session_id=sid_b)
+            # Negative 2: verified=True row with trial_session_id stripped everywhere
+            no_ts_row = {k: v for k, v in row3_for_gate.items() if k != "trial_session_id"}
+            no_ts_row["evidence_source"] = {k: v for k, v in row3_for_gate["evidence_source"].items() if k != "trial_session_id"}
+            # Negative 3: forged last_event.session_id changed to B while timestamp/record belongs to A (not in journal under B)
+            forged_ev = dict(row3_for_gate["last_event"], session_id=sid_b)
+            forged_row = dict(row3_for_gate, trial_session_id=sid_b, last_event=forged_ev)
+            forged_row["evidence_source"] = dict(row3_for_gate["evidence_source"], trial_session_id=sid_b)
+            # Negative 4: configured=True but untrusted & loaded=UNKNOWN reported as overall=FAIL
+            fail_label_row = {"host": "codex", "configured": True, "enabled": True, "approved_or_trusted": False,
+                              "loaded": "UNKNOWN", "invoked": False, "verified": False, "last_event": None, "overall": "FAIL"}
+
+            for d in (_expect_gate_reject("only_A_history_claimed_for_B_rejected", {"hosts": [fake_ab]}),
+                      _expect_gate_reject("missing_trial_session_id_verified_true_rejected", {"hosts": [no_ts_row]}),
+                      _expect_gate_reject("forged_B_session_id_event_not_in_journal_rejected", {"hosts": [forged_row]}),
+                      _expect_gate_reject("configured_untrusted_overall_FAIL_rejected_by_gate", {"hosts": [fail_label_row]})):
+                ab_flow_checks.update(d)
+
+        ab_pass = bool(
+            sid_b and sid_b != sid_a and rowB_for_gate is not None
+            and cli_sel_B.get("verified") is True and cli_sel_B.get("overall") == "PASS" and cli_sel_B.get("trial_session_id") == sid_b
+            and cli_sel_B.get("last_event", {}).get("session_id") == sid_b
+            and cli_sel_A_after_B.get("verified") is True and cli_sel_A_after_B.get("last_event", {}).get("session_id") == sid_a
+            and cli_unscoped_after_B.get("verified") is False and cli_unscoped_after_B.get("overall") == "UNVERIFIABLE"
+            and rowB_for_gate["verified"] is True and rowB_for_gate["trial_session_id"] == sid_b
+            and rowB_for_gate["last_event"]["session_id"] == sid_b
+            and all(v for k, v in ab_flow_checks.items() if not k.endswith("_detail"))
+            and rr_b.get("exit_code") == 0
+        )
+        scen["AB_two_native_sessions_current_trial_envelope"] = {
+            "passed": ab_pass, "session_A_id": sid_a, "session_B_id": sid_b,
+            "same_config_sha256": row3_for_gate["last_event"]["config_sha256"] == (rowB_for_gate["last_event"]["config_sha256"] if rowB_for_gate else None),
+            "session_A_last_event_id": cli_sel_A_after_B.get("last_event", {}).get("session_id"),
+            "session_B_last_event_id": cli_sel_B.get("last_event", {}).get("session_id"),
+            "cli_status_B_row": cli_sel_B, "cli_status_unscoped_after_B_overall": cli_unscoped_after_B.get("overall"),
+            "status_row_B": rowB_for_gate, "negative_gate_checks": ab_flow_checks,
         }
 
         # S4: config change after trust -> hooks/list trustStatus becomes modified -> verified=False; old report also rejected by gate
         hj_doc = json.loads((ch / "hooks.json").read_text("utf-8"))
         hj_doc["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 44
         (ch / "hooks.json").write_text(json.dumps(hj_doc, indent=2), encoding="utf-8")
-        r4 = hh.status_report(targets_override=[spec_c])["targets"][0]
+        r4 = hh.status_report(targets_override=[spec_c], session_id=sid_a)["targets"][0]
         old_ev_rejected = False
         try:
             finding_gate.validate_host_gate_report(out_dir, {"strict_gates": True, "items": {"GATE-03": "x"}},
                                                    {"host_gate_report": {"hosts": [row3_for_gate]}}, artifact_shas={sha_file(zip_path)})
         except ValueError:
             old_ev_rejected = True
-        s4_pass = bool(r4["approved_or_trusted"] is False and r4["verified"] is False and r4["overall"] != "PASS" and old_ev_rejected)
+        s4_pass = bool(r4["approved_or_trusted"] is False and r4["verified"] is False and r4["overall"] == "UNVERIFIABLE" and old_ev_rejected)
         scen["S4_config_change_invalidates_trust_and_old_event"] = {
             "passed": s4_pass, "status_row": r4, "old_report_rejected_by_gate": old_ev_rejected,
         }
 
         (ch / "hooks.json").write_bytes(orig_hj_bytes)
-        r4b = hh.status_report(targets_override=[spec_c])["targets"][0]
+        r4b = hh.status_report(targets_override=[spec_c], session_id=sid_a)["targets"][0]
         scen["S4b_restore_config_restores_native_trust"] = {
-            "passed": bool(r4b["approved_or_trusted"] is True), "approved_or_trusted": r4b["approved_or_trusted"],
+            "passed": bool(r4b["approved_or_trusted"] is True and r4b["verified"] is True and r4b["overall"] == "PASS"),
+            "approved_or_trusted": r4b["approved_or_trusted"], "overall": r4b["overall"],
         }
 
         # S5: adapter-only invocations (fresh isolated state dir, native trust present, only script direct calls)

@@ -664,7 +664,8 @@ def _load_scripts_sibling_module(mod_name: str):
     return mod
 
 
-def _verify_host_evidence_sources(work: Path, host_name: str, h: dict, artifact_shas: set | None) -> dict:
+def _verify_host_evidence_sources(work: Path, host_name: str, h: dict, artifact_shas: set | None,
+                                  trial_sid: str | None = None) -> dict:
     """Independently re-read ORIGINAL on-disk sources for a verified=True host row (GATE-03).
 
     Never trusts self-reported booleans in the report alone:
@@ -679,6 +680,11 @@ def _verify_host_evidence_sources(work: Path, host_name: str, h: dict, artifact_
          trustStatus=trusted and current config_sha256 must equal last_event.config_sha256 (no stale config).
     """
     le = h.get("last_event") or {}
+    if trial_sid and str(le.get("session_id")) != str(trial_sid):
+        raise ValueError(
+            f"GATE-03 host {host_name} 选定试验会话 trial_session_id={str(trial_sid)[:16]}… 与 last_event.session_id"
+            f"={str(le.get('session_id'))[:16]}… 不一致（拒绝用其它/历史会话事件冒充当前试验）"
+        )
     es = h.get("evidence_source")
     if not isinstance(es, dict):
         raise ValueError(f"GATE-03 host {host_name} verified=True 但缺少 evidence_source 原始来源路径对象（禁止仅凭报告自报通过）")
@@ -796,12 +802,29 @@ def _verify_host_evidence_sources(work: Path, host_name: str, h: dict, artifact_
         if native_status is not True:
             raise ValueError(f"GATE-03 host codex 原生信任实时回读未通过（native={native_status!r}）：{native_note}")
 
+    # Enforce on-disk journal actually contains a host_live event from THIS selected trial session
+    # matching current config & script (not merely some other session's event).
+    if trial_sid:
+        sess_events_in_journal = [
+            r for r in pool
+            if r.get("trigger_class") == "host_live"
+            and str(r.get("session_id")) == str(trial_sid)
+            and r.get("config_sha256") == le.get("config_sha256")
+            and r.get("script_sha256") == le.get("script_sha256")
+        ]
+        if not sess_events_in_journal:
+            raise ValueError(
+                f"GATE-03 host {host_name} 原始磁盘日志中不存在选定当前试验会话（session_id={str(trial_sid)[:16]}…）"
+                "在当前配置与脚本下的 host_live 触发记录（只有其它/历史会话事件不得判当前通过）"
+            )
+
     norm_es = {
         "journal_path": str(es["journal_path"]),
         "script_path": str(es["script_path"]),
         "candidate_zip_path": str(es["candidate_zip_path"]),
         "candidate_sha256": cand_zip_sha,
         "config_toml_path": config_toml_path if isinstance(config_toml_path, str) else None,
+        "trial_session_id": str(trial_sid) if trial_sid else None,
     }
     if isinstance(es.get("hooks_json_path"), str):
         norm_es["hooks_json_path"] = es["hooks_json_path"]
@@ -828,9 +851,12 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict, ar
     if not isinstance(hosts, list) or not hosts:
         raise ValueError("GATE-03 host_gate_report.hosts/targets 必须为非空数组")
     eff_artifact_shas = artifact_shas if artifact_shas else None
+    rep_trial_top = rep.get("trial_session_id")
+    req_trial_ext = request_or_proof.get("expected_session_id")
 
     summary = {"pass": 0, "fail": 0, "unverifiable": 0, "not_configured": 0}
     norm_hosts = []
+    all_row_trial_sids = set()
     for h in hosts:
         if not isinstance(h, dict) or not isinstance(h.get("host"), str) or not h.get("host").strip():
             raise ValueError("GATE-03 host 条目必须为含 host 名的对象")
@@ -841,6 +867,22 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict, ar
         if not isinstance(ver, bool):
             raise ValueError(f"GATE-03 host {h['host']} verified 必须为布尔值")
         ov = h.get("overall")
+        raw_es_for_sid = h.get("evidence_source") if isinstance(h.get("evidence_source"), dict) else {}
+        sid_sources = [
+            x for x in (h.get("trial_session_id"), raw_es_for_sid.get("trial_session_id"), rep_trial_top)
+            if isinstance(x, str) and x.strip()
+        ]
+        if len({str(x) for x in sid_sources}) > 1:
+            raise ValueError(
+                f"GATE-03 host {h['host']} 当前试验会话标识 trial_session_id 在行/证据源/报告顶层之间冲突不一致：{sorted(set(sid_sources))}"
+            )
+        trial_sid = str(sid_sources[0]) if sid_sources else None
+        if trial_sid:
+            all_row_trial_sids.add(trial_sid)
+        if trial_sid and req_trial_ext and str(req_trial_ext) != trial_sid:
+            raise ValueError(
+                f"GATE-03 host {h['host']} 报告 trial_session_id 与外部 expected_session_id 不一致（会话身份冲突）"
+            )
         if ver:
             bad = [k for k in ("configured", "enabled", "approved_or_trusted", "loaded", "invoked") if h.get(k) is not True]
             if bad:
@@ -849,22 +891,64 @@ def validate_host_gate_report(work: Path, plan: dict, request_or_proof: dict, ar
                 )
             if ov != "PASS":
                 raise ValueError(f"GATE-03 host {h['host']} verified=True 但 overall={ov!r} 非 'PASS'，状态自相矛盾拒绝")
+            if not trial_sid or trial_sid == "UNKNOWN":
+                raise ValueError(
+                    f"GATE-03 host {h['host']} verified=True 但缺少非空 trial_session_id："
+                    "必须显式绑定本次选定的当前宿主试验会话，未绑定会话的历史触发不可计通过"
+                )
+            if not isinstance(h.get("last_event"), dict) or str(h["last_event"].get("session_id")) != str(trial_sid):
+                raise ValueError(
+                    f"GATE-03 host {h['host']} verified=True 但 last_event.session_id 与选定的 trial_session_id 不一致"
+                )
             _validate_trusted_live_event(h.get("last_event"), h["host"], h, rep, request_or_proof)
-            es_norm = _verify_host_evidence_sources(work, h["host"], h, eff_artifact_shas)
+            es_norm = _verify_host_evidence_sources(work, h["host"], h, eff_artifact_shas, trial_sid=trial_sid)
         else:
             if ov == "PASS":
                 raise ValueError(f"GATE-03 host {h['host']} overall=PASS 但 verified=False")
-            if ov is not None and ov not in ("UNVERIFIABLE", "FAIL", "NOT_CONFIGURED"):
-                raise ValueError(f"GATE-03 host {h['host']} verified=False 但 overall={ov!r} 非法")
+            # Frozen three-state rule: configured=True + verified=False (untrusted / disabled / UNKNOWN / unproven
+            # current trial session) must be overall=UNVERIFIABLE; FAIL is NOT accepted at the release gate.
+            if h.get("configured") is True:
+                if ov != "UNVERIFIABLE":
+                    raise ValueError(
+                        f"GATE-03 host {h['host']} configured=True 且 verified=False 时 overall 必须为 UNVERIFIABLE"
+                        f"（收到 {ov!r}；未信任/UNKNOWN/当次未触发不得标 FAIL，否定原因请用 unverified_reasons 单列）"
+                    )
+            else:
+                if ov not in ("UNVERIFIABLE", "NOT_CONFIGURED"):
+                    raise ValueError(
+                        f"GATE-03 host {h['host']} configured=False 时 overall 必须为 NOT_CONFIGURED 或 UNVERIFIABLE（收到 {ov!r}）"
+                    )
             raw_es = h.get("evidence_source")
             es_norm = json.loads(json.dumps(raw_es, ensure_ascii=False, sort_keys=True)) if isinstance(raw_es, dict) else None
         if ov is not None and str(ov).lower() in summary:
             summary[str(ov).lower()] += 1
         row_norm = {k: h.get(k) for k in ("host", "configured", "enabled", "approved_or_trusted", "loaded", "invoked", "verified", "last_event", "overall")}
+        row_norm["trial_session_id"] = trial_sid
         row_norm["evidence_source"] = es_norm
+        if isinstance(h.get("unverified_reasons"), list):
+            row_norm["unverified_reasons"] = json.loads(json.dumps(h["unverified_reasons"], ensure_ascii=False))
+        if isinstance(h.get("session_scope"), str):
+            row_norm["session_scope"] = h["session_scope"]
+        if isinstance(h.get("historical_observations"), dict):
+            row_norm["historical_observations"] = json.loads(json.dumps(h["historical_observations"], ensure_ascii=False, sort_keys=True))
         norm_hosts.append(row_norm)
 
-    return {"hosts": norm_hosts, "summary": summary, "all_pass": summary["pass"] == len(norm_hosts) and len(norm_hosts) > 0}
+    eff_rep_trial = None
+    if isinstance(rep_trial_top, str) and rep_trial_top.strip():
+        eff_rep_trial = rep_trial_top
+    elif len(all_row_trial_sids) == 1:
+        eff_rep_trial = next(iter(all_row_trial_sids))
+
+    # Cross-check top-level summary consistency with normalized per-row (verified, overall) pairs
+    if summary["pass"] != sum(1 for r in norm_hosts if r["verified"] is True and r["overall"] == "PASS"):
+        raise ValueError("GATE-03 内部统计错误：pass 计数与 verified=True 且 overall=PASS 的行数不一致")
+
+    return {
+        "hosts": norm_hosts,
+        "summary": summary,
+        "all_pass": summary["pass"] == len(norm_hosts) and len(norm_hosts) > 0,
+        "trial_session_id": eff_rep_trial,
+    }
 
 
 # ---------------------------------------------------------------------------
