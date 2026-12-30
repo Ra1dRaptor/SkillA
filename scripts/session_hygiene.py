@@ -978,11 +978,12 @@ def init_session(task_id: str, session_id: str, work: Path | None = None, cfg: d
                 "WHERE session_id=? AND task_id=? AND state='ended'",
                 (now, now + lease_ttl, lease_ttl, generation, str(session_id), str(task_id)),
             )
+            _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
+            # AFTER _register_lease (which INSERTs a brand-new row when missing) so both new and revived rows get generation
             conn.execute(
                 "UPDATE sessions SET namespace_generation=? WHERE session_id=? AND task_id=?",
                 (generation, str(session_id), str(task_id)),
             )
-            _register_lease(conn, str(session_id), str(task_id), host, str(work) if work else None, lease_ttl, now)
             conn.commit()
         except Exception:
             try:
