@@ -1116,8 +1116,8 @@ def _secret_free_codex_test_env(ch: Path, state_d: Path, script_path: Path, work
     Uses official env_key / env_http_headers so ZERO API secrets are written to any config/log file on disk.
     """
     import tomllib as _toml
-    real_cfg_p = Path.home() / ".codex" / "config.toml"
-    real_cfg = _toml.loads(real_cfg_p.read_text("utf-8")) if real_cfg_p.is_file() else {}
+    real_cfg_p = _real_user_codex_cfg_path()
+    real_cfg = _toml.loads(real_cfg_p.read_text("utf-8")) if real_cfg_p and real_cfg_p.is_file() else {}
     mp = ((real_cfg.get("model_providers") or {}).get("custom") or {})
     model = str(real_cfg.get("model") or "gpt-6.2-sol")
     base_url = str(mp.get("base_url") or "https://api.openai.com/v1")
@@ -1152,16 +1152,36 @@ def _secret_free_codex_test_env(ch: Path, state_d: Path, script_path: Path, work
     return env
 
 
+def _real_user_codex_cfg_path() -> Path | None:
+    real_cfg_p = Path.home() / ".codex" / "config.toml"
+    if real_cfg_p.is_file():
+        return real_cfg_p
+    sys_drive = Path(os.environ.get("SYSTEMDRIVE") or "C:")
+    try:
+        for cand in (sys_drive / "Users").glob("*/.codex/config.toml"):
+            if cand.is_file():
+                return cand
+    except OSError:
+        pass
+    return None
+
+
 def _space_free_python_fwd() -> str:
     import shutil as _shu
     la = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Local")
     real_user_dir = Path(la).resolve().parent.parent
     wb_py_root = real_user_dir / ".workbuddy" / "binaries" / "python"
-    # Do NOT call .resolve() on symlinked python launchers (resolving expands to 'C:/Program Files/...' with spaces);
-    # Codex executes the literal path via symlink just fine and _is_hygiene_command parses tokens cleanly.
+    sys_users = Path(os.environ.get("SYSTEMDRIVE") or "C:") / "Users"
+    # Do NOT call .resolve() on symlinked python launchers (resolving expands to 'C:/Program Files/...' with spaces)
     cands = [Path(sys.executable)]
     if wb_py_root.is_dir():
         cands.extend(sorted(wb_py_root.glob("versions/*/python.exe"), reverse=True))
+    if sys_users.is_dir():
+        try:
+            for p in sys_users.glob("*/.workbuddy/binaries/python/versions/*/python.exe"):
+                cands.append(Path(str(p)))
+        except OSError:
+            pass
     for p in (_shu.which("python"), _shu.which("python3")):
         if p:
             cands.append(Path(p))

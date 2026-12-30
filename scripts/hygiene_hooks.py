@@ -819,17 +819,26 @@ def _find_codex_binary() -> str | None:
     local_dirs = []
     if os.environ.get("LOCALAPPDATA"):
         local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
-    # Real OS LocalAppData via SHGetFolderPathW (independent of fake-home env overrides in isolated test runners)
+    # Registry Shell Folders Local AppData (literal absolute REG_SZ, immune to fake USERPROFILE/LOCALAPPDATA overrides)
     if os.name == "nt":
         try:
-            import ctypes as _ct
-            from ctypes import wintypes as _wt
-            buf = _ct.create_unicode_buffer(260)
-            if _ct.windll.shell32.SHGetFolderPathW(None, 0x001C, None, 0, buf) == 0 and buf.value:
-                local_dirs.append(Path(buf.value))
+            import winreg as _wr
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as _k:
+                _val, _t = _wr.QueryValueEx(_k, "Local AppData")
+                if isinstance(_val, str) and _val.strip():
+                    local_dirs.append(Path(_val))
         except Exception:
             pass
     local_dirs.append(Path.home() / "AppData" / "Local")
+    # Filesystem scan across user profiles (works inside clean whitelist envs with fake HOME/USERPROFILE)
+    sys_drive = Path(os.environ.get("SYSTEMDRIVE") or "C:")
+    users_root = sys_drive / "Users"
+    if users_root.is_dir():
+        try:
+            for user_ex in users_root.glob("*/AppData/Local/OpenAI/Codex/bin/*/codex.exe"):
+                cands.append(Path(user_ex))
+        except OSError:
+            pass
     for ld in local_dirs:
         bdir = ld / "OpenAI" / "Codex" / "bin"
         if bdir.is_dir():
@@ -843,11 +852,12 @@ def _find_codex_binary() -> str | None:
     for c in cands:
         try:
             if c.is_file():
-                found = str(c.resolve())
+                found = str(c)
                 break
         except OSError:
             continue
-    _CODEX_BIN_CACHE.append(found)
+    if found:
+        _CODEX_BIN_CACHE.append(found)  # only cache non-None
     return found
 
 
