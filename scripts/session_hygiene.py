@@ -558,7 +558,18 @@ def _atomic_bytes(path: Path, payload: bytes) -> None:
             os.fsync(fh.fileno())
         except OSError:
             pass
-    os.replace(native_path(tmp), native_path(path))
+    # Windows CRT readers hold file handles WITHOUT FILE_SHARE_DELETE; a concurrent reader opening the
+    # target file for a few microseconds can cause os.replace to raise WinError 5/32 transiently.
+    # Reusing the SAME fsync'd tmp payload and retrying ONLY transient PermissionError preserves atomicity
+    # and content byte-identity; persistent permission denial still raises after bounded retries.
+    for _att in range(10):
+        try:
+            os.replace(native_path(tmp), native_path(path))
+            break
+        except PermissionError as _pe:
+            if _att >= 9:
+                raise
+            time.sleep(min(0.2, 0.03 * (_att + 1)))
 
 
 def _read_json(path: Path):
@@ -1474,6 +1485,22 @@ def remove_tree_report(path: Path) -> dict:
                     try:
                         os.unlink(ep)
                     except PermissionError:
+                        _unlinked = False
+                        _last_pe = None
+                        for _ua in range(6):
+                            time.sleep(0.04 * (_ua + 1))
+                            try:
+                                os.unlink(ep)
+                                _unlinked = True
+                                break
+                            except PermissionError as _pe2:
+                                _last_pe = _pe2
+                            except OSError:
+                                break
+                        if _unlinked:
+                            report["files_removed"] += 1
+                            report["logical_bytes_removed"] += sz
+                            continue
                         try:
                             os.chmod(ep, 0o600)
                             os.unlink(ep)
