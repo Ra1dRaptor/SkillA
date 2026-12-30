@@ -1,6 +1,6 @@
 # 安装和首个试验
 
-要求 Python 3.10+，只使用标准库。直接上传技能 ZIP 时选择内部带 `engineering-research-protocol/SKILL.md` 的 `engineering-research-protocol_v4.1.0-rc.3.zip`；在 WorkBuddy 的技能上传入口导入后，把 [templates/WORKBUDDY.txt](templates/WORKBUDDY.txt) 的正文（不含首行版本标题）贴入设置自定义指令，再新开 Craft 会话核对取回。若上传后没有实际规则目录，或要安装到 Codex/DSH/豆包工作/通义千问/Kimi，从解压后的技能目录运行安装器。
+要求 Python 3.10+，只使用标准库。直接上传技能 ZIP 时选择内部带 `engineering-research-protocol/SKILL.md` 的 `engineering-research-protocol_v4.2.0.zip`；在 WorkBuddy 的技能上传入口导入后，把 [templates/WORKBUDDY.txt](templates/WORKBUDDY.txt) 的正文（不含首行版本标题）贴入设置自定义指令，再新开 Craft 会话核对取回。若上传后没有实际规则目录，或要安装到 Codex/DSH/豆包工作/通义千问/Kimi，从解压后的技能目录运行安装器。
 
 ```bash
 # 源门禁（在解压后的技能目录，含 scripts/ 与 SKILL.md）

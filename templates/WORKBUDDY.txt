@@ -1,4 +1,4 @@
-严谨研发协议 v4.1.0-rc.3
+严谨研发协议 v4.2.0
 所有任务常开严谨研发协议。有可用 Skill 时在宿主允许的位置取回 engineering-research-protocol。支持 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi；WorkBuddy 本地 Word、表格、PPT、脑图等任务遵循对应领域工具入口。Ask、Quick 与 Craft 的工具权限分别核对。
 
 1. 当轮用户的目标、授权和交付格式决定本次工作。宿主有必选领域首路由时先走它，在首个允许位置读取适用协议，在实质变更前查对应细则。

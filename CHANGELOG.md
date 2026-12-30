@@ -1,4 +1,15 @@
 # 变更记录
+## v4.2.0（升版测试发行 · r10-hardening 已签收加固基线正式升版）
+
+- **升版基线与不变性**：以已通过独立审核与所有者正式签收（`DONE`）的 `r10-hardening` 基线（commit `56228b6`、基线安装包 SHA-256 `c513f68f20131c0722f5910155c01e298f9cf54723d83bd73d96b5b6857f8838`）为唯一基线升版至 `4.2.0`；保留已签收协议行为，不修改协议语义、不放松任何门禁、不改写冻结判据。
+- **相对 4.1.0-rc.3 初版的核心加固（随本版正式发行）**：
+  - 发布准出硬门 `GATE-01` / `GATE-02` / `GATE-03`：结构化发现与静态阻断双路闭环、普通与 closure 预算 SQLite 持久账本（`max_closure_attempts=3`）、宿主状态多维分态与原生来源磁盘复核（`evidence_source` 回读日志/脚本/ZIP/rollout/当前配置摘要）。
+  - 当前试验会话绑定与 `UNVERIFIABLE` 三态：跨端卫生守卫状态入口支持 `--session-id` 显式绑定当前试验会话（别名 `--session` / `--trial-session-id`），其它历史会话事件仅作 `historical_observations` 观察；`verified=True` 在自检、发布与 `inspect` 全链路强制核对 `trial_session_id`；已配置未信任/禁用或 `loaded=UNKNOWN` 整体如实报 `UNVERIFIABLE`（否定原因单列），不再混入 `PASS` 或误标 `FAIL`。
+  - 原生信任与零 bypass 实测：Codex 钩子信任走官方 `config/batchWrite` RPC 与 `hooks/list` 核对，忽略测试侧车信任文件；无原生信任时实测宿主不执行钩子，授信后零 bypass 触发验证。
+  - `HYG-06` 生命周期一致性与并发健壮性：清扫与 `init` 续接共用同进程按路径 `RLock` + 跨进程文件锁的两级生命周期互斥锁；`ended→active` 复活轮换 `generation` 并在提交事务内 CAS 复核 `state`/`ended_at`/`generation`/目录 fileID 后才撤收并写生命周期回执；修复 `msvcrt.locking` 同进程线程不互斥、ctypes 共享 `argtypes` 并发覆盖与原子替换瞬时占用重试。
+  - 专业思维、隐藏问题狩猎与审核准出硬门（`Rule-53`–`Rule-55`）：`thinking_router.py` 按需触发与自检/审核 `thinking` 机器校验、`hidden_audit` 对抗探针与异议处置、`pass_test` 正反例与 `resubmit_conditions`/`scope_freeze_ack` 一次找全承诺。
+- **验收边界如实声明**：`HYG-06` 按所有者显式批准的替代判据验收（保留 `sweep_stale_hours=24` 即 86400 秒配置，受控时钟核验 86399/86400 秒边界 + 并发续接/清扫一致性测试），**未做真实 24 小时墙钟实测**。豆包工作、通义千问、Kimi 按所有者决定仅保留安装与协作接口（放弃真机实测）；DSH 与 Kimi/Qwen 本版未做新增真机验证。
+
 ## v4.1.0-rc.3（本地自检候选 · WorkBuddy 用户级 Hook 路径与防误伤修正）
 
 - **第 2 轮独立审核 9 项阻断同批收口**（版本号保持 `4.1.0-rc.3` 未升格，未对外发布）：

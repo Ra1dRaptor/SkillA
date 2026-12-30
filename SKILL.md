@@ -1,18 +1,18 @@
 ---
 name: engineering-research-protocol
-description: 严谨研发协议 v4.1.0-rc.3：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
+description: 严谨研发协议 v4.2.0：为复杂工程与文档任务提供目标澄清、证据验收与多 Agent 接力的常开规则与工具集，覆盖研究、工程、设计、办公、写作、数据分析与项目推进。
 license: MIT
 compatibility: WorkBuddy / Codex / DSH / 豆包工作 / 通义千问 / Kimi
 metadata:
   display_name: 严谨研发协议
   display_name_en: Engineering Research Protocol
-  description_zh: 严谨研发协议 v4.1.0-rc.3：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
-  description_en: Engineering Research Protocol v4.1.0-rc.3 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
-  version: "4.1.0-rc.3"
+  description_zh: 严谨研发协议 v4.2.0：面向 WorkBuddy、Codex、DSH、豆包工作、通义千问与 Kimi 的常开工程协作规则与工具集，提供目标澄清、任务分流、证据验收、多 Agent 接力与可复核的业务验收。
+  description_en: Engineering Research Protocol v4.2.0 — an always-on quality and collaboration rulebook for research, engineering, design, office, writing, data analysis and project tasks, with goal clarification, evidence-based acceptance and multi-agent handoff.
+  version: "4.2.0"
   author: RaidRaptor
 ---
 
-# 严谨研发协议 v4.1.0-rc.3
+# 严谨研发协议 v4.2.0
 
 ## 0. 三层结构
 
